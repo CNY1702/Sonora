@@ -284,11 +284,13 @@ fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hover_color: 
     response.clicked()
 }
 
-/// Paint a 4px pill bar into `rect` (the interactive area).
-fn draw_pill_bar(painter: &egui::Painter, rect: Rect, frac: f32, hovered: bool) {
+/// Paint a pill bar (seek/volume) into `rect` (the interactive area).
+/// `track_height` is the resting bar thickness; the thumb is a 14px circle.
+fn draw_pill_bar(painter: &egui::Painter, rect: Rect, frac: f32, hovered: bool, track_height: f32) {
     let frac = frac.clamp(0.0, 1.0);
-    let track_rect = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
-    painter.add(Shape::rect_filled(track_rect, egui::CornerRadius::same(2), TRACK_FILL));
+    let radius = (track_height / 2.0) as u8;
+    let track_rect = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_height));
+    painter.add(Shape::rect_filled(track_rect, egui::CornerRadius::same(radius), TRACK_FILL));
     if frac > 0.0 {
         let fill_rect = Rect::from_min_max(
             track_rect.left_center(),
@@ -296,17 +298,17 @@ fn draw_pill_bar(painter: &egui::Painter, rect: Rect, frac: f32, hovered: bool) 
         );
         painter.add(Shape::rect_filled(
             fill_rect,
-            egui::CornerRadius::same(2),
+            egui::CornerRadius::same(radius),
             if hovered { ACCENT } else { Color32::WHITE },
         ));
     }
-    // 10px-diameter circular thumb at the fill position (always visible).
+    // 14px-diameter circular thumb at the fill position (always visible).
     painter.add(Shape::circle_filled(
         Pos2 {
             x: track_rect.left() + track_rect.width() * frac,
             y: track_rect.center().y,
         },
-        5.0,
+        7.0,
         if hovered { ACCENT } else { Color32::WHITE },
     ));
 }
@@ -467,7 +469,7 @@ impl eframe::App for PlayerApp {
 // ---------------------------------------------------------------------------
 
 impl PlayerApp {
-    const BAR_HEIGHT: f32 = 84.0;
+    const BAR_HEIGHT: f32 = 104.0;
 
     fn draw_main(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
@@ -622,51 +624,56 @@ impl PlayerApp {
                 egui::Frame::new()
                     .fill(BOTTOM_BG)
                     .stroke(Stroke::new(1.0_f32, BAR_BORDER))
-                    .inner_margin(egui::Margin::symmetric(18, 12)),
+                    .inner_margin(egui::Margin::symmetric(24, 14)),
             )
             .exact_height(Self::BAR_HEIGHT)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let total = ui.available_width();
-                    let left_w = (total * 0.30).max(180.0);
-                    let right_w = (total * 0.30).max(170.0);
-                    let zone_h = Self::BAR_HEIGHT - 26.0;
+                    let left_w = (total * 0.30).max(200.0);
+                    let right_w = (total * 0.30).max(190.0);
+                    let zone_h = Self::BAR_HEIGHT - 30.0;
 
                     // ---- LEFT (30%): now playing ----
                     let (lrect, _) =
                         ui.allocate_exact_size(Vec2::new(left_w, zone_h), Sense::hover());
                     if let Some(track) = &now_playing {
                         let badge = Rect::from_min_size(
-                            Pos2::new(lrect.left() + 10.0, lrect.center().y - 26.0),
-                            Vec2::splat(52.0),
+                            Pos2::new(lrect.left() + 6.0, lrect.center().y - 32.0),
+                            Vec2::splat(64.0),
                         );
                         album_badge(ui.painter(), badge, &track.title);
-                        let text_x = badge.right() + 12.0;
+                        let text_x = badge.right() + 14.0;
                         let title_w = (lrect.right() - text_x - 40.0).max(60.0);
-                        ui.painter().text(
-                            Pos2::new(text_x, lrect.center().y - 10.0),
-                            Align2::LEFT_CENTER,
-                            truncate(&track.title, title_w / 7.5),
-                            FontId::proportional(14.0),
+                        let title_galley = ui.painter().layout(
+                            truncate(&track.title, title_w / 8.0),
+                            FontId::proportional(16.0),
+                            TEXT,
+                            f32::INFINITY,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(text_x, lrect.center().y - 14.0),
+                            title_galley.clone(),
                             TEXT,
                         );
                         ui.painter().text(
-                            Pos2::new(text_x, lrect.center().y + 10.0),
+                            Pos2::new(text_x, lrect.center().y + 12.0),
                             Align2::LEFT_CENTER,
-                            truncate(&track.artist, title_w / 6.5),
-                            FontId::proportional(12.0),
+                            truncate(&track.artist, title_w / 6.8),
+                            FontId::proportional(13.5),
                             TEXT_MUTED,
                         );
-                        // Heart toggle at the right edge of the zone.
-                        let heart_center = Pos2::new(lrect.right() - 16.0, lrect.center().y);
-                        let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(28.0));
+                        // Heart toggle right next to the text stack (16px gap).
+                        let text_end = text_x + title_galley.size().x;
+                        let heart_center = Pos2::new(text_end + 16.0 + 10.0, lrect.center().y);
+                        let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(32.0));
                         let heart_resp =
                             ui.interact(heart_rect, Id::new("heart-nowplaying"), Sense::click());
                         ui.painter().text(
                             heart_center,
                             Align2::CENTER_CENTER,
                             if is_fav { "♥" } else { "♡" },
-                            FontId::proportional(18.0),
+                            FontId::proportional(20.0),
                             if is_fav { ACCENT } else { TEXT_MUTED },
                         );
                         if heart_resp.clicked() {
@@ -679,11 +686,11 @@ impl PlayerApp {
                             }
                         }
                     } else {
-                        // Idle placeholder: muted 48x48 rounded square with a
+                        // Idle placeholder: muted 64x64 rounded square with a
                         // music note, mirroring the active-layout geometry.
                         let badge = Rect::from_min_size(
-                            Pos2::new(lrect.left() + 10.0, lrect.center().y - 24.0),
-                            Vec2::splat(48.0),
+                            Pos2::new(lrect.left() + 6.0, lrect.center().y - 32.0),
+                            Vec2::splat(64.0),
                         );
                         ui.painter().add(Shape::rect_filled(
                             badge,
@@ -694,22 +701,22 @@ impl PlayerApp {
                             badge.center(),
                             Align2::CENTER_CENTER,
                             "♪",
-                            FontId::proportional(20.0),
+                            FontId::proportional(24.0),
                             TEXT_FAINT,
                         );
-                        let text_x = badge.right() + 12.0;
+                        let text_x = badge.right() + 14.0;
                         ui.painter().text(
-                            Pos2::new(text_x, lrect.center().y - 10.0),
+                            Pos2::new(text_x, lrect.center().y - 14.0),
                             Align2::LEFT_CENTER,
                             "Ready to play",
-                            FontId::proportional(14.0),
+                            FontId::proportional(16.0),
                             TEXT_MUTED,
                         );
                         ui.painter().text(
-                            Pos2::new(text_x, lrect.center().y + 10.0),
+                            Pos2::new(text_x, lrect.center().y + 12.0),
                             Align2::LEFT_CENTER,
                             "Select any track",
-                            FontId::proportional(12.0),
+                            FontId::proportional(13.5),
                             TEXT_FAINT,
                         );
                     }
@@ -718,24 +725,24 @@ impl PlayerApp {
                     let (crect, _) =
                         ui.allocate_exact_size(Vec2::new(total - left_w - right_w, zone_h), Sense::hover());
                     let ccy = crect.center().y;
-                    // Control row, centered.
+                    // Control row, centered. Icons 18px, play 46px, 22px gaps.
                     let icons: [(&str, f32); 5] = [
-                        ("🔀", 22.0),
-                        ("⏮", 26.0),
-                        ("PLAY", 40.0),
-                        ("⏭", 26.0),
-                        ("🔁", 22.0),
+                        ("🔀", 18.0),
+                        ("⏮", 18.0),
+                        ("PLAY", 46.0),
+                        ("⏭", 18.0),
+                        ("🔁", 18.0),
                     ];
-                    let gaps = [10.0, 8.0, 10.0, 8.0];
-                    let icons_w: f32 = icons.iter().map(|i| i.1 + 4.0).sum::<f32>() + gaps.iter().sum::<f32>();
+                    let gaps = [22.0_f32; 5];
+                    let icons_w: f32 = icons.iter().map(|i| i.1).sum::<f32>() + gaps.iter().sum::<f32>() - 4.0;
                     let mut x = crect.center().x - icons_w / 2.0;
                     let mut play_clicked = false;
                     for (idx, (icon, size)) in icons.iter().enumerate() {
                         let (icon, size) = (*icon, *size);
-                        let gap = if idx < gaps.len() { gaps[idx] } else { 8.0 };
+                        let gap = if idx < gaps.len() { gaps[idx] } else { 22.0 };
                         if icon == "PLAY" {
                             let btn_rect = Rect::from_center_size(
-                                Pos2::new(x + (size + 4.0) / 2.0, ccy - 8.0),
+                                Pos2::new(x + size / 2.0, ccy - 12.0),
                                 Vec2::splat(size),
                             );
                             let resp = ui.interact(btn_rect, Id::new("play-pause"), Sense::click());
@@ -755,14 +762,14 @@ impl PlayerApp {
                                 },
                                 Align2::CENTER_CENTER,
                                 glyph,
-                                FontId::proportional(if playing { radius } else { 15.0 }),
+                                FontId::proportional(if playing { 20.0 } else { 18.0 }),
                                 Color32::from_rgb(12, 12, 12),
                             );
                             play_clicked = resp.clicked();
                         } else {
                             let btn_rect = Rect::from_center_size(
-                                Pos2::new(x + (size + 4.0) / 2.0, ccy - 8.0),
-                                Vec2::splat(size + 8.0),
+                                Pos2::new(x + size / 2.0, ccy - 12.0),
+                                Vec2::splat(size + 10.0),
                             );
                             let id = match icon {
                                 "🔀" => Id::new("shuffle"),
@@ -787,7 +794,7 @@ impl PlayerApp {
                                 btn_rect.center(),
                                 Align2::CENTER_CENTER,
                                 icon,
-                                FontId::proportional(size * 0.7),
+                                FontId::proportional(size),
                                 color,
                             );
                             match icon {
@@ -814,7 +821,7 @@ impl PlayerApp {
                                 _ => {}
                             }
                         }
-                        x += size + 4.0 + gap;
+                        x += size + gap;
                     }
                     if play_clicked {
                         match self.player.transport {
@@ -827,10 +834,11 @@ impl PlayerApp {
                             }
                         }
                     }
-                    // Seek bar flanked by timestamps (6px below the button row).
-                    let time_font = FontId::proportional(11.0);
-                    let bar_y = ccy + 24.0;
-                    let bar_w = (crect.width() - 110.0).max(60.0);
+                    // Seek bar flanked by timestamps: 6px tall, up to 620px
+                    // wide, comfortably filling the center column.
+                    let time_font = FontId::proportional(12.5);
+                    let bar_y = ccy + 26.0;
+                    let bar_w = (crect.width() - 110.0).max(60.0).min(620.0);
                     let bar_left = crect.center().x - (bar_w + 100.0) / 2.0 + 44.0;
                     ui.painter().text(
                         Pos2::new(bar_left - 8.0, bar_y),
@@ -842,7 +850,7 @@ impl PlayerApp {
                     let seek_rect =
                         Rect::from_center_size(Pos2::new(bar_left + bar_w / 2.0, bar_y), Vec2::new(bar_w, 12.0));
                     let seek_resp = ui.interact(seek_rect, Id::new("seek"), Sense::click_and_drag());
-                    draw_pill_bar(ui.painter(), seek_rect, pos_fraction, seek_resp.hovered());
+                    draw_pill_bar(ui.painter(), seek_rect, pos_fraction, seek_resp.hovered(), 6.0);
                     if let Some(f) = bar_fraction_from_response(ui, &seek_resp, seek_rect) {
                         self.player.seek(f);
                     }
@@ -860,34 +868,34 @@ impl PlayerApp {
                     // Reserve 24px of empty space at the far right edge so the
                     // volume track never touches the window border.
                     let content_right = rrect.right() - 24.0;
-                    let vol_bar_w = 90.0;
+                    let vol_bar_w = 130.0;
                     let vol_rect = Rect::from_center_size(
                         Pos2::new(content_right - vol_bar_w / 2.0, rrect.center().y),
-                        Vec2::new(vol_bar_w, 14.0),
+                        Vec2::new(vol_bar_w, 16.0),
                     );
                     // Speaker icon: click to toggle mute.
                     let spk_center = Pos2::new(vol_rect.left() - 22.0, rrect.center().y);
-                    let spk_rect = Rect::from_center_size(spk_center, Vec2::splat(26.0));
+                    let spk_rect = Rect::from_center_size(spk_center, Vec2::splat(30.0));
                     let spk_resp = ui.interact(spk_rect, Id::new("mute"), Sense::click());
                     ui.painter().text(
                         spk_center,
                         Align2::CENTER_CENTER,
                         if self.player.muted { "🔇" } else { "🔊" },
-                        FontId::proportional(15.0),
+                        FontId::proportional(19.0),
                         if spk_resp.hovered() { TEXT } else { TEXT_MUTED },
                     );
                     if spk_resp.clicked() {
                         self.player.muted = !self.player.muted;
                     }
-                    // Lyrics toggle icon.
-                    let lyr_center = Pos2::new(spk_center.x - 34.0, rrect.center().y);
+                    // Lyrics toggle icon (16px left of the speaker).
+                    let lyr_center = Pos2::new(spk_center.x - 35.0, rrect.center().y);
                     let lyr_rect = Rect::from_center_size(lyr_center, Vec2::splat(30.0));
                     let lyr_resp = ui.interact(lyr_rect, Id::new("lyrics-toggle"), Sense::click());
                     ui.painter().text(
                         lyr_center,
                         Align2::CENTER_CENTER,
                         "🎤",
-                        FontId::proportional(16.0),
+                        FontId::proportional(19.0),
                         if self.show_lyrics { ACCENT } else { TEXT_MUTED },
                     );
                     if lyr_resp.clicked() {
@@ -896,7 +904,7 @@ impl PlayerApp {
                     // Volume pill bar matching the seek bar; muted shows empty.
                     let vol_resp = ui.interact(vol_rect, Id::new("volume"), Sense::click_and_drag());
                     let shown_vol = if self.player.muted { 0.0 } else { volume };
-                    draw_pill_bar(ui.painter(), vol_rect, shown_vol, vol_resp.hovered());
+                    draw_pill_bar(ui.painter(), vol_rect, shown_vol, vol_resp.hovered(), 6.0);
                     if let Some(f) = bar_fraction_from_response(ui, &vol_resp, vol_rect) {
                         self.player.volume = f;
                         if self.player.muted {
