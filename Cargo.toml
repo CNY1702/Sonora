@@ -1,0 +1,17 @@
+[package]
+name = "rustify-player"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight, low-RAM, low-storage Windows desktop music player inspired by Spotify's layout"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts"] }
+
+[profile.dev]
+debug = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = "symbols"
+codegen-units = 1
