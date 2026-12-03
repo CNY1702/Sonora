@@ -857,9 +857,12 @@ impl PlayerApp {
                     // ---- RIGHT (30%): lyrics toggle + volume ----
                     let (rrect, _) =
                         ui.allocate_exact_size(Vec2::new(right_w, zone_h), Sense::hover());
+                    // Reserve 24px of empty space at the far right edge so the
+                    // volume track never touches the window border.
+                    let content_right = rrect.right() - 24.0;
                     let vol_bar_w = 90.0;
                     let vol_rect = Rect::from_center_size(
-                        Pos2::new(rrect.right() - vol_bar_w / 2.0, rrect.center().y),
+                        Pos2::new(content_right - vol_bar_w / 2.0, rrect.center().y),
                         Vec2::new(vol_bar_w, 14.0),
                     );
                     // Speaker icon: click to toggle mute.
