@@ -6,6 +6,12 @@ description = "A lightweight, low-RAM, low-storage Windows desktop music player 
 
 [dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts"] }
+rodio = { version = "0.23", features = ["symphonia-all"] }
+lofty = "0.24"
+rfd = "0.15"
+walkdir = "2"
+ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
 
 [profile.dev]
 debug = false

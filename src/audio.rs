@@ -1,8 +1,11 @@
-//! Audio playback state machine. The actual audio backend (pure-Rust decoding
-//! + output) is not wired up yet; this tracks transport state so the UI can
-//! display and drive it.
+//! Real audio playback via `rodio` (pure-Rust symphonia decoding), with a
+//! graceful simulation fallback for demo tracks that have no file on disk.
 
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use rodio::{Decoder, DeviceSinkBuilder, Player};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Transport {
@@ -11,84 +14,285 @@ pub enum Transport {
     Paused,
 }
 
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Transport::Stopped => write!(f, "Stopped"),
+            Transport::Playing => write!(f, "Playing"),
+            Transport::Paused => write!(f, "Paused"),
+        }
+    }
+}
+
+enum Backend {
+    /// Real rodio output.
+    Live {
+        player: Player,
+        _sink: rodio::MixerDeviceSink,
+    },
+    /// No audio device or initialization failed; fall back to a wall-clock
+    /// simulation so the UI remains fully usable.
+    Simulated,
+}
+
 pub struct AudioPlayer {
+    backend: Backend,
     pub transport: Transport,
-    pub position: Duration,
+    /// None for live playback (rodio tracks position); Some for simulation.
+    sim_position: Duration,
     pub duration: Duration,
     pub volume: f32,
     pub muted: bool,
+    /// Path of the file currently loaded, if any.
+    pub current_path: Option<PathBuf>,
     last_tick: Option<Instant>,
 }
 
 impl Default for AudioPlayer {
     fn default() -> Self {
-        Self {
-            transport: Transport::Stopped,
-            position: Duration::ZERO,
-            duration: Duration::ZERO,
-            volume: 0.8,
-            muted: false,
-            last_tick: None,
-        }
+        Self::new()
     }
 }
 
 impl AudioPlayer {
-    pub fn load(&mut self, duration_secs: u32) {
-        self.transport = Transport::Stopped;
-        self.position = Duration::ZERO;
-        self.duration = Duration::from_secs(u64::from(duration_secs));
-        self.last_tick = None;
+    pub fn new() -> Self {
+        let backend = match DeviceSinkBuilder::open_default_sink() {
+            Ok(sink) => {
+                let player = Player::connect_new(sink.mixer());
+                Backend::Live {
+                    player,
+                    _sink: sink,
+                }
+            }
+            Err(err) => {
+                eprintln!("audio: falling back to simulated playback ({err})");
+                Backend::Simulated
+            }
+        };
+        Self {
+            backend,
+            transport: Transport::Stopped,
+            sim_position: Duration::ZERO,
+            duration: Duration::ZERO,
+            volume: 0.8,
+            muted: false,
+            current_path: None,
+            last_tick: None,
+        }
+    }
+
+    /// Whether real rodio output is active (vs. the simulation fallback).
+    #[allow(dead_code)]
+    pub fn is_live(&self) -> bool {
+        matches!(self.backend, Backend::Live { .. })
+    }
+
+    fn live_player(&self) -> Option<&Player> {
+        match &self.backend {
+            Backend::Live { player, .. } => Some(player),
+            Backend::Simulated => None,
+        }
+    }
+
+    /// Load and immediately play a file. Falls back to simulation timing if
+    /// the file cannot be decoded (or no device is available).
+    pub fn play_file(&mut self, path: &Path, duration: Duration) -> bool {
+        match &self.backend {
+            Backend::Live { player, .. } => {
+                let file = match std::fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        eprintln!("audio: cannot open {}: {err}", path.display());
+                        return false;
+                    }
+                };
+                let decoder = match Decoder::new(file) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        eprintln!("audio: cannot decode {}: {err}", path.display());
+                        return false;
+                    }
+                };
+                player.stop();
+                player.append(decoder);
+                player.set_volume(self.effective_volume());
+                player.play();
+                self.transport = Transport::Playing;
+                self.current_path = Some(path.to_path_buf());
+                self.duration = if duration.is_zero() {
+                    Duration::from_secs(0)
+                } else {
+                    duration
+                };
+                true
+            }
+            Backend::Simulated => {
+                self.sim_position = Duration::ZERO;
+                self.duration = duration;
+                self.transport = Transport::Playing;
+                self.current_path = Some(path.to_path_buf());
+                self.last_tick = Some(Instant::now());
+                true
+            }
+        }
+    }
+
+    /// Simulated playback for demo/placeholder tracks with no file on disk.
+    pub fn play_simulated(&mut self, duration: Duration) {
+        self.sim_position = Duration::ZERO;
+        self.duration = duration;
+        self.transport = Transport::Playing;
+        self.current_path = None;
+        self.last_tick = Some(Instant::now());
+        // Stop any live audio so the demo doesn't play over old output.
+        if let Some(player) = self.live_player() {
+            player.stop();
+        }
     }
 
     pub fn play(&mut self) {
-        if self.transport != Transport::Playing {
-            self.transport = Transport::Playing;
-            self.last_tick = Some(Instant::now());
+        if self.transport == Transport::Playing {
+            return;
         }
+        if let Some(player) = self.live_player() {
+            if self.current_path.is_some() {
+                player.play();
+                self.transport = Transport::Playing;
+                return;
+            }
+        }
+        // Simulated resume.
+        self.transport = Transport::Playing;
+        self.last_tick = Some(Instant::now());
     }
 
     pub fn pause(&mut self) {
-        if self.transport == Transport::Playing {
-            self.transport = Transport::Paused;
-            self.last_tick = None;
-        }
-    }
-
-    /// Reset transport to the start of the loaded track.
-    #[allow(dead_code)]
-    pub fn stop(&mut self) {
-        self.transport = Transport::Stopped;
-        self.position = Duration::ZERO;
-        self.last_tick = None;
-    }
-
-    pub fn seek(&mut self, fraction: f32) {
-        if !self.duration.is_zero() {
-            self.position = self.duration.mul_f64(fraction.clamp(0.0, 1.0) as f64);
-        }
-    }
-
-    /// Advance playback position based on wall-clock time. Call each frame.
-    pub fn tick(&mut self) {
         if self.transport != Transport::Playing {
             return;
         }
-        let now = Instant::now();
-        if let Some(last) = self.last_tick {
-            let elapsed = now - last;
-            self.position = (self.position + elapsed).min(self.duration);            if self.position >= self.duration {
-                self.transport = Transport::Stopped;
+        if let Some(player) = self.live_player() {
+            if self.current_path.is_some() {
+                player.pause();
             }
         }
-        self.last_tick = Some(now);
+        self.transport = Transport::Paused;
+        self.last_tick = None;
+    }
+
+    /// Reset transport to the start of the loaded track.
+    /// Reset transport to the start of the loaded track.
+    #[allow(dead_code)]
+    pub fn stop(&mut self) {
+        if let Some(player) = self.live_player() {
+            player.stop();
+        }
+        self.transport = Transport::Stopped;
+        self.sim_position = Duration::ZERO;
+        self.last_tick = None;
+    }
+
+    fn effective_volume(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
+    pub fn set_volume(&mut self, value: f32) {
+        self.volume = value.clamp(0.0, 1.0);
+        if self.muted && self.volume > 0.0 {
+            self.muted = false;
+        }
+        if let Some(player) = self.live_player() {
+            player.set_volume(self.effective_volume());
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(player) = self.live_player() {
+            player.set_volume(self.effective_volume());
+        }
+    }
+
+    /// Seek to a fraction (0..1) of the track duration. Falls back to a
+    /// position reset when the decoder cannot seek.
+    pub fn seek(&mut self, fraction: f32) {
+        let fraction = fraction.clamp(0.0, 1.0);
+        if self.duration.is_zero() {
+            return;
+        }
+        let target = self.duration.mul_f64(fraction as f64);
+        match &self.backend {
+            Backend::Live { player, .. } if self.current_path.is_some() => {
+                if let Err(err) = player.try_seek(target) {
+                    eprintln!("audio: seek failed, restarting track ({err})");
+                    // Safe fallback: restart from the beginning.
+                    if let Some(path) = self.current_path.clone() {
+                        let duration = self.duration;
+                        self.play_file(&path, duration);
+                    }
+                }
+            }
+            _ => {
+                self.sim_position = target;
+            }
+        }
+    }
+
+    /// Elapsed playback position.
+    pub fn position(&self) -> Duration {
+        match &self.backend {
+            Backend::Live { player, .. } if self.current_path.is_some() => {
+                if self.transport == Transport::Stopped {
+                    Duration::ZERO
+                } else {
+                    player.get_pos()
+                }
+            }
+            _ => self.sim_position,
+        }
+    }
+
+    /// Advance simulated playback and detect track end for auto-advance.
+    /// Returns `true` when the current track just finished.
+    pub fn tick(&mut self) -> bool {
+        if self.transport != Transport::Playing {
+            return false;
+        }
+        match &self.backend {
+            Backend::Live { player, .. } if self.current_path.is_some() => {
+                let pos = player.get_pos();
+                if player.empty() && !self.duration.is_zero() && pos >= self.duration {
+                    self.transport = Transport::Stopped;
+                    return true;
+                }
+                if player.empty() && self.duration.is_zero() {
+                    // Unknown duration: treat exhaustion as end.
+                    self.transport = Transport::Stopped;
+                    return true;
+                }
+                false
+            }
+            _ => {
+                let now = Instant::now();
+                if let Some(last) = self.last_tick {
+                    let elapsed = now - last;
+                    self.sim_position = (self.sim_position + elapsed).min(self.duration);
+                }
+                self.last_tick = Some(now);
+                if !self.duration.is_zero() && self.sim_position >= self.duration {
+                    self.transport = Transport::Stopped;
+                    self.sim_position = self.duration;
+                    return true;
+                }
+                false
+            }
+        }
     }
 
     pub fn position_fraction(&self) -> f32 {
         if self.duration.is_zero() {
             0.0
         } else {
-            self.position.as_secs_f32() / self.duration.as_secs_f32()
+            self.position().as_secs_f32() / self.duration.as_secs_f32()
         }
     }
 }

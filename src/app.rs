@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::audio::{format_duration, AudioPlayer, Transport};
-use crate::library::{placeholder_lyrics, Library, LyricLine, Playlist, Track};
+use crate::library::{Library, Playlist, Track};
 use crate::sources::{placeholder_sources, Source};
 
 // ---------------------------------------------------------------------------
@@ -55,26 +55,50 @@ pub struct PlayerApp {
     page: Page,
     library: Library,
     sources: Vec<Source>,
-    lyrics: Vec<LyricLine>,
+    /// Synced lyrics for the current track, loaded on play.
+    current_lyrics: crate::lyrics::Lyrics,
+    /// Cache of online-fetched lyrics keyed by track id.
+    online_lyrics: crate::lyrics::OnlineLyricsCache,
+    /// Results arriving from background LRCLIB fetch threads.
+    lyrics_rx: std::sync::mpsc::Receiver<(u32, crate::lyrics::LyricsFetch)>,
+    lyrics_tx: std::sync::mpsc::Sender<(u32, crate::lyrics::LyricsFetch)>,
+    /// UI context, captured on the first frame for repaint wakeups from
+    /// background threads.
+    egui_ctx: Option<egui::Context>,
     player: AudioPlayer,
     current_track_id: Option<u32>,
-    /// Playback queue for the upcoming audio backend.
-    #[allow(dead_code)]
+    /// Active play queue: playlist track ids when playing from a playlist,
+    /// empty when using the whole filtered library.
     queue: Vec<u32>,
     show_lyrics: bool,
     favorites: std::collections::HashSet<u32>,
     search_text: String,
     shuffle: bool,
     repeat: bool,
+    /// Wall-clock time of the last periodic folder rescan.
+    last_rescan: Option<std::time::Instant>,
+    /// Which source rows are expanded in the Sources view.
+    expanded_sources: std::collections::HashSet<usize>,
+    /// Playlist pending delete confirmation, if any.
+    confirm_delete_playlist: Option<String>,
+    /// Open "Add Tracks" picker for this playlist name, if any.
+    add_tracks_playlist: Option<String>,
+    /// Live search text inside the add-tracks picker.
+    add_tracks_search: String,
 }
 
 impl Default for PlayerApp {
     fn default() -> Self {
+        let (lyrics_tx, lyrics_rx) = std::sync::mpsc::channel();
         Self {
             page: Page::Home,
             library: Library::placeholder(),
             sources: placeholder_sources(),
-            lyrics: placeholder_lyrics(),
+            current_lyrics: crate::lyrics::Lyrics::None,
+            online_lyrics: crate::lyrics::OnlineLyricsCache::default(),
+            lyrics_rx,
+            lyrics_tx,
+            egui_ctx: None,
             player: AudioPlayer::default(),
             current_track_id: None,
             queue: Vec::new(),
@@ -83,6 +107,11 @@ impl Default for PlayerApp {
             search_text: String::new(),
             shuffle: false,
             repeat: false,
+            last_rescan: None,
+            expanded_sources: std::collections::HashSet::new(),
+            confirm_delete_playlist: None,
+            add_tracks_playlist: None,
+            add_tracks_search: String::new(),
         }
     }
 }
@@ -137,10 +166,229 @@ impl PlayerApp {
     }
 
     fn play_track(&mut self, id: u32) {
-        if let Some(track) = self.library.track(id) {
-            self.current_track_id = Some(id);
-            self.player.load(track.duration_secs);
-            self.player.play();
+        if let Some(track) = self.library.track(id).cloned() {
+            let duration = std::time::Duration::from_secs(u64::from(track.duration_secs));
+            let path = track.path.clone();
+            // Load synced lyrics (sibling .lrc or embedded tags) for real
+            // files, falling back to the online cache.
+            self.current_lyrics = match &path {
+                Some(p) => crate::lyrics::load_for(p),
+                None => crate::lyrics::Lyrics::None,
+            };
+            let needs_online = matches!(self.current_lyrics, crate::lyrics::Lyrics::None);
+            if needs_online {
+                if let Some(cached) = self.online_lyrics.get(id) {
+                    self.current_lyrics = cached.clone();
+                } else {
+                    // Mark as in-flight and spawn a background LRCLIB fetch.
+                    self.current_lyrics = crate::lyrics::Lyrics::Searching;
+                    self.spawn_online_lyrics_fetch(&track);
+                }
+            }
+            match &path {
+                // Real file on disk: decode and play through rodio.
+                Some(p) => {
+                    if self.player.play_file(p, duration) {
+                        self.current_track_id = Some(id);
+                    } else {
+                        // Decoding failed: keep UI consistent via simulation.
+                        self.current_track_id = Some(id);
+                        self.player.play_simulated(duration);
+                    }
+                }
+                // Demo track with no file: simulated playback, no panic.
+                None => {
+                    self.current_track_id = Some(id);
+                    self.player.play_simulated(duration);
+                }
+            }
+        }
+    }
+
+    /// Fire a background thread querying LRCLIB for this track's lyrics.
+    /// The result arrives through `lyrics_rx`; the thread requests a repaint
+    /// on completion so the UI picks it up immediately.
+    fn spawn_online_lyrics_fetch(&self, track: &Track) {
+        let tx = self.lyrics_tx.clone();
+        let ctx = self
+            .egui_ctx
+            .clone()
+            .expect("egui_ctx captured on first update");
+        let id = track.id;
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let duration = std::time::Duration::from_secs(u64::from(track.duration_secs));
+        std::thread::spawn(move || {
+            let outcome = crate::lyrics::fetch_online(&title, &artist, duration);
+            // Always send a completion message so Searching never hangs.
+            let _ = tx.send((id, outcome));
+            // Wake the UI thread right away — don't wait for mouse input.
+            ctx.request_repaint();
+        });
+    }
+
+    /// Drain finished background lyrics fetches; if one matches the current
+    /// track, cache it and display it live.
+    fn poll_online_lyrics(&mut self) {
+        while let Ok((track_id, outcome)) = self.lyrics_rx.try_recv() {
+            let is_current = self.current_track_id == Some(track_id);
+            match outcome {
+                crate::lyrics::LyricsFetch::Found(lines) => {
+                    let lyrics = crate::lyrics::Lyrics::Synced(lines);
+                    if is_current {
+                        self.current_lyrics = lyrics.clone();
+                    }
+                    self.online_lyrics.insert(track_id, lyrics);
+                }
+                crate::lyrics::LyricsFetch::NotFound => {
+                    if is_current {
+                        self.current_lyrics = crate::lyrics::Lyrics::None;
+                    }
+                    self.online_lyrics.insert(track_id, crate::lyrics::Lyrics::None);
+                }
+                crate::lyrics::LyricsFetch::Error(err) => {
+                    if is_current {
+                        self.current_lyrics = crate::lyrics::Lyrics::Error(err.clone());
+                    }
+                    // Errors are not cached: the next play retries, in case
+                    // the network was temporarily down.
+                }
+            }
+        }
+    }
+
+    // --- Source management ---
+
+    /// Add or rescan a folder source. Existing paths are rescanned in-place
+    /// (no duplicate rows); new folders get a fresh source id.
+    fn add_or_rescan_folder(&mut self, folder: std::path::PathBuf) {
+        let existing = self
+            .sources
+            .iter()
+            .position(|s| s.folder.as_deref() == Some(folder.as_path()));
+        let scan = crate::sources::scan_folder(&folder);
+        let count = scan.len() as u32;
+        match existing {
+            Some(idx) => {
+                let source_id = self.sources[idx].id;
+                self.library.replace_source_tracks(source_id, scan);
+                self.sources[idx].track_count = count;
+            }
+            None => {
+                // Source ids are stable indices; the demo source is 0 and
+                // user folders take successive slot numbers.
+                let source_id = self.next_source_id();
+                let folder_name = folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Music")
+                    .to_owned();
+                let mut scan = scan;
+                // Deterministic path-hashed ids survive rescans.
+                for track in scan.iter_mut() {
+                    track.id = Track::stable_id(track.path.as_deref(), &track.title);
+                    track.source_id = source_id;
+                }
+                self.library.extend_tracks(scan);
+                self.sources.push(Source {
+                    id: source_id,
+                    name: folder_name,
+                    kind: crate::sources::SourceKind::LocalFolder,
+                    path: folder.display().to_string(),
+                    folder: Some(folder),
+                    track_count: count,
+                });
+            }
+        }
+    }
+
+    /// Fresh source id: max existing id + 1 (ids persist when sources are
+    /// deleted, so removals never renumber other sources' tracks).
+    fn next_source_id(&self) -> usize {
+        self.sources.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    /// Rescan a source by id. Demo sources (no folder) are a no-op.
+    fn rescan_source(&mut self, source_id: usize) {
+        let Some(folder) = self
+            .sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .and_then(|s| s.folder.clone())
+        else {
+            return;
+        };
+        self.add_or_rescan_folder(folder);
+    }
+
+    /// Remove a source and all of its tracks; stops playback if the current
+    /// track belonged to it.
+    fn remove_source(&mut self, source_id: usize) {
+        let current_removed = self
+            .current_track_id
+            .and_then(|id| self.library.track(id))
+            .map(|t| t.source_id == source_id)
+            .unwrap_or(false);
+        self.library.remove_source_tracks(source_id);
+        self.sources.retain(|s| s.id != source_id);
+        if current_removed {
+            self.player.stop();
+            self.current_track_id = None;
+            self.current_lyrics = crate::lyrics::Lyrics::None;
+        }
+    }
+
+    /// Remove a single track; stops playback if it was current.
+    fn remove_track(&mut self, id: u32) {
+        if self.current_track_id == Some(id) {
+            self.player.stop();
+            self.current_track_id = None;
+            self.current_lyrics = crate::lyrics::Lyrics::None;
+        }
+        self.favorites.remove(&id);
+        self.library.remove_track(id);
+        // Update the owning source's count.
+        if let Some(source_id) = self
+            .sources
+            .iter()
+            .find(|s| s.track_count > 0)
+            .map(|s| s.id)
+        {
+            let _ = source_id;
+        }
+        let counts = self.source_track_counts();
+        for source in &mut self.sources {
+            if let Some(c) = counts.get(&source.id) {
+                source.track_count = *c;
+            }
+        }
+    }
+
+    /// Live per-source track counts from the library.
+    fn source_track_counts(&self) -> std::collections::HashMap<usize, u32> {
+        let mut counts = std::collections::HashMap::new();
+        for track in &self.library.tracks {
+            *counts.entry(track.source_id).or_insert(0u32) += 1;
+        }
+        counts
+    }
+
+    /// Periodic rescan of all registered folders (every 3 seconds).
+    fn periodic_rescan(&mut self) {
+        let folders: Vec<std::path::PathBuf> = self
+            .sources
+            .iter()
+            .filter_map(|s| s.folder.clone())
+            .collect();
+        for folder in folders {
+            self.add_or_rescan_folder(folder);
+        }
+        // Keep counts honest even without folders.
+        let counts = self.source_track_counts();
+        for source in &mut self.sources {
+            if let Some(c) = counts.get(&source.id) {
+                source.track_count = *c;
+            }
         }
     }
 
@@ -161,8 +409,24 @@ impl PlayerApp {
             .collect()
     }
 
+    /// The active play queue: when set, auto-advance and skip navigate
+    /// within this list (e.g. a playlist); otherwise the filtered library.
+    fn queue_ids(&self) -> Vec<u32> {
+        if self.queue.is_empty() {
+            self.filtered_tracks().iter().map(|t| t.id).collect()
+        } else {
+            self.queue.clone()
+        }
+    }
+
+    /// Load a queue and start playing from a specific track in it.
+    fn play_from_queue(&mut self, queue: Vec<u32>, start: u32) {
+        self.queue = queue;
+        self.play_track(start);
+    }
+
     fn skip_next(&mut self) {
-        let ids: Vec<u32> = self.filtered_tracks().iter().map(|t| t.id).collect();
+        let ids = self.queue_ids();
         if ids.is_empty() {
             return;
         }
@@ -177,11 +441,11 @@ impl PlayerApp {
     }
 
     fn skip_previous(&mut self) {
-        if self.player.position.as_secs() > 3 {
+        if self.player.position().as_secs() > 3 {
             self.player.seek(0.0);
             return;
         }
-        let ids: Vec<u32> = self.filtered_tracks().iter().map(|t| t.id).collect();
+        let ids = self.queue_ids();
         if ids.is_empty() {
             return;
         }
@@ -240,21 +504,30 @@ fn album_badge(painter: &egui::Painter, rect: Rect, seed_text: &str) {
     painter.add(Shape::Mesh(mesh.into()));
 
     // Monogram from the first two meaningful words of the title
-    // ("Neon Corridor" -> "NC", "Rust & Rainfall" -> "RF").
+    // ("Neon Corridor" -> "NC", "Rust & Rainfall" -> "RR", "“Golden”" -> "GO").
     let initials: String = {
-        let words: Vec<&str> = seed_text
+        // Strip surrounding/leading punctuation and quotes from each word,
+        // then drop words left empty (connectors like "&" or "—").
+        let words: Vec<String> = seed_text
             .split_whitespace()
-            .filter(|w| !w.trim_matches(|c: char| !c.is_alphanumeric()).is_empty())
+            .map(|w| {
+                w.trim_start_matches(|c: char| !c.is_alphanumeric())
+                    .trim_end_matches(|c: char| !c.is_alphanumeric())
+                    .to_owned()
+            })
+            .filter(|w| !w.is_empty())
             .collect();
-        match words.as_slice() {
-            [a] => a.chars().take(2).collect::<String>().to_uppercase(),
-            [a, b, ..] => {
-                let mut m: String = String::new();
-                m.extend(a.chars().take(1));
-                m.extend(b.chars().take(1));
-                m.to_uppercase()
-            }
-            [] => "♪".to_owned(),
+        let first_letters: Vec<char> = words
+            .iter()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect();
+        if first_letters.is_empty() {
+            // No alphanumeric characters at all: fall back to the first
+            // two characters of the raw text.
+            seed_text.chars().take(2).collect::<String>().to_uppercase()
+        } else {
+            first_letters.into_iter().collect::<String>().to_uppercase()
         }
     };
     painter.text(
@@ -266,21 +539,36 @@ fn album_badge(painter: &egui::Painter, rect: Rect, seed_text: &str) {
     );
 }
 
-/// Rounded icon button; returns `true` when clicked.
-fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hover_color: Color32) -> bool {
+/// 28x28 circular "add playlist" button: #242424 fill, #333333 hover,
+/// bold 18px white `+` glyph.
+fn add_playlist_button(ui: &mut Ui) -> bool {
+    let size = 28.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = response.hovered();
-    if hovered {
-        ui.painter()
-            .add(Shape::rect_filled(rect, egui::CornerRadius::same((size * 0.3) as u8), CARD_HOVER));
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::proportional(size * 0.55),
-        if hovered { hover_color } else { color },
-    );
+    ui.painter().add(Shape::rect_filled(
+        rect,
+        egui::CornerRadius::same(14),
+        if hovered {
+            Color32::from_rgb(51, 51, 51) // #333333
+        } else {
+            Color32::from_rgb(36, 36, 36) // #242424
+        },
+    ));
+    // Crisp painted plus: two centered bars.
+    let c = rect.center();
+    let arm = 9.0;
+    let thickness = 2.2;
+    let color = Color32::WHITE;
+    ui.painter().add(Shape::rect_filled(
+        Rect::from_center_size(c, Vec2::new(arm * 2.0, thickness)),
+        egui::CornerRadius::same(1),
+        color,
+    ));
+    ui.painter().add(Shape::rect_filled(
+        Rect::from_center_size(c, Vec2::new(thickness, arm * 2.0)),
+        egui::CornerRadius::same(1),
+        color,
+    ));
     response.clicked()
 }
 
@@ -440,7 +728,29 @@ fn hline(ui: &mut Ui) {
 
 impl eframe::App for PlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.player.tick();
+        // Capture the context for background-thread repaint wakeups.
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
+        // Auto-advance when the current track finishes.
+        if self.player.tick() {
+            self.skip_next();
+        }
+
+        // Pick up finished background LRCLIB fetches.
+        self.poll_online_lyrics();
+
+        // Periodic background rescan of registered folders (every 3s).
+        let rescan_due = self
+            .last_rescan
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+            .unwrap_or(true);
+        if rescan_due {
+            self.periodic_rescan();
+            self.last_rescan = Some(std::time::Instant::now());
+            // Keep rescanning on a timer even when idle.
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+        }
 
         // Space toggles play/pause (unless the search field has focus).
         if ctx.input(|i| i.key_pressed(Key::Space)) && !ctx.wants_keyboard_input() {
@@ -455,12 +765,19 @@ impl eframe::App for PlayerApp {
             }
         }
 
+        // Keep the UI repainting while audio plays so the seek bar moves.
+        if self.player.transport == Transport::Playing {
+            ctx.request_repaint();
+        }
+
         self.draw_bottom_bar(ctx);
         if self.show_lyrics {
             self.draw_lyrics_panel(ctx);
         }
         self.draw_sidebar(ctx);
         self.draw_main(ctx);
+        self.draw_playlist_delete_modal(ctx);
+        self.draw_add_tracks_modal(ctx);
     }
 }
 
@@ -536,11 +853,11 @@ impl PlayerApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Your Library").color(TEXT).strong().size(15.0));
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, "+", 26.0, TEXT_MUTED, TEXT) {
+                        if add_playlist_button(ui) {
                             let name = format!("New Playlist {}", self.library.playlists.len() + 1);
                             self.library.playlists.push(Playlist {
                                 name,
-                                track_ids: vec![],
+                                track_keys: vec![],
                             });
                         }
                     });
@@ -549,17 +866,286 @@ impl PlayerApp {
 
                 for i in 0..self.library.playlists.len() {
                     let playlist = self.library.playlists[i].clone();
-                    if sidebar_playlist_card(ui, &playlist) {
+                    let mut delete_requested = false;
+                    if sidebar_playlist_card(ui, &playlist, &mut delete_requested) {
                         self.page = Page::Playlists;
+                    }
+                    if delete_requested {
+                        self.confirm_delete_playlist = Some(playlist.name.clone());
                     }
                     ui.add_space(4.0);
                 }
             });
     }
 
+    /// Centered modal asking the user to confirm a playlist deletion.
+    /// Returns `true` while open (blocks input behind it).
+    fn draw_playlist_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.confirm_delete_playlist.clone() else {
+            return;
+        };
+        egui::Area::new(Id::new("playlist-delete-modal"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(CARD_BG)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(24, 20))
+                    .shadow(egui::Shadow {
+                        blur: 24,
+                        offset: [0, 8],
+                        color: Color32::from_black_alpha(160),
+                        ..Default::default()
+                    });
+                frame.show(ui, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.label(
+                        RichText::new("Delete playlist")
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("Are you sure you want to delete '{name}'?"))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        // Muted neutral Yes button (performs the deletion).
+                        let yes_w = 96.0;
+                        let (yes_rect, yes_resp) =
+                            ui.allocate_exact_size(Vec2::new(yes_w, 34.0), Sense::click());
+                        let yes_hover = yes_resp.hovered();
+                        ui.painter().add(Shape::rect_filled(
+                            yes_rect,
+                            egui::CornerRadius::same(17),
+                            if yes_hover { CARD_HOVER } else { CARD_BG },
+                        ));
+                        ui.painter().text(
+                            yes_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Yes",
+                            FontId::proportional(14.0),
+                            if yes_hover { TEXT } else { TEXT_MUTED },
+                        );
+                        if yes_resp.clicked() {
+                            self.library
+                                .playlists
+                                .retain(|p| p.name != name);
+                            self.confirm_delete_playlist = None;
+                        }
+                        ui.add_space(10.0);
+                        // Prominent red No button (prevents accidental deletes).
+                        let (no_rect, no_resp) =
+                            ui.allocate_exact_size(Vec2::new(96.0, 34.0), Sense::click());
+                        ui.painter().add(Shape::rect_filled(
+                            no_rect,
+                            egui::CornerRadius::same(17),
+                            Color32::from_rgb(229, 57, 53), // #E53935
+                        ));
+                        ui.painter().text(
+                            no_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "No",
+                            FontId::proportional(14.0),
+                            Color32::WHITE,
+                        );
+                        if no_resp.clicked() {
+                            self.confirm_delete_playlist = None;
+                        }
+                    });
+                });
+            });
+        // Dim modal: repaint while open.
+        ctx.request_repaint();
+    }
+
+    /// Centered "Add Tracks to [Playlist]" picker modal with a live search
+    /// box, "+ Add" buttons per track, and "Added" checkmarks.
+    fn draw_add_tracks_modal(&mut self, ctx: &egui::Context) {
+        let Some(playlist_name) = self.add_tracks_playlist.clone() else {
+            return;
+        };
+        let playlist_tracks: Vec<String> = self
+            .library
+            .playlists
+            .iter()
+            .find(|p| p.name == playlist_name)
+            .map(|p| p.track_keys.clone())
+            .unwrap_or_default();
+        let query = self.add_tracks_search.trim().to_lowercase();
+        let matches: Vec<Track> = self
+            .library
+            .tracks
+            .iter()
+            .filter(|t| {
+                query.is_empty()
+                    || t.title.to_lowercase().contains(&query)
+                    || t.artist.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        egui::Area::new(Id::new("add-tracks-modal"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(CARD_BG)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(24, 20))
+                    .shadow(egui::Shadow {
+                        blur: 24,
+                        offset: [0, 8],
+                        color: Color32::from_black_alpha(160),
+                        ..Default::default()
+                    });
+                frame.show(ui, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.set_min_height(60.0);
+                    ui.label(
+                        RichText::new(format!("Add Tracks to {playlist_name}"))
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(12.0);
+                    // Live search box (egui's built-in singleline text edit,
+                    // styled dark by our global style).
+                    let search = egui::TextEdit::singleline(&mut self.add_tracks_search)
+                        .hint_text("Search tracks by title or artist...")
+                        .desired_width(ui.available_width() - 90.0);
+                    ui.horizontal(|ui| {
+                        ui.add(search);
+                        // Close button.
+                        let (close_rect, close_resp) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                        let close_center = close_rect.center();
+                        let close_resp = close_resp.on_hover_text("Close");
+                        let close_color = if close_resp.hovered() {
+                            Color32::from_rgb(235, 90, 120)
+                        } else {
+                            TEXT_MUTED
+                        };
+                        paint_x(ui, close_center, 7.0, close_color);
+                        if close_resp.clicked() {
+                            self.add_tracks_playlist = None;
+                        }
+                    });
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if matches.is_empty() {
+                                ui.label(
+                                    RichText::new("No tracks match your search")
+                                        .color(TEXT_FAINT),
+                                );
+                            }
+                            for track in &matches {
+                                let row_h = 40.0;
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                                if rect_contains_pointer(ui, rect) {
+                                    ui.painter().add(Shape::rect_filled(
+                                        rect,
+                                        egui::CornerRadius::same(5),
+                                        CARD_HOVER,
+                                    ));
+                                }
+                                ui.painter().text(
+                                    Pos2::new(rect.left() + 10.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    truncate(
+                                        &format!("{} — {}", track.title, track.artist),
+                                        (rect.width() - 120.0).max(60.0) / 6.3,
+                                    ),
+                                    FontId::proportional(14.0),
+                                    TEXT,
+                                );
+                                // Right side: "+ Add" pill or "Added" check.
+                                let btn_w = 84.0;
+                                let btn_rect = Rect::from_min_size(
+                                    Pos2::new(rect.right() - btn_w - 8.0, rect.center().y - 14.0),
+                                    Vec2::new(btn_w, 28.0),
+                                );
+                                let already =
+                                    playlist_tracks.contains(&track.stable_key());
+                                if already {
+                                    ui.painter().text(
+                                        btn_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "✓ Added",
+                                        FontId::proportional(13.0),
+                                        ACCENT,
+                                    );
+                                } else {
+                                    let add_resp = ui
+                                        .interact(
+                                            btn_rect,
+                                            Id::new("picker-add").with(track.id),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(format!("Add {}", track.title));
+                                    let bg = if add_resp.hovered() {
+                                        ACCENT_HOVER_BTN
+                                    } else {
+                                        ACCENT
+                                    };
+                                    ui.painter().add(Shape::rect_filled(
+                                        btn_rect,
+                                        egui::CornerRadius::same(14),
+                                        bg,
+                                    ));
+                                    // Painted plus + "Add".
+                                    let plus_center = Pos2::new(
+                                        btn_rect.left() + 16.0,
+                                        btn_rect.center().y,
+                                    );
+                                    let arm = 3.5;
+                                    ui.painter().add(Shape::rect_filled(
+                                        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.6)),
+                                        egui::CornerRadius::same(1),
+                                        Color32::BLACK,
+                                    ));
+                                    ui.painter().add(Shape::rect_filled(
+                                        Rect::from_center_size(plus_center, Vec2::new(1.6, arm * 2.0)),
+                                        egui::CornerRadius::same(1),
+                                        Color32::BLACK,
+                                    ));
+                                    ui.painter().text(
+                                        Pos2::new(btn_rect.left() + 26.0, btn_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        "Add",
+                                        FontId::proportional(13.0),
+                                        Color32::BLACK,
+                                    );
+                                    if add_resp.clicked() {
+                                        if let Some(pl) = self
+                                            .library
+                                            .playlists
+                                            .iter_mut()
+                                            .find(|p| p.name == playlist_name)
+                                        {
+                                            pl.push_key(track.stable_key());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
+            });
+        ctx.request_repaint();
+    }
+
     fn draw_lyrics_panel(&mut self, ctx: &egui::Context) {
         let track_title = self.current_track().map(|t| t.title.clone());
-        let pos = self.player.position.as_secs() as u32;
+        let pos = self.player.position();
+        let lyrics = self.current_lyrics.clone();
         egui::SidePanel::right("lyrics_panel")
             .frame(
                 egui::Frame::new()
@@ -585,21 +1171,77 @@ impl PlayerApp {
                     );
                     return;
                 }
-                let active_idx = self
-                    .lyrics
-                    .iter()
-                    .rposition(|l| l.time_secs <= pos)
-                    .map(|i| i as i64)
-                    .unwrap_or(-1);
-                for (i, line) in self.lyrics.iter().enumerate() {
-                    if i as i64 == active_idx {
-                        ui.label(RichText::new(&line.text).size(18.0).strong().color(TEXT));
-                    } else if (i as i64) < active_idx {
-                        ui.label(RichText::new(&line.text).size(15.0).color(TEXT_MUTED));
-                    } else {
-                        ui.label(RichText::new(&line.text).size(15.0).color(TEXT_FAINT));
+                match lyrics {
+                    crate::lyrics::Lyrics::None => {
+                        // Clean empty state with a hint for adding .lrc files.
+                        ui.label(
+                            RichText::new("No synced lyrics found for this track")
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Place a matching .lrc file next to the audio file to see lyrics here.",
+                            )
+                            .small()
+                            .color(TEXT_FAINT),
+                        );
                     }
-                    ui.add_space(6.0);
+                    crate::lyrics::Lyrics::Searching => {
+                        ui.label(
+                            RichText::new("Searching online lyrics...")
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    crate::lyrics::Lyrics::Error(err) => {
+                        ui.label(RichText::new(err).small().color(TEXT_MUTED));
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "You can retry by replaying the track.",
+                            )
+                            .small()
+                            .color(TEXT_FAINT),
+                        );
+                    }
+                    crate::lyrics::Lyrics::Synced(lines) => {
+                        let active_idx = crate::lyrics::active_line_index(&lines, pos);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (i, line) in lines.iter().enumerate() {
+                                    let is_active = Some(i) == active_idx;
+                                    let label = if is_active {
+                                        ui.label(
+                                            RichText::new(&line.text)
+                                                .size(18.0)
+                                                .strong()
+                                                .color(TEXT),
+                                        )
+                                    } else if active_idx.is_some_and(|a| i < a) {
+                                        ui.label(
+                                            RichText::new(&line.text)
+                                                .size(15.0)
+                                                .color(TEXT_MUTED),
+                                        )
+                                    } else {
+                                        ui.label(
+                                            RichText::new(&line.text)
+                                                .size(15.0)
+                                                .color(TEXT_FAINT),
+                                        )
+                                    };
+                                    // Auto-scroll the active line into view.
+                                    if is_active {
+                                        ui.scroll_to_rect(
+                                            label.rect,
+                                            Some(egui::Align::Center),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            });
+                    }
                 }
             });
     }
@@ -614,7 +1256,7 @@ impl PlayerApp {
         let playing = self.player.transport == Transport::Playing;
         let pos_fraction = self.player.position_fraction();
         let volume = self.player.volume;
-        let cur_time = format_duration(self.player.position);
+        let cur_time = format_duration(self.player.position());
         let dur_time = format_duration(self.player.duration);
         let shuffle = self.shuffle;
         let repeat = self.repeat;
@@ -885,7 +1527,8 @@ impl PlayerApp {
                         if spk_resp.hovered() { TEXT } else { TEXT_MUTED },
                     );
                     if spk_resp.clicked() {
-                        self.player.muted = !self.player.muted;
+                        let muted = !self.player.muted;
+                        self.player.set_muted(muted);
                     }
                     // Lyrics toggle icon (16px left of the speaker).
                     let lyr_center = Pos2::new(spk_center.x - 35.0, rrect.center().y);
@@ -906,10 +1549,8 @@ impl PlayerApp {
                     let shown_vol = if self.player.muted { 0.0 } else { volume };
                     draw_pill_bar(ui.painter(), vol_rect, shown_vol, vol_resp.hovered(), 6.0);
                     if let Some(f) = bar_fraction_from_response(ui, &vol_resp, vol_rect) {
-                        self.player.volume = f;
-                        if self.player.muted {
-                            self.player.muted = false;
-                        }
+                        // set_volume clears the muted flag when volume rises.
+                        self.player.set_volume(f);
                     }
                 });
             });
@@ -961,8 +1602,8 @@ impl PlayerApp {
 
         let tracks = self.filtered_tracks();
         let favorites = self.favorites.clone();
-        for (i, track) in tracks.iter().enumerate() {
-            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites) {
+        for track in &tracks {
+            match track_row(ui, track, self.current_track_id == Some(track.id), &favorites) {
                 RowAction::Play(id) => self.play_track(id),
                 RowAction::ToggleFavorite(id) => {
                     if self.favorites.contains(&id) {
@@ -971,6 +1612,7 @@ impl PlayerApp {
                         self.favorites.insert(id);
                     }
                 }
+                RowAction::Remove(id) => self.remove_track(id),
                 RowAction::None => {}
             }
             ui.add_space(2.0);
@@ -984,15 +1626,54 @@ impl PlayerApp {
         let card_w = (ui.available_width() - 12.0) / 2.0;
         for i in 0..self.library.playlists.len() {
             let playlist = self.library.playlists[i].clone();
-            let previews: Vec<String> = playlist
-                .track_ids
-                .iter()
-                .filter_map(|id| self.library.track(*id))
-                .take(3)
-                .map(|t| format!("• {} — {}", t.title, t.artist))
-                .collect();
-            if let Some(id) = playlist_grid_card(ui, &playlist, &previews, card_w) {
-                self.play_track(id);
+            let tracks: Vec<Track> = playlist.resolve(&self.library).into_iter().cloned().collect();
+            let mut card_action = PlaylistCardAction::None;
+            playlist_grid_card(
+                ui,
+                &playlist,
+                &tracks,
+                self.current_track_id,
+                card_w,
+                &mut card_action,
+            );
+            match card_action {
+                PlaylistCardAction::None => {}
+                PlaylistCardAction::PlayTrack(track) => {
+                    // Play this track now, with the playlist (in key order)
+                    // as the persistent queue.
+                    let queue: Vec<u32> = playlist
+                        .resolve(&self.library)
+                        .into_iter()
+                        .map(|t| t.id)
+                        .collect();
+                    self.play_from_queue(queue, track.id);
+                }
+                PlaylistCardAction::PlayPlaylist => {
+                    // Play the whole playlist from its first track.
+                    let resolved = playlist.resolve(&self.library);
+                    if let Some(first) = resolved.first().cloned() {
+                        let queue: Vec<u32> =
+                            resolved.into_iter().map(|t| t.id).collect();
+                        self.play_from_queue(queue, first.id);
+                    }
+                }
+                PlaylistCardAction::RemoveTrack(track) => {
+                    // Remove the stable key — membership stays gone even if
+                    // the same track appears elsewhere or is rescanned.
+                    for pl in &mut self.library.playlists {
+                        if pl.name == playlist.name {
+                            pl.remove_key(&track.stable_key());
+                        }
+                    }
+                }
+                PlaylistCardAction::DeletePlaylist => {
+                    self.confirm_delete_playlist = Some(playlist.name.clone());
+                }
+                PlaylistCardAction::AddTrack => {
+                    // Open the searchable Add Tracks picker for this playlist.
+                    self.add_tracks_playlist = Some(playlist.name.clone());
+                    self.add_tracks_search.clear();
+                }
             }
             ui.add_space(6.0);
         }
@@ -1002,21 +1683,161 @@ impl PlayerApp {
         ui.label(RichText::new("Sources").size(26.0).strong().color(TEXT));
         ui.add_space(6.0);
         ui.label(
-            RichText::new(
-                "Pure Rust only — no external binaries, WebView2, FFmpeg, or database servers.",
-            )
-            .small()
-            .color(TEXT_MUTED),
+            RichText::new("Manage your local music folders and library sources")
+                .color(TEXT_MUTED),
         );
         ui.add_space(12.0);
 
-        let sources = self.sources.clone();
-        for source in &sources {
-            source_row(ui, source);
+        // --- Add Music Folder: native picker + recursive scan ---
+        // Selecting an already-added folder rescans it in place.
+        if add_folder_button(ui) {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                self.add_or_rescan_folder(folder);
+            }
+        }
+        ui.add_space(10.0);
+
+        // Index-based loop: rows can remove themselves.
+        for i in 0..self.sources.len() {
+            let source = self.sources[i].clone();
+            let tracks: Vec<Track> = self
+                .library
+                .tracks
+                .iter()
+                .filter(|t| t.source_id == source.id)
+                .cloned()
+                .collect();
+            let expanded = self.expanded_sources.contains(&source.id);
+            let mut action = SourceRowAction::None;
+            let mut toggle_expand = false;
+            source_row(ui, &source, expanded, &tracks.len(), &mut action, &mut toggle_expand);
+            if toggle_expand {
+                if expanded {
+                    self.expanded_sources.remove(&source.id);
+                } else {
+                    self.expanded_sources.insert(source.id);
+                }
+            }
+            // Expanded: indented track list under the row.
+            if self.expanded_sources.contains(&source.id) {
+                source_track_list(
+                    ui,
+                    &tracks,
+                    self.current_track_id,
+                    |id| self.play_track(id),
+                );
+            }
+            match action {
+                SourceRowAction::None => {}
+                SourceRowAction::Rescan => self.rescan_source(source.id),
+                SourceRowAction::Remove => self.remove_source(source.id),
+            }
             ui.add_space(4.0);
         }
     }
 }
+
+/// Outcome of clicking a source row's buttons.
+#[derive(Default)]
+enum SourceRowAction {
+    #[default]
+    None,
+    Rescan,
+    Remove,
+}
+
+/// Indented list of a source's tracks; clicking a track plays it.
+fn source_track_list(
+    ui: &mut Ui,
+    tracks: &[Track],
+    current_track_id: Option<u32>,
+    mut on_play: impl FnMut(u32),
+) {
+    if tracks.is_empty() {
+        ui.label(
+            RichText::new("No tracks in this source yet")
+                .small()
+                .color(TEXT_FAINT),
+        );
+        return;
+    }
+    for track in tracks {
+        let height = 34.0;
+        let indent = 70.0;
+        let width = ui.available_width() - indent;
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+        let hovered = response.hovered();
+        if hovered {
+            ui.painter().add(Shape::rect_filled(
+                rect,
+                egui::CornerRadius::same(4),
+                CARD_HOVER,
+            ));
+        }
+        let is_current = current_track_id == Some(track.id);
+        let name_x = rect.left() + 8.0;
+        // Duration occupies the right ~50px; artist right-aligned just
+        // before it so the two never collide.
+        let artist_right_x = rect.right() - 58.0;
+        ui.painter().text(
+            Pos2::new(name_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            truncate(
+                &track.title,
+                (artist_right_x - name_x - 120.0).max(40.0) / 7.0,
+            ),
+            FontId::proportional(13.5),
+            if is_current { ACCENT } else { TEXT },
+        );
+        ui.painter().text(
+            Pos2::new(artist_right_x, rect.center().y),
+            Align2::RIGHT_CENTER,
+            truncate(&track.artist, 120.0 / 6.0),
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        ui.painter().text(
+            Pos2::new(rect.right() - 12.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            track.duration_label(),
+            FontId::proportional(12.0),
+            TEXT_FAINT,
+        );
+        if response.clicked() {
+            on_play(track.id);
+        }
+    }
+}
+
+/// Rounded "+ Add Music Folder" pill button.
+fn add_folder_button(ui: &mut Ui) -> bool {
+    let label = "＋  Add Music Folder";
+    let font = FontId::proportional(14.0);
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        font,
+        Color32::BLACK,
+        f32::INFINITY,
+    );
+    let pad = Vec2::new(16.0, 9.0);
+    let size = galley.size() + pad * 2.0;
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let bg = if response.is_pointer_button_down_on() {
+        ACCENT_HOVER_BTN
+    } else if hovered {
+        ACCENT_HOVER_BTN
+    } else {
+        ACCENT
+    };
+    ui.painter()
+        .add(Shape::rect_filled(rect, egui::CornerRadius::same((size.y / 2.0) as u8), bg));
+    ui.painter()
+        .galley(rect.min + pad, galley, Color32::BLACK);
+    response.clicked()
+}
+
+const ACCENT_HOVER_BTN: Color32 = Color32::from_rgb(30, 215, 96); // #1ED760
 
 // ---------------------------------------------------------------------------
 // Cards & rows
@@ -1026,6 +1847,7 @@ enum RowAction {
     None,
     Play(u32),
     ToggleFavorite(u32),
+    Remove(u32),
 }
 
 /// 2-column quick-pick card with a 56x56 badge and hover play button.
@@ -1074,7 +1896,6 @@ fn home_card(ui: &mut Ui, track: &Track, width: f32, is_current: bool) -> Option
 /// Full-width track list row with a 48x48 badge, heart, and duration.
 fn track_row(
     ui: &mut Ui,
-    index: usize,
     track: &Track,
     is_current: bool,
     favorites: &std::collections::HashSet<u32>,
@@ -1094,13 +1915,6 @@ fn track_row(
     album_badge(ui.painter(), badge, &track.title);
 
     let text_x = badge.right() + 14.0;
-    ui.painter().text(
-        Pos2::new(rect.left() + 2.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        format!("{}.", index),
-        FontId::proportional(12.5),
-        TEXT_FAINT,
-    );
     ui.painter().text(
         Pos2::new(text_x, rect.center().y - 10.0),
         Align2::LEFT_CENTER,
@@ -1146,14 +1960,414 @@ fn track_row(
     if heart_resp.clicked() {
         return RowAction::ToggleFavorite(track.id);
     }
+    // Subtle remove button, visible only on row hover.
+    if hovered {
+        let rm_center = Pos2::new(rect.right() - 104.0, rect.center().y);
+        let rm_rect = Rect::from_center_size(rm_center, Vec2::splat(26.0));
+        let rm_resp = ui
+            .interact(
+                rm_rect,
+                Id::new("track-remove").with(track.id),
+                Sense::click(),
+            )
+            .on_hover_text("Remove from library");
+        ui.painter().text(
+            rm_center,
+            Align2::CENTER_CENTER,
+            "✕",
+            FontId::proportional(14.0),
+            if rm_resp.hovered() {
+                Color32::from_rgb(235, 90, 120)
+            } else {
+                TEXT_FAINT
+            },
+        );
+        if rm_resp.clicked() {
+            return RowAction::Remove(track.id);
+        }
+    }
     if response.clicked() {
         return RowAction::Play(track.id);
     }
     RowAction::None
 }
 
-/// Sidebar library card with a colorful square badge.
-fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist) -> bool {
+/// Sidebar library card with a pixel-exact inline delete button. Returns
+/// `true` when the row itself is clicked; sets `delete_requested` when the
+/// × is clicked.
+///
+/// Each row is one fixed-size `row_rect` (full sidebar width, 46px tall).
+/// All drawing and interaction happens inside it, and the × is positioned
+/// at an explicit coordinate anchored to `row_rect.right() - 14.0` — not
+/// flowed after text — so every × lands on the same X for every playlist.
+fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist, delete_requested: &mut bool) -> bool {
+    let mut row_clicked = false;
+    let height = 46.0;
+    let row_rect = Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width(), height),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(row_rect),
+        |ui| {
+        ui.set_min_size(egui::vec2(row_rect.width(), height));
+        // Row hit area: everything except the × button zone.
+        let row_hit_w = row_rect.width() - 28.0;
+        let row_hit_rect =
+            Rect::from_min_size(row_rect.left_top(), Vec2::new(row_hit_w, height));
+        let row_resp = ui
+            .interact(
+                row_hit_rect,
+                Id::new("pl-row").with(&playlist.name),
+                Sense::click(),
+            )
+            .on_hover_text(&playlist.name);
+        let row_hovered = row_resp.hovered() || rect_contains_pointer(ui, row_hit_rect);
+        if row_hovered {
+            ui.painter().add(Shape::rect_filled(
+                row_hit_rect,
+                egui::CornerRadius::same(6),
+                CARD_HOVER,
+            ));
+        }
+        let badge = Rect::from_min_size(
+            Pos2::new(row_rect.left() + 8.0, row_rect.center().y - 18.0),
+            Vec2::splat(36.0),
+        );
+        album_badge(ui.painter(), badge, &playlist.name);
+        ui.painter().text(
+            Pos2::new(badge.right() + 10.0, row_rect.center().y - 9.0),
+            Align2::LEFT_CENTER,
+            truncate(
+                &playlist.name,
+                (row_hit_rect.right() - badge.right() - 10.0) / 7.0,
+            ),
+            FontId::proportional(14.0),
+            TEXT,
+        );
+        ui.painter().text(
+            Pos2::new(badge.right() + 10.0, row_rect.center().y + 9.0),
+            Align2::LEFT_CENTER,
+            format!("Playlist • {} tracks", playlist.track_keys.len()),
+            FontId::proportional(12.0),
+            TEXT_FAINT,
+        );
+        row_clicked = row_resp.clicked();
+        // Pixel-exact × anchored to the right edge of the fixed row_rect.
+        let close_rect = egui::Rect::from_center_size(
+            egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
+            egui::vec2(20.0, 20.0),
+        );
+        let close_resp = ui
+            .interact(
+                close_rect,
+                Id::new("pl-close").with(&playlist.name),
+                Sense::click(),
+            )
+            .on_hover_text("Delete playlist");
+        let color = if close_resp.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(136, 136, 136) // #888888
+        };
+        paint_x(ui, close_rect.center(), 5.0, color);
+        if close_resp.clicked() {
+            *delete_requested = true;
+            row_clicked = false;
+        }
+    });
+    row_clicked
+}
+
+/// Outcome of interacting with a playlist card on the Playlists page.
+enum PlaylistCardAction {
+    None,
+    PlayTrack(Track),
+    RemoveTrack(Track),
+    DeletePlaylist,
+    AddTrack,
+    /// Play the whole playlist from its first track.
+    PlayPlaylist,
+}
+
+/// Playlists page grid card: clickable track rows with hover highlight and
+/// per-track remove, a delete-playlist × in the top-right corner, and an
+/// "+ Add Track" button at the bottom.
+fn playlist_grid_card(
+    ui: &mut Ui,
+    playlist: &Playlist,
+    tracks: &[Track],
+    current_track_id: Option<u32>,
+    width: f32,
+    action: &mut PlaylistCardAction,
+) {
+    let track_row_h = 30.0;
+    let height = 86.0 + tracks.len() as f32 * track_row_h + 40.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let card_hovered = rect_contains_pointer(ui, rect);
+    ui.painter().add(Shape::rect_filled(
+        rect,
+        egui::CornerRadius::same(8),
+        if card_hovered { CARD_HOVER } else { CARD_BG },
+    ));
+    let badge = Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), Vec2::splat(64.0));
+    album_badge(ui.painter(), badge, &playlist.name);
+    // Title/count column stops short of the corner delete button.
+    let del_btn_center = Pos2::new(rect.right() - 26.0, rect.top() + 26.0);
+    ui.painter().text(
+        Pos2::new(badge.right() + 12.0, badge.center().y - 12.0),
+        Align2::LEFT_CENTER,
+        truncate(&playlist.name, (del_btn_center.x - 18.0 - badge.right() - 12.0) / 8.0),
+        FontId::proportional(16.0),
+        TEXT,
+    );
+    ui.painter().text(
+        Pos2::new(badge.right() + 12.0, badge.center().y + 12.0),
+        Align2::LEFT_CENTER,
+        format!("Playlist • {} tracks", playlist.track_keys.len()),
+        FontId::proportional(12.5),
+        TEXT_MUTED,
+    );
+    // Delete-playlist button in the top-right corner (separate rect).
+    let del_rect = Rect::from_center_size(del_btn_center, Vec2::splat(28.0));
+    let del_resp = ui
+        .interact(
+            del_rect,
+            Id::new("pl-card-delete").with(&playlist.name),
+            Sense::click(),
+        )
+        .on_hover_text("Delete playlist");
+    let del_color = if del_resp.hovered() {
+        Color32::from_rgb(235, 90, 120)
+    } else {
+        TEXT_MUTED
+    };
+    paint_x(ui, del_btn_center, 6.0, del_color);
+    if del_resp.clicked() {
+        *action = PlaylistCardAction::DeletePlaylist;
+        return;
+    }
+    // Track rows: clickable (plays), with a subtle hover remove ×.
+    let mut y = badge.bottom() + 12.0;
+    let row_x = rect.left() + 14.0;
+    let row_w = rect.right() - 14.0 - row_x;
+    for track in tracks {
+        let track_rect = Rect::from_min_size(Pos2::new(row_x, y), Vec2::new(row_w, track_row_h));
+        let row_resp = ui
+            .interact(
+                Rect::from_min_size(Pos2::new(row_x, y), Vec2::new(row_w - 26.0, track_row_h)),
+                Id::new("pl-track-row").with(&playlist.name).with(track.id),
+                Sense::click(),
+            )
+            .on_hover_text(format!("Play {}", track.title));
+        if row_resp.hovered() {
+            ui.painter().add(Shape::rect_filled(
+                track_rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgb(44, 44, 44),
+            ));
+        }
+        let is_current = current_track_id == Some(track.id);
+        let dur = track.duration_label();
+        ui.painter().text(
+            Pos2::new(row_x + 6.0, track_rect.center().y),
+            Align2::LEFT_CENTER,
+            truncate(
+                &format!("{} — {}", track.title, track.artist),
+                (row_w - 110.0).max(60.0) / 6.3,
+            ),
+            FontId::proportional(13.0),
+            if is_current { ACCENT } else { TEXT_MUTED },
+        );
+        ui.painter().text(
+            Pos2::new(track_rect.right() - 32.0, track_rect.center().y),
+            Align2::RIGHT_CENTER,
+            &dur,
+            FontId::proportional(12.0),
+            TEXT_FAINT,
+        );
+        if row_resp.clicked() {
+            *action = PlaylistCardAction::PlayTrack(track.clone());
+        }
+        // Subtle per-track remove ×, visible on row hover.
+        if row_resp.hovered() {
+            let rm_center = Pos2::new(track_rect.right() - 14.0, track_rect.center().y);
+            let rm_rect = Rect::from_center_size(rm_center, Vec2::splat(22.0));
+            let rm_resp = ui
+                .interact(
+                    rm_rect,
+                    Id::new("pl-track-remove").with(&playlist.name).with(track.id),
+                    Sense::click(),
+                )
+                .on_hover_text("Remove from playlist");
+            let rm_color = if rm_resp.hovered() {
+                Color32::from_rgb(235, 90, 120)
+            } else {
+                TEXT_FAINT
+            };
+            paint_x(ui, rm_center, 4.5, rm_color);
+            if rm_resp.clicked() {
+                *action = PlaylistCardAction::RemoveTrack(track.clone());
+                return;
+            }
+        }
+        y += track_row_h;
+    }
+    // Bottom action row: green "▶ Play" pill (muted when empty) and the
+    // "+ Add Track" pill with a painted plus (no glyphs).
+    let btn_y = y + 4.0;
+    let btn_h = 28.0;
+
+    // --- "▶ Play" pill (left) ---
+    let play_label = "  Play";
+    let play_font = FontId::proportional(12.5);
+    let play_galley = ui
+        .painter()
+        .layout(play_label.to_owned(), play_font.clone(), Color32::BLACK, f32::INFINITY);
+    let tri_size = 10.0;
+    let play_pad = Vec2::new(12.0, 5.0);
+    let play_size = play_galley.size() + play_pad * 2.0 + Vec2::new(tri_size + 2.0, 0.0);
+    let play_rect = Rect::from_min_size(Pos2::new(rect.left() + 14.0, btn_y), play_size);
+    let has_tracks = !playlist.track_keys.is_empty();
+    let play_resp = if has_tracks {
+        let resp = ui
+            .interact(
+                play_rect,
+                Id::new("pl-play").with(&playlist.name),
+                Sense::click(),
+            )
+            .on_hover_text(format!("Play {}", playlist.name));
+        let bg = if resp.hovered() { ACCENT_HOVER_BTN } else { ACCENT };
+        ui.painter().add(Shape::rect_filled(
+            play_rect,
+            egui::CornerRadius::same((btn_h / 2.0) as u8),
+            bg,
+        ));
+        // Painted play triangle.
+        let tri_center = Pos2::new(
+            play_rect.left() + play_pad.x + tri_size / 2.0,
+            play_rect.center().y,
+        );
+        let tw = 4.5;
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                Pos2::new(tri_center.x - tw * 0.7, tri_center.y - tw),
+                Pos2::new(tri_center.x + tw, tri_center.y),
+                Pos2::new(tri_center.x - tw * 0.7, tri_center.y + tw),
+            ],
+            Color32::BLACK,
+            Stroke::NONE,
+        ));
+        ui.painter().galley(
+            Pos2::new(tri_center.x + tri_size / 2.0, play_rect.min.y + play_pad.y),
+            play_galley,
+            Color32::BLACK,
+        );
+        Some(resp)
+    } else {
+        // Disabled/muted pill when the playlist is empty.
+        ui.painter().add(Shape::rect_filled(
+            play_rect,
+            egui::CornerRadius::same((btn_h / 2.0) as u8),
+            Color32::from_rgb(40, 48, 42),
+        ));
+        let tri_center = Pos2::new(
+            play_rect.left() + play_pad.x + tri_size / 2.0,
+            play_rect.center().y,
+        );
+        let tw = 4.5;
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                Pos2::new(tri_center.x - tw * 0.7, tri_center.y - tw),
+                Pos2::new(tri_center.x + tw, tri_center.y),
+                Pos2::new(tri_center.x - tw * 0.7, tri_center.y + tw),
+            ],
+            Color32::from_rgb(105, 125, 112),
+            Stroke::NONE,
+        ));
+        let muted_galley = ui.painter().layout(
+            play_label.to_owned(),
+            play_font,
+            Color32::from_rgb(105, 125, 112),
+            f32::INFINITY,
+        );
+        ui.painter().galley(
+            Pos2::new(tri_center.x + tri_size / 2.0, play_rect.min.y + play_pad.y),
+            muted_galley,
+            Color32::from_rgb(105, 125, 112),
+        );
+        None
+    };
+    if play_resp.is_some_and(|r| r.clicked()) {
+        *action = PlaylistCardAction::PlayPlaylist;
+    }
+
+    // --- "+ Add Track" pill (right of Play) ---
+    let add_label = "  Add Track";
+    let add_font = FontId::proportional(12.5);
+    let add_galley = ui
+        .painter()
+        .layout(add_label.to_owned(), add_font, TEXT_MUTED, f32::INFINITY);
+    let plus_size = 14.0;
+    let add_pad = Vec2::new(10.0, 5.0);
+    let add_size = add_galley.size() + add_pad * 2.0 + Vec2::new(plus_size, 0.0);
+    let add_rect =
+        Rect::from_min_size(Pos2::new(play_rect.right() + 10.0, btn_y), add_size);
+    let add_resp = ui
+        .interact(
+            add_rect,
+            Id::new("pl-add-track").with(&playlist.name),
+            Sense::click(),
+        )
+        .on_hover_text("Add a track from your library");
+    let add_bg = if add_resp.hovered() {
+        Color32::from_rgb(44, 44, 44)
+    } else {
+        Color32::from_rgb(30, 30, 30)
+    };
+    ui.painter().add(Shape::rect_filled(
+        add_rect,
+        egui::CornerRadius::same((add_size.y / 2.0) as u8),
+        add_bg,
+    ));
+    // Painted plus icon before the label.
+    let plus_center = Pos2::new(
+        add_rect.left() + add_pad.x + plus_size / 2.0,
+        add_rect.center().y,
+    );
+    let plus_color = if add_resp.hovered() { TEXT } else { TEXT_MUTED };
+    let arm = 4.0;
+    ui.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    ui.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    ui.painter().galley(
+        Pos2::new(plus_center.x + plus_size / 2.0, add_rect.min.y + add_pad.y),
+        add_galley,
+        TEXT_MUTED,
+    );
+    if add_resp.clicked() {
+        *action = PlaylistCardAction::AddTrack;
+    }
+}
+
+/// Sources page row with expand toggle, rescan (folders only) and remove
+/// buttons. Clicking the arrow (or the row) toggles expansion.
+#[allow(clippy::too_many_arguments)]
+fn source_row(
+    ui: &mut Ui,
+    source: &Source,
+    expanded: bool,
+    track_count: &usize,
+    action: &mut SourceRowAction,
+    toggle_expand: &mut bool,
+) {
     let height = 56.0;
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
@@ -1163,99 +2377,137 @@ fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist) -> bool {
             .add(Shape::rect_filled(rect, egui::CornerRadius::same(6), CARD_HOVER));
     }
     let badge = Rect::from_min_size(
-        Pos2::new(rect.left() + 8.0, rect.center().y - 21.0),
-        Vec2::splat(42.0),
-    );
-    album_badge(ui.painter(), badge, &playlist.name);
-    ui.painter().text(
-        Pos2::new(badge.right() + 10.0, rect.center().y - 10.0),
-        Align2::LEFT_CENTER,
-        truncate(&playlist.name, (rect.right() - badge.right() - 12.0) / 7.0),
-        FontId::proportional(14.0),
-        TEXT,
-    );
-    ui.painter().text(
-        Pos2::new(badge.right() + 10.0, rect.center().y + 10.0),
-        Align2::LEFT_CENTER,
-        format!("Playlist • {} tracks", playlist.track_ids.len()),
-        FontId::proportional(12.0),
-        TEXT_FAINT,
-    );
-    response.clicked()
-}
-
-/// Playlists page grid card.
-fn playlist_grid_card(
-    ui: &mut Ui,
-    playlist: &Playlist,
-    previews: &[String],
-    width: f32,
-) -> Option<u32> {
-    let height = 86.0 + previews.len() as f32 * 22.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let hovered = response.hovered();
-    ui.painter().add(Shape::rect_filled(
-        rect,
-        egui::CornerRadius::same(8),
-        if hovered { CARD_HOVER } else { CARD_BG },
-    ));
-    let badge = Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), Vec2::splat(64.0));
-    album_badge(ui.painter(), badge, &playlist.name);
-    ui.painter().text(
-        Pos2::new(badge.right() + 12.0, badge.center().y - 12.0),
-        Align2::LEFT_CENTER,
-        truncate(&playlist.name, (rect.right() - badge.right() - 16.0) / 8.0),
-        FontId::proportional(16.0),
-        TEXT,
-    );
-    ui.painter().text(
-        Pos2::new(badge.right() + 12.0, badge.center().y + 12.0),
-        Align2::LEFT_CENTER,
-        format!("Playlist • {} tracks", playlist.track_ids.len()),
-        FontId::proportional(12.5),
-        TEXT_MUTED,
-    );
-    let mut y = badge.bottom() + 12.0;
-    for preview in previews {
-        ui.painter().text(
-            Pos2::new(rect.left() + 14.0, y),
-            Align2::LEFT_TOP,
-            preview,
-            FontId::proportional(13.0),
-            TEXT_MUTED,
-        );
-        y += 22.0;
-    }
-    response.clicked().then(|| playlist.track_ids.first().copied()).flatten()
-}
-
-/// Sources page row.
-fn source_row(ui: &mut Ui, source: &Source) {
-    let height = 56.0;
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let badge = Rect::from_min_size(
-        Pos2::new(rect.left() + 8.0, rect.center().y - 24.0),
+        Pos2::new(rect.left() + 36.0, rect.center().y - 24.0),
         Vec2::splat(48.0),
     );
     album_badge(ui.painter(), badge, &source.name);
+    // Name/description column stops short of the buttons.
+    let text_right = rect.right() - (if source.folder.is_some() { 130.0 } else { 70.0 });
     ui.painter().text(
         Pos2::new(badge.right() + 14.0, rect.center().y - 10.0),
         Align2::LEFT_CENTER,
-        &source.name,
+        truncate(&source.name, (text_right - badge.right() - 14.0) / 7.5),
         FontId::proportional(15.0),
         TEXT,
     );
     ui.painter().text(
         Pos2::new(badge.right() + 14.0, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
-        format!(
-            "{} • {} • {} tracks",
-            source.kind_label(),
-            source.path,
-            source.track_count
+        truncate(
+            &format!(
+                "{} • {} • {} tracks",
+                source.kind_label(),
+                source.path,
+                track_count
+            ),
+            (text_right - badge.right() - 14.0) / 6.0,
         ),
         FontId::proportional(12.5),
         TEXT_MUTED,
     );
+    // Painted expand arrow (▸/▾) on the left; clicking it toggles.
+    let arrow_center = Pos2::new(rect.left() + 16.0, rect.center().y);
+    let arrow_rect = Rect::from_center_size(arrow_center, Vec2::splat(24.0));
+    let arrow_resp =
+        ui.interact(arrow_rect, Id::new("src-expand").with(source.id), Sense::click());
+    let arrow_color = if arrow_resp.hovered() { TEXT } else { TEXT_MUTED };
+    let s = 5.0;
+    let triangle = if expanded {
+        // ▾ : pointing down
+        vec![
+            Pos2::new(arrow_center.x - s, arrow_center.y - s * 0.6),
+            Pos2::new(arrow_center.x + s, arrow_center.y - s * 0.6),
+            Pos2::new(arrow_center.x, arrow_center.y + s * 0.7),
+        ]
+    } else {
+        // ▸ : pointing right
+        vec![
+            Pos2::new(arrow_center.x - s * 0.6, arrow_center.y - s),
+            Pos2::new(arrow_center.x + s * 0.7, arrow_center.y),
+            Pos2::new(arrow_center.x - s * 0.6, arrow_center.y + s),
+        ]
+    };
+    ui.painter().add(Shape::convex_polygon(
+        triangle,
+        arrow_color,
+        Stroke::NONE,
+    ));
+    if arrow_resp.clicked() {
+        *toggle_expand = true;
+        return;
+    }
+    // Remove button (every source, including the demo library): painted ×.
+    let rm_center = Pos2::new(rect.right() - 30.0, rect.center().y);
+    let rm_rect = Rect::from_center_size(rm_center, Vec2::splat(30.0));
+    let rm_resp =
+        ui.interact(rm_rect, Id::new("src-remove").with(source.id), Sense::click())
+            .on_hover_text("Remove source");
+    let rm_color = if rm_resp.hovered() {
+        Color32::from_rgb(235, 90, 120)
+    } else {
+        TEXT_MUTED
+    };
+    paint_x(ui, rm_center, 5.5, rm_color);
+    if rm_resp.clicked() {
+        *action = SourceRowAction::Remove;
+        return;
+    }
+    // Rescan button (local folders only): painted circular arrow glyph.
+    if source.folder.is_some() {
+        let rs_center = Pos2::new(rect.right() - 80.0, rect.center().y);
+        let rs_rect = Rect::from_center_size(rs_center, Vec2::splat(32.0));
+        let rs_resp = ui
+            .interact(rs_rect, Id::new("src-rescan").with(source.id), Sense::click())
+            .on_hover_text("Rescan folder");
+        let rs_color = if rs_resp.hovered() { TEXT } else { TEXT_MUTED };
+        // ⟳ : circle with an arrow head at the top right.
+        let r = 6.0;
+        ui.painter().add(Shape::circle_stroke(
+            rs_center,
+            r,
+            Stroke::new(1.8_f32, rs_color),
+        ));
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                Pos2::new(rs_center.x + r * 0.35, rs_center.y - r - 3.0),
+                Pos2::new(rs_center.x + r + 3.0, rs_center.y - r * 0.2),
+                Pos2::new(rs_center.x + r * 0.9, rs_center.y - r * 0.15),
+            ],
+            rs_color,
+            Stroke::NONE,
+        ));
+        if rs_resp.clicked() {
+            *action = SourceRowAction::Rescan;
+            return;
+        }
+    }
+    // Clicking the row body also toggles expansion.
+    if response.clicked() {
+        *toggle_expand = true;
+    }
 }
+
+/// Crisp painted × icon centered at `center`.
+fn paint_x(ui: &Ui, center: Pos2, arm: f32, color: Color32) {
+    ui.painter().line_segment(
+        [
+            Pos2::new(center.x - arm, center.y - arm),
+            Pos2::new(center.x + arm, center.y + arm),
+        ],
+        Stroke::new(2.0_f32, color),
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(center.x - arm, center.y + arm),
+            Pos2::new(center.x + arm, center.y - arm),
+        ],
+        Stroke::new(2.0_f32, color),
+    );
+}
+
+/// Whether the pointer currently sits inside `rect` (for hand-painted cards
+/// whose background rect is not itself interactive).
+fn rect_contains_pointer(ui: &Ui, rect: Rect) -> bool {
+    ui.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)))
+}
+

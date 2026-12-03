@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod library;
+mod lyrics;
 mod sources;
 
 use eframe::egui;

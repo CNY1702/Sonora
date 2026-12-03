@@ -1,0 +1,489 @@
+//! Synced lyrics: LRC file discovery and `[mm:ss.xx]` timestamp parsing.
+//! Sources: a sibling `.lrc` file next to the audio track, embedded
+//! lyrics tags (parsed as LRC, per the `ItemKey::Lyrics` convention),
+//! or an online fetch from LRCLIB when local sources come up empty.
+
+use std::path::Path;
+use std::time::Duration;
+
+use lofty::file::TaggedFileExt;
+use lofty::probe::read_from_path;
+use lofty::tag::ItemKey;
+
+#[derive(Clone)]
+pub struct LyricLine {
+    pub time: Duration,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub enum Lyrics {
+    /// Real lyrics with timestamps, sorted by time.
+    Synced(Vec<LyricLine>),
+    /// A background online fetch is in flight.
+    Searching,
+    /// The online fetch failed; carries the reason for display.
+    Error(String),
+    /// Track has no lyrics source at all.
+    None,
+}
+
+/// Outcome of a background online lyrics fetch, including the failure
+/// reason so the UI can show exactly what happened.
+#[derive(Clone)]
+pub enum LyricsFetch {
+    Found(Vec<LyricLine>),
+    NotFound,
+    Error(String),
+}
+
+/// Load synced lyrics for an audio file: sibling `.lrc` first, then
+/// embedded `ItemKey::Lyrics` tags parsed as LRC.
+pub fn load_for(path: &Path) -> Lyrics {
+    if let Some(lrc_path) = lrc_sibling(path) {
+        if let Ok(text) = std::fs::read_to_string(&lrc_path) {
+            let lines = parse_lrc(&text);
+            if !lines.is_empty() {
+                return Lyrics::Synced(lines);
+            }
+        }
+    }
+    // Embedded lyrics tags (some formats store LRC text there).
+    if let Ok(tagged) = read_from_path(path) {
+        if let Some(tag) = tagged.primary_tag() {
+            if let Some(text) = tag.get_string(ItemKey::Lyrics) {
+                let lines = parse_lrc(text);
+                if !lines.is_empty() {
+                    return Lyrics::Synced(lines);
+                }
+            }
+        }
+    }
+    Lyrics::None
+}
+
+// ---------------------------------------------------------------------------
+// LRCLIB online lookup
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+#[allow(non_snake_case)]
+struct LrcLibResponse {
+    #[serde(default)]
+    syncedLyrics: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[allow(non_snake_case)]
+struct LrcLibSearchItem {
+    #[serde(default)]
+    syncedLyrics: Option<String>,
+}
+
+/// Keywords marking YouTube/web-download suffix junk in titles.
+const JUNK_KEYWORDS: [&str; 9] = [
+    "official", "lyric", "video", "audio", "mv", "visualizer", "hd", "4k", "sub",
+];
+
+/// Clean a track title for online search: strip smart/straight quotes, cut
+/// everything after a `|` (YouTube metadata separator), and cut at the first
+/// `(`, `[`, or `-` whose following text holds a junk keyword.
+/// `"“Golden” Official Lyric Video | KPop Demon Hunters"` -> `"Golden"`.
+pub fn clean_search_title(raw: &str) -> String {
+    // 1. Strip surrounding/straight quotes anywhere.
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '"' && c != '“' && c != '”' && c != '\'' && c != '‘' && c != '’')
+        .collect();
+    // 2. `|` separates appended metadata in web-ripped titles: always cut.
+    if let Some(pos) = cleaned.find('|') {
+        cleaned.truncate(pos);
+    }
+    // 3. Cut at `(` or `[` when the tail holds a junk keyword.
+    for sep in ['(', '['] {
+        if let Some(pos) = cleaned.find(sep) {
+            let tail = &cleaned[pos + 1..];
+            let tail_lower = tail.to_lowercase();
+            if JUNK_KEYWORDS.iter().any(|k| tail_lower.contains(k)) {
+                cleaned.truncate(pos);
+            }
+        }
+    }
+    // 4. For '-' check every occurrence: only cut when the tail has a keyword.
+    while let Some(pos) = cleaned.find('-') {
+        let tail = &cleaned[pos + 1..];
+        let tail_lower = tail.to_lowercase();
+        if JUNK_KEYWORDS.iter().any(|k| tail_lower.contains(k)) {
+            cleaned.truncate(pos);
+        } else {
+            break;
+        }
+    }
+    // 5. Word-level cut: truncate at the first standalone junk word
+    // ("Golden Official Lyric Video" -> "Golden").
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if let Some(cut) = words.iter().position(|w| {
+        let wl = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        JUNK_KEYWORDS.contains(&wl.as_str())
+    }) {
+        if cut > 0 {
+            cleaned = words[..cut].join(" ");
+        }
+    }
+    cleaned.trim().to_owned()
+}
+
+/// Shared HTTP agent: NativeTls provider (Windows SChannel — avoids the
+/// `ring` C dependency), 6-second global timeout, and the User-Agent header
+/// LRCLIB's API guidelines require.
+fn lrc_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_global(Some(Duration::from_secs(6)))
+        .user_agent("rustify-player/0.1.0")
+        .build()
+        .into()
+}
+
+fn parse_lrc_response(body: &str) -> Option<Vec<LyricLine>> {
+    let lines = parse_lrc(body);
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// Collapse runs of whitespace into single spaces and trim.
+fn normalize_query(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<&str>>().join(" ")
+}
+
+/// True when the artist is a meaningless placeholder that should be
+/// omitted from searches.
+fn is_placeholder_artist(artist: &str) -> bool {
+    let a = artist.trim().to_lowercase();
+    a.is_empty() || a == "unknown artist" || a == "unknown" || a == "various artists"
+}
+
+/// Noise words that mark pipe segments as junk rather than useful context.
+const SEGMENT_NOISE: [&str; 8] = [
+    "official", "lyric", "video", "audio", "mv", "visualizer", "sony", "animation",
+];
+
+/// Extract the best secondary search segment from the original title's
+/// pipe-separated tail (e.g. `"KPop Demon Hunters"`), skipping noise
+/// segments like "Official Lyric Video" or "Sony Animation".
+fn secondary_segment(raw: &str) -> Option<String> {
+    for segment in raw.split('|').skip(1) {
+        let segment = clean_search_title(segment.trim());
+        if segment.is_empty() {
+            continue;
+        }
+        let lower = segment.to_lowercase();
+        let noisy = SEGMENT_NOISE
+            .iter()
+            .any(|n| lower.contains(n));
+        if !noisy {
+            return Some(segment);
+        }
+    }
+    None
+}
+
+/// Query `https://lrclib.net/api/get`; if that fails or returns no synced
+/// lyrics, fall back to `/api/search` — first `q=<title> <secondary segment>`
+/// (e.g. "Golden KPop Demon Hunters"), then `q=<title>`, then
+/// `q=<title> <artist>` when the artist is a real name — picking the first
+/// result with non-empty `syncedLyrics`. Runs on a background thread only.
+/// Every exit path returns a `LyricsFetch` outcome with the failure reason
+/// attached so the `Searching` state always resolves visibly.
+pub fn fetch_online(
+    title: &str,
+    artist: &str,
+    duration: Duration,
+) -> LyricsFetch {
+    let agent = lrc_agent();
+    let cleaned_title = clean_search_title(title);
+    let cleaned_artist = clean_search_title(artist);
+    let mut last_error: Option<String> = None;
+
+    // 1. Exact-match get endpoint (skip when the artist is a placeholder —
+    // /api/get requires an accurate artist name).
+    if !is_placeholder_artist(&cleaned_artist) {
+        let get_url = "https://lrclib.net/api/get";
+        let duration_secs = duration.as_secs().to_string();
+        let get_result = agent
+            .get(get_url)
+            .query("track_name", &cleaned_title)
+            .query("artist_name", &cleaned_artist)
+            .query("duration", &duration_secs)
+            .call();
+        match get_result {
+            Ok(mut response) => {
+                match response.body_mut().read_json::<LrcLibResponse>() {
+                    Ok(parsed) => {
+                        if let Some(text) = parsed.syncedLyrics.as_deref() {
+                            if let Some(lines) = parse_lrc_response(&text) {
+                                return LyricsFetch::Found(lines);
+                            }
+                        }
+                    }
+                    Err(e) => last_error = Some(format!("Lyrics error: {e}")),
+                }
+            }
+            Err(e) => last_error = Some(format!("Lyrics error: {e}")),
+        }
+    }
+
+    // 2. Search fallback: "<title> <secondary segment>" first (best match),
+    // then the plain title, then "<title> <artist>" for real artists.
+    let search_url = "https://lrclib.net/api/search";
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(segment) = secondary_segment(title) {
+        queries.push(normalize_query(&format!("{cleaned_title} {segment}")));
+    }
+    queries.push(normalize_query(&cleaned_title));
+    if !is_placeholder_artist(&cleaned_artist) {
+        queries.push(normalize_query(&format!("{cleaned_title} {cleaned_artist}")));
+    }
+    for q in queries {
+        if q.trim().is_empty() {
+            continue;
+        }
+        let search_result = agent.get(search_url).query("q", &q).call();
+        match search_result {
+            Ok(mut response) => {
+                match response.body_mut().read_json::<Vec<LrcLibSearchItem>>() {
+                    Ok(items) => {
+                        for item in items {
+                            if let Some(text) = item.syncedLyrics.as_deref() {
+                                if let Some(lines) = parse_lrc_response(&text) {
+                                    return LyricsFetch::Found(lines);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => last_error = Some(format!("Lyrics error: {e}")),
+                }
+            }
+            Err(e) => last_error = Some(format!("Lyrics error: {e}")),
+        }
+    }
+    // HTTP-level failure beats a plain "not found" so errors stay visible.
+    match last_error {
+        Some(err) => LyricsFetch::Error(err),
+        None => LyricsFetch::NotFound,
+    }
+}
+
+/// In-memory cache of online-lyrics results keyed by track id.
+pub struct OnlineLyricsCache {
+    cache: std::collections::HashMap<u32, Lyrics>,
+}
+
+impl Default for OnlineLyricsCache {
+    fn default() -> Self {
+        Self {
+            cache: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl OnlineLyricsCache {
+    pub fn get(&self, track_id: u32) -> Option<&Lyrics> {
+        self.cache.get(&track_id)
+    }
+
+    pub fn insert(&mut self, track_id: u32, lyrics: Lyrics) {
+        self.cache.insert(track_id, lyrics);
+    }
+}
+
+
+/// `song.mp3` -> `song.lrc` in the same folder.
+fn lrc_sibling(path: &Path) -> Option<std::path::PathBuf> {
+    let stem = path.file_stem()?;
+    let mut sibling = path.parent()?.to_path_buf();
+    sibling.push(stem);
+    sibling.set_extension("lrc");
+    sibling.exists().then_some(sibling)
+}
+
+/// Parse LRC text with `[mm:ss.xx]` timestamps. Lines without a valid
+/// timestamp are skipped; multiple timestamps on one line each emit a copy.
+pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
+    let mut lines: Vec<LyricLine> = Vec::new();
+    for raw in text.lines() {
+        let raw = raw.trim_start();
+        // Consume every leading [mm:ss.xx] tag on the line.
+        let mut times: Vec<Duration> = Vec::new();
+        let mut rest = raw;
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else { break };
+            let inner = &rest[1..end];
+            if let Some(time) = parse_timestamp(inner) {
+                times.push(time);
+            } else if !times.is_empty() || !inner.contains(':') {
+                // Metadata tags like [ti:title] or [by:author] — skip.
+                if times.is_empty() {
+                    break;
+                }
+            }
+            rest = &rest[end + 1..];
+        }
+        let text = rest.trim();
+        if text.is_empty() {
+            continue;
+        }
+        for time in times {
+            lines.push(LyricLine {
+                time,
+                text: text.to_owned(),
+            });
+        }
+    }
+    lines.sort_by_key(|l| l.time);
+    lines
+}
+
+/// Parse `mm:ss`, `mm:ss.xx`, or `mm:ss:xx` (some writers use colons).
+fn parse_timestamp(s: &str) -> Option<Duration> {
+    let mut parts = s.splitn(2, ':');
+    let mins: u64 = parts.next()?.parse().ok()?;
+    let rest = parts.next()?;
+    // Seconds and optional fractional part (`ss.xx` or `ss,xx`).
+    let rest = rest.replace(',', ".");
+    let mut sec_parts = rest.splitn(2, '.');
+    let secs: f64 = sec_parts.next()?.parse().ok()?;
+    let frac: f64 = sec_parts
+        .next()
+        .and_then(|f| f.parse::<f64>().ok())
+        .map(|f| f / 10f64.powi(f.to_string().len() as i32))
+        .unwrap_or(0.0);
+    let total = mins as f64 * 60.0 + secs + frac;
+    if total.is_finite() && total >= 0.0 {
+        Some(Duration::from_secs_f64(total))
+    } else {
+        None
+    }
+}
+
+/// Index of the active line for a playback position (the last line whose
+/// time has been reached), or `None` before the first line.
+pub fn active_line_index(lines: &[LyricLine], pos: Duration) -> Option<usize> {
+    lines.partition_point(|l| l.time <= pos).checked_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_lrc() {
+        let text = "[ti:Title]\n[00:08.00]City lights spill\n[00:14.50]I count the streetcars\n[01:02]Every window\n";
+        let lines = parse_lrc(text);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].time, Duration::from_secs(8));
+        assert_eq!(lines[1].time, Duration::from_millis(14500));
+        assert_eq!(lines[2].time, Duration::from_secs(62));
+        assert_eq!(lines[0].text, "City lights spill");
+    }
+
+    #[test]
+    fn skips_untimestamped_lines() {
+        let text = "no timestamp here\n[00:05.00]real line\nplain text again\n";
+        let lines = parse_lrc(text);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "real line");
+    }
+
+    #[test]
+    fn handles_multi_tags_per_line() {
+        let text = "[00:10.00][00:50.00]repeated line\n";
+        let lines = parse_lrc(text);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].time, Duration::from_secs(50));
+    }
+
+    #[test]
+    fn active_line_index_tracks_position() {
+        let lines = parse_lrc("[00:05.00]a\n[00:10.00]b\n[00:15.00]c\n");
+        assert_eq!(active_line_index(&lines, Duration::from_secs(3)), None);
+        assert_eq!(active_line_index(&lines, Duration::from_secs(5)), Some(0));
+        assert_eq!(active_line_index(&lines, Duration::from_secs(12)), Some(1));
+        assert_eq!(active_line_index(&lines, Duration::from_secs(99)), Some(2));
+    }
+
+    #[test]
+    fn timestamp_formats() {
+        assert_eq!(parse_timestamp("00:08"), Some(Duration::from_secs(8)));
+        assert_eq!(parse_timestamp("01:02.5"), Some(Duration::from_millis(62500)));
+        assert_eq!(parse_timestamp("00:08,25"), Some(Duration::from_millis(8250)));
+        assert_eq!(parse_timestamp("bad"), None);
+        assert_eq!(parse_timestamp("mm:ss"), None);
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::clean_search_title;
+
+    #[test]
+    fn strips_quotes_and_official_suffixes() {
+        assert_eq!(
+            clean_search_title("“Golden” Official Lyric Video | KPop Demon Hunters | Sony Animation"),
+            "Golden"
+        );
+    }
+
+    #[test]
+    fn keeps_normal_titles_intact() {
+        assert_eq!(clean_search_title("Neon Corridor"), "Neon Corridor");
+        assert_eq!(clean_search_title("Back In Black"), "Back In Black");
+    }
+
+    #[test]
+    fn cuts_parens_and_brackets_with_keywords() {
+        assert_eq!(
+            clean_search_title("Bohemian Rhapsody (Official Video)"),
+            "Bohemian Rhapsody"
+        );
+        assert_eq!(
+            clean_search_title("Lemon [MV Audio]"),
+            "Lemon"
+        );
+    }
+
+    #[test]
+    fn keeps_dash_when_not_junk() {
+        // "A-less" has a dash but no junk keyword: keep it.
+        assert_eq!(clean_search_title("Half-Life Soundtrack"), "Half-Life Soundtrack");
+    }
+
+    #[test]
+    fn extracts_secondary_segment_ignoring_noise() {
+        use super::secondary_segment;
+        assert_eq!(
+            secondary_segment("Golden Official Lyric Video | KPop Demon Hunters | Sony Animation"),
+            Some("KPop Demon Hunters".to_owned())
+        );
+        // All noise: no secondary segment.
+        assert_eq!(secondary_segment("Golden | Official Audio | Sony Pictures Animation"), None);
+    }
+
+    #[test]
+    fn normalizes_double_spaces_and_placeholders() {
+        use super::{is_placeholder_artist, normalize_query};
+        assert_eq!(normalize_query("One Direction  Night Changes"), "One Direction Night Changes");
+        assert!(is_placeholder_artist("Unknown Artist"));
+        assert!(is_placeholder_artist(""));
+        assert!(!is_placeholder_artist("One Direction"));
+    }
+
+    #[test]
+    fn cleans_artist_too() {
+        assert_eq!(clean_search_title("Sia ““Unstoppable””"), "Sia Unstoppable");
+    }
+}
