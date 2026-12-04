@@ -43,6 +43,7 @@ const BADGE_PALETTE: [(Color32, Color32); 6] = [
 // ---------------------------------------------------------------------------
 
 #[derive(Default, PartialEq, Clone, Copy)]
+#[derive(Debug)]
 pub enum Page {
     #[default]
     Home,
@@ -60,6 +61,47 @@ pub enum Page {
 pub enum NavState {
     Page(Page),
     Search(String),
+}
+
+/// One entry in the unified playback queue: either a local library track
+/// id or an online (YouTube Music) track.
+#[derive(Clone, Debug)]
+pub enum QueueItem {
+    Local(u32),
+    Online(crate::youtube::OnlineTrack),
+}
+
+impl QueueItem {
+    /// Stable identity string ("loc:<id>" / "yt:<video id>").
+    fn key(&self) -> String {
+        match self {
+            QueueItem::Local(id) => format!("loc:{id}"),
+            QueueItem::Online(t) => format!("yt:{}", t.id),
+        }
+    }
+}
+
+/// Repeat behavior for auto-advance and the transport button cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+/// Mouse + keyboard intent captured by a row click, resolved by the view.
+#[derive(Clone, Debug)]
+pub enum RowClick {
+    /// Plain click: solo-select.
+    Select,
+    /// Double click: play immediately.
+    Play,
+    /// Ctrl+click: toggle membership.
+    Toggle,
+    /// Shift+click: range-select from the anchor.
+    Range,
+    /// Right-click: selection-first context menu.
+    Context,
 }
 
 pub struct PlayerApp {
@@ -87,7 +129,65 @@ pub struct PlayerApp {
     pre_mute_volume: f32,
     search_text: String,
     shuffle: bool,
-    repeat: bool,
+    /// Unified playback queue for every source view (search results, local
+    /// tracks, liked songs, playlists). Auto-advance navigates this list.
+    playback_queue: Vec<QueueItem>,
+    /// Position in `playback_queue` of the currently playing item.
+    queue_index: Option<usize>,
+    /// Repeat behavior cycled by the transport button.
+    repeat_mode: RepeatMode,
+    /// True while a queue-driven play is in flight (auto-advance/skip),
+    /// preventing play_track/play_online_track from rebuilding the queue.
+    suppress_queue_build: bool,
+    // --- Multi-selection state (Spotify-style) ---
+    /// Indices of the selected rows in the active list.
+    selected_indices: std::collections::BTreeSet<usize>,
+    /// Anchor for Shift+Click range selection.
+    selection_anchor: Option<usize>,
+    /// The view the selection belongs to; a view switch or new search
+    /// clears the selection.
+    selection_view_key: String,
+    /// Ctrl held this frame (Shift+Click range preserving existing selection).
+    ctrl_held: bool,
+    /// Open right-click context menu target (which view it was raised in).
+    open_track_context_menu: Option<ContextMenuTarget>,
+    /// Screen position the menu was opened at (frozen on right-click).
+    context_menu_pos: Option<egui::Pos2>,
+    /// Most recent secondary-click position this frame (raise sites read it).
+    last_secondary_click_pos: Option<egui::Pos2>,
+    /// Whether the context menu is currently rendered.
+    context_menu_open: bool,
+    /// True when any track row handled a left/double/right click this frame
+    /// (prevents empty-space click from clearing the selection).
+    track_row_clicked_this_frame: bool,
+    /// True when a click landed inside the open context menu this frame.
+    context_menu_clicked_this_frame: bool,
+    /// Lyrics auto-scroll: last lyric line index scrolled into view —
+    /// auto-scroll fires only when the ACTIVE line CHANGES, not every frame.
+    last_scrolled_lyric_idx: Option<usize>,
+    /// Track identity for resetting scroll state when playback switches.
+    last_scrolled_track_id: Option<String>,
+    /// True when the user manually scrolled the lyrics panel away from the
+    /// active line; disables auto-scroll until the next line transition.
+    lyrics_follow_disabled: bool,
+    /// Global UI text/UI scale (1.0 = default; clamped 0.80..=1.50).
+    pub ui_scale: f32,
+    /// "Add to Playlist" submenu expanded inside the open context menu.
+    playlist_submenu_expanded: bool,
+    /// Queue source that triggered YouTube Music radio recommendations
+    /// ("yt:<id>" of the last song that ran out of queue); prevents
+    /// duplicate recommendation fetches.
+    radio_fetch_key: Option<String>,
+    /// Incoming YouTube Music "Up Next" recommendation results:
+    /// (anchor video id, recommended tracks).
+    yt_radio_rx: std::sync::mpsc::Receiver<(String, Vec<crate::youtube::OnlineTrack>)>,
+    yt_radio_tx: std::sync::mpsc::Sender<(String, Vec<crate::youtube::OnlineTrack>)>,
+    /// Thumbnail texture cache keyed by image URL; `None` = load failed or
+    /// still in flight (monogram badge fallback shows).
+    thumbnail_cache: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// Incoming loaded thumbnails: (url, rgba bytes, width, height).
+    thumbnail_rx: std::sync::mpsc::Receiver<(String, Vec<u8>, u32, u32)>,
+    thumbnail_tx: std::sync::mpsc::Sender<(String, Vec<u8>, u32, u32)>,
     /// Wall-clock time of the last periodic folder rescan.
     last_rescan: Option<std::time::Instant>,
     /// Which source rows are expanded in the Sources view.
@@ -110,11 +210,22 @@ pub struct PlayerApp {
     /// Query the displayed `online_results` belong to.
     online_results_for: String,
     /// Incoming completed yt-dlp searches: (query, result).
-    yt_search_rx: std::sync::mpsc::Receiver<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
-    yt_search_tx: std::sync::mpsc::Sender<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
+    yt_search_rx: std::sync::mpsc::Receiver<
+        (String, Result<(Vec<Vec<crate::youtube::OnlineTrack>>, Option<String>), String>),
+    >,
+    yt_search_tx: std::sync::mpsc::Sender<
+        (String, Result<(Vec<Vec<crate::youtube::OnlineTrack>>, Option<String>), String>),
+    >,
     /// Incoming stream-resolution results: (video id, stream URL or error).
     yt_stream_rx: std::sync::mpsc::Receiver<(String, Result<String, String>)>,
     yt_stream_tx: std::sync::mpsc::Sender<(String, Result<String, String>)>,
+    /// Incoming next-page continuation results: (token used, result).
+    search_page_rx: std::sync::mpsc::Receiver<
+        (String, Result<crate::youtube::SongSearchPage, String>),
+    >,
+    search_page_tx: std::sync::mpsc::Sender<
+        (String, Result<crate::youtube::SongSearchPage, String>),
+    >,
     /// Incoming buffered online audio: (video id, title, duration, bytes).
     yt_bytes_rx: std::sync::mpsc::Receiver<(String, String, u32, Vec<u8>)>,
     yt_bytes_tx: std::sync::mpsc::Sender<(String, String, u32, Vec<u8>)>,
@@ -134,6 +245,15 @@ pub struct PlayerApp {
     online_liked: std::collections::HashSet<String>,
     /// Online result whose "+" add-to-playlist menu is open (video id).
     online_add_menu: Option<String>,
+    /// Paginated online search results: pages[0] is the initial search,
+    /// later pages come from YouTube Music continuation tokens.
+    search_pages: Vec<Vec<crate::youtube::OnlineTrack>>,
+    /// Currently displayed page index into `search_pages`.
+    search_page_index: usize,
+    /// Continuation token for the page AFTER the last one in `search_pages`.
+    search_continuation: Option<String>,
+    /// True while a background continuation fetch is in flight.
+    search_page_loading: bool,
     /// Track (local or online) pending "add to playlist": (key, title).
     add_menu_track: Option<(String, String)>,
     /// Auto-dismissing toast banner: (message, shown-at instant).
@@ -156,6 +276,26 @@ pub struct PlayerApp {
     yt_search_in_flight: bool,
     /// The online track currently being buffered/played, for the bottom bar.
     online_now_playing: Option<crate::youtube::OnlineTrack>,
+    /// Search result cache keyed by normalized (lowercased, trimmed) query —
+    /// repeats and back/forward navigation return instantly.
+    /// Cached searches: all fetched pages plus the remaining continuation
+    /// token, keyed by normalized query — cached searches keep their
+    /// `Next \u{25b6}` state.
+    search_cache: std::collections::HashMap<
+        String,
+        (
+            Vec<Vec<crate::youtube::OnlineTrack>>,
+            Option<String>,
+            std::time::Instant,
+        ),
+    >,
+    /// Pre-resolved direct audio URLs keyed by video id, with the moment
+    /// they were fetched (YouTube signed URLs expire after ~6h; refresh at
+    /// 30 minutes to stay safe).
+    stream_url_cache: std::collections::HashMap<String, (String, std::time::Instant)>,
+    /// True while the current online track is resolving/downloading ("Loading
+    /// stream..." badge in the bottom bar).
+    stream_buffering: bool,
     /// Stable identity of the active track ("yt:<id>" for online, stable
     /// key for local) used to keep lyrics state consistent across the
     /// buffer-then-play transition.
@@ -169,9 +309,12 @@ impl Default for PlayerApp {
     fn default() -> Self {
         let (lyrics_tx, lyrics_rx) = std::sync::mpsc::channel();
         let (yt_search_tx, yt_search_rx) = std::sync::mpsc::channel();
+        let (search_page_tx, search_page_rx) = std::sync::mpsc::channel();
         let (yt_stream_tx, yt_stream_rx) = std::sync::mpsc::channel();
         let (yt_bytes_tx, yt_bytes_rx) = std::sync::mpsc::channel();
         let (yt_download_tx, yt_download_rx) = std::sync::mpsc::channel();
+        let (yt_radio_tx, yt_radio_rx) = std::sync::mpsc::channel();
+        let (thumbnail_tx, thumbnail_rx) = std::sync::mpsc::channel();
         Self {
             page: Page::Home,
             library: Library::placeholder(),
@@ -189,7 +332,31 @@ impl Default for PlayerApp {
             pre_mute_volume: 0.8,
             search_text: String::new(),
             shuffle: false,
-            repeat: false,
+            playback_queue: Vec::new(),
+            queue_index: None,
+            repeat_mode: RepeatMode::Off,
+            radio_fetch_key: None,
+            suppress_queue_build: false,
+            selected_indices: std::collections::BTreeSet::new(),
+            selection_anchor: None,
+            selection_view_key: String::new(),
+            ctrl_held: false,
+            open_track_context_menu: None,
+            context_menu_pos: None,
+            last_secondary_click_pos: None,
+            context_menu_open: false,
+            track_row_clicked_this_frame: false,
+            context_menu_clicked_this_frame: false,
+            last_scrolled_lyric_idx: None,
+            last_scrolled_track_id: None,
+            lyrics_follow_disabled: false,
+            ui_scale: 1.0,
+            playlist_submenu_expanded: false,
+            yt_radio_rx,
+            yt_radio_tx,
+            thumbnail_cache: std::collections::HashMap::new(),
+            thumbnail_rx,
+            thumbnail_tx,
             last_rescan: None,
             expanded_sources: std::collections::HashSet::new(),
             confirm_delete_playlist: None,
@@ -201,6 +368,8 @@ impl Default for PlayerApp {
             online_error: None,
             online_results_for: String::new(),
             yt_search_rx,
+            search_page_rx,
+            search_page_tx,
             yt_search_tx,
             yt_stream_rx,
             yt_stream_tx,
@@ -214,6 +383,10 @@ impl Default for PlayerApp {
             online_tracks: std::collections::HashMap::new(),
             online_liked: std::collections::HashSet::new(),
             online_add_menu: None,
+            search_pages: Vec::new(),
+            search_page_index: 0,
+            search_continuation: None,
+            search_page_loading: false,
             add_menu_track: None,
             toast: None,
             confirm_delete_track: None,
@@ -227,6 +400,9 @@ impl Default for PlayerApp {
             active_track_key: None,
             lyrics_fetch_key: None,
             online_now_playing: None,
+            search_cache: std::collections::HashMap::new(),
+            stream_url_cache: std::collections::HashMap::new(),
+            stream_buffering: false,
         }
     }
 }
@@ -357,6 +533,7 @@ impl PlayerApp {
             online_tracks,
             volume: self.player.volume,
             muted: self.player.muted,
+            ui_scale: self.ui_scale,
             lyrics,
         }
     }
@@ -398,13 +575,55 @@ impl PlayerApp {
 
     /// Restore persisted state: playlists, likes, volume, cached lyrics, and
     /// registered folders (scanned immediately so tracks exist on frame one).
+    /// The user's Music folder (Windows known-folder lookup); None when
+    /// unavailable (non-Windows or the folder doesn't exist).
+    fn dirs_user_music() -> Option<std::path::PathBuf> {
+        // Windows: resolve via the USERPROFILE environment variable +
+        // the registered Music folder, falling back to ~/Music.
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let music = std::path::PathBuf::from(&profile).join("Music");
+            if music.is_dir() {
+                return Some(music);
+            }
+        }
+        if let Ok(profile) = std::env::var("HOME") {
+            let music = std::path::PathBuf::from(&profile).join("Music");
+            if music.is_dir() {
+                return Some(music);
+            }
+        }
+        None
+    }
+
     fn restore_state(&mut self) {
-        let Some(saved) = crate::persist::load_state() else {
+        // Purge cache files written under a bogus shared key (older builds
+        // keyed every song to "NA.m4a", so one audio file hijacked playback).
+        let stale = crate::youtube::stream_cache_dir().join("NA.m4a");
+        if stale.is_file() {
+            let _ = std::fs::remove_file(&stale);
+        }
+        let Some(mut saved) = crate::persist::load_state() else {
+            // First run (no saved state): default to the user's Music
+            // folder so the library starts from real local files.
+            if let Some(music_dir) = Self::dirs_user_music() {
+                self.add_or_rescan_folder(music_dir);
+            }
             return;
         };
-        self.library.playlists = saved.playlists;
+        // Drop ghost "demo:<title>" keys left over from the removed built-in
+        // demo library so playlists/likes never reference phantom tracks.
+        saved.playlists = saved
+            .playlists
+            .into_iter()
+            .map(|mut pl| {
+                pl.track_keys.retain(|k| !k.starts_with("demo:"));
+                pl
+            })
+            .collect();
+        self.library.playlists = saved.playlists.clone();
         self.player.volume = saved.volume.clamp(0.0, 1.0);
         self.player.muted = saved.muted;
+        self.ui_scale = saved.ui_scale.clamp(0.80, 1.50);
         self.pre_mute_volume = self.player.volume;
         if let Some(player) = self.player.live_player_pub() {
             player.set_volume(if self.player.muted {
@@ -417,7 +636,13 @@ impl PlayerApp {
             self.online_lyrics.insert_key(entry.key, entry.lyrics);
         }
         // Scan saved folders first so local tracks exist before liked keys
-        // and playlist keys are resolved against them.
+        // and playlist keys are resolved against them. A state file with no
+        // folders (older demo-only build) defaults to the Music folder.
+        if saved.folders.is_empty() {
+            if let Some(music_dir) = Self::dirs_user_music() {
+                self.add_or_rescan_folder(music_dir);
+            }
+        }
         for folder in &saved.folders {
             let path = std::path::PathBuf::from(folder);
             if path.is_dir() {
@@ -435,10 +660,14 @@ impl PlayerApp {
                     title: saved_track.title,
                     channel: saved_track.artist,
                     duration_secs: saved_track.duration_secs,
+                    thumbnail_url: None,
                 },
             );
         }
         for key in &saved.liked_keys {
+            if key.starts_with("demo:") {
+                continue; // ghost demo entry: skip
+            }
             if key.starts_with("yt:") {
                 let id = key.trim_start_matches("yt:").to_owned();
                 if self.online_tracks.contains_key(key) {
@@ -550,6 +779,9 @@ impl PlayerApp {
     }
 
     fn play_track(&mut self, id: u32) {
+        if !self.suppress_queue_build {
+            self.build_queue_for_current_view(false, "");
+        }
         if let Some(track) = self.library.track(id).cloned() {
             let duration = std::time::Duration::from_secs(u64::from(track.duration_secs));
             let path = track.path.clone();
@@ -678,13 +910,63 @@ impl PlayerApp {
 
     /// Dispatch an online search for `query` on a background thread, unless
     /// one is already in flight for exactly this query.
+    /// Search-cache maintenance: expire entries older than 15 minutes and
+    /// cap the cache at 30 queries (evicting the least-recently-inserted).
+    fn evict_stale_search_cache(&mut self) {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+        self.search_cache
+            .retain(|_, (_, _, at)| at.elapsed() < TTL);
+        // Track insert times: the value's Instant is the page-fetch time
+        // used as the recency marker.
+        while self.search_cache.len() > 30 {
+            if let Some(oldest) = self
+                .search_cache
+                .iter()
+                .min_by_key(|(_, (_, _, at))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                self.search_cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn dispatch_online_search(&mut self, query: String) {
         if query.is_empty() || self.last_dispatched_query == query {
             return;
         }
-        self.last_dispatched_query = query.clone();
+        // A new search invalidates the current multi-selection, closes any
+        // open context menu, and clears stale results so old artist songs
+        // never linger while the new search loads.
+        self.selected_indices.clear();
+        self.selection_anchor = None;
+        self.context_menu_open = false;
+        self.open_track_context_menu = None;
+        self.online_results.clear();
+        self.online_results_for.clear();
+        // Case-insensitive dedup: "Andy Lau" and "andy lau" are the same
+        // query for both the cache and the in-flight guard.
+        self.last_dispatched_query = query.trim().to_lowercase();
+        let query = query.trim().to_owned();
         // Searching navigates: record it explicitly in history.
         self.navigate_to_search(query.clone());
+        // Cache hit: show results immediately, no yt-dlp round-trip.
+        // Entries expire after 15 minutes so repeated searches don't serve
+        // stale results, and the cache holds at most 30 queries.
+        let cache_key = query.trim().to_lowercase();
+        self.evict_stale_search_cache();
+        if let Some((pages, continuation, _)) = self.search_cache.get(&cache_key).cloned() {
+            // Restore the full pagination set (all pages + next token).
+            self.search_pages = pages.clone();
+            self.search_page_index = 0;
+            self.search_continuation = continuation;
+            self.online_results = pages[0].clone();
+            self.online_results_for = cache_key;
+            self.online_error = None;
+            self.yt_search_in_flight = false;
+            return;
+        }
         let Some((cmd, _)) = &self.ytdlp else {
             return;
         };
@@ -693,32 +975,65 @@ impl PlayerApp {
         let q = query.clone();
         self.yt_search_in_flight = true;
         std::thread::spawn(move || {
-            let result = crate::youtube::search(&cmd, &q, 10);
+            // Primary: InnerTube Songs filter over HTTPS — exact official
+            // studio songs, real artists/durations, no yt-dlp process.
+            // The fallback (yt-dlp) pre-splits its 45 results into
+            // 15-track pages; page 1 is shown now, the rest feed Next.
+            let result = match crate::youtube::innertube_song_search(&q) {
+                Ok((tracks, cont)) if !tracks.is_empty() => {
+                    Ok((vec![tracks], cont))
+                }
+                _ => crate::youtube::search(&cmd, &q, 10).map(|pages| (pages, None)),
+            };
             let _ = tx.send((q, result));
         });
     }
 
     /// Drain finished yt-dlp searches; if the result belongs to the live
-    /// query, refresh the Online Results list.
+    /// query, refresh the Online Results list. No audio pre-resolution
+    /// happens here — a track's stream URL is only resolved when the user
+    /// explicitly clicks Play (prefetching wasted bandwidth on tracks
+    /// nobody plays and delayed search completion).
     fn poll_yt_search(&mut self) {
         let query = self.search_text.trim().to_lowercase();
         let mut completed = false;
         while let Ok((q, result)) = self.yt_search_rx.try_recv() {
             completed = true;
-            if q != query {
-                continue;
-            }
             match result {
-                Ok(tracks) => {
+                Ok((pages, continuation)) => {
+                    let tracks = pages.into_iter().next().unwrap_or_default();
+                    // Cache page 1 + continuation token by normalized query
+                    // so repeats restore their Next state instantly.
+                    self.search_cache.insert(
+                        q.trim().to_lowercase(),
+                        (
+                            vec![tracks.clone()],
+                            continuation.clone(),
+                            std::time::Instant::now(),
+                        ),
+                    );
+                    if q != query {
+                        continue;
+                    }
+                    // Fresh search: replace the whole pagination set.
+                    self.search_pages = vec![tracks.clone()];
+                    self.search_page_index = 0;
+                    self.search_continuation = continuation;
                     self.online_results = tracks;
                     self.online_error = None;
                 }
                 Err(err) => {
+                    if q != query {
+                        continue;
+                    }
+                    self.search_pages.clear();
+                    self.search_page_index = 0;
+                    self.search_continuation = None;
                     self.online_results.clear();
                     self.online_error = Some(err);
                 }
             }
-            self.online_results_for = q;
+            self.online_results_for = q.trim().to_lowercase();
         }
         if completed {
             self.yt_search_in_flight = false;
@@ -728,47 +1043,220 @@ impl PlayerApp {
         }
     }
 
-    /// Start playing an online track: a background thread pipes yt-dlp's
-    /// stdout (bestaudio m4a) into memory, decodes with rodio, and kicks off
-    /// an LRCLIB lyrics search with the video title/channel. The lyrics
-    /// lookup runs exactly once per "yt:<id>" key — restarting playback of
-    /// the same track never resets a loading/loaded lyrics panel.
-    fn play_online_track(&mut self, video_id: String, title: String, channel: String, duration_secs: u32) {
-        if self.yt_loading.contains(&video_id) {
+    /// Drain completed next-page continuation fetches: append the page to
+    /// `search_pages` and show it.
+    fn poll_search_page(&mut self) {
+        let mut changed = false;
+        while let Ok((continuation, result)) = self.search_page_rx.try_recv() {
+            self.search_page_loading = false;
+            if let Ok((tracks, next)) = result {
+                if self.search_continuation.as_deref() == Some(continuation.as_str()) {
+                    self.search_pages.push(tracks.clone());
+                    self.search_continuation = next.clone();
+                    self.search_page_index = self.search_pages.len() - 1;
+                    self.online_results = tracks;
+                    // Keep the cached entry in sync (pages + latest token).
+                    let key = self.online_results_for.clone();
+                    self.search_cache
+                        .insert(key, (self.search_pages.clone(), next.clone(), std::time::Instant::now()));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Jump to a stored page (instant) or fetch the next one from the
+    /// continuation token in the background.
+    fn go_to_search_page(&mut self, index: usize) {
+        if index < self.search_pages.len() {
+            // Cached page: switch immediately.
+            self.search_page_index = index;
+            self.online_results = self.search_pages[index].clone();
+            self.selected_indices.clear();
+            self.selection_anchor = None;
+            self.context_menu_open = false;
+            self.open_track_context_menu = None;
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
             return;
+        }
+        // Fetch the next page via the stored continuation token.
+        if self.search_page_loading {
+            return;
+        }
+        let Some(continuation) = self.search_continuation.clone() else {
+            return;
+        };
+        let Some(ctx) = self.egui_ctx.clone() else {
+            return;
+        };
+        self.search_page_loading = true;
+        self.selected_indices.clear();
+        self.selection_anchor = None;
+        self.context_menu_open = false;
+        self.open_track_context_menu = None;
+        let tx = self.search_page_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::youtube::fetch_search_continuation(&continuation);
+            let _ = tx.send((continuation, result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Pagination controls: `◀ Prev | Page N / M | Next ▶`. Rendered in
+    /// the Online Results header and at the bottom of the list.
+    fn draw_search_pagination(&mut self, ui: &mut Ui) {
+        if self.search_pages.is_empty() {
+            return;
+        }
+        // 12px left padding so `◀ Prev` is never clipped against the left
+        // edge of the scroll area.
+        ui.add_space(12.0);
+        let current = self.search_page_index + 1;
+        let total = self.search_pages.len();
+        let has_next = self.search_page_index + 1 < self.search_pages.len()
+            || self.search_continuation.is_some();
+        ui.horizontal(|ui| {
+            let prev_enabled = self.search_page_index > 0;
+            let next_enabled = has_next && !self.search_page_loading;
+            // Rounded clickable page button.
+            let page_button = |ui: &mut Ui, label: &str, enabled: bool| -> bool {
+                let text_size = ui
+                    .painter()
+                    .layout_no_wrap(
+                        label.to_owned(),
+                        FontId::proportional(12.5),
+                        Color32::TRANSPARENT,
+                    )
+                    .size();
+                let (rect, resp) = ui.allocate_exact_size(
+                    text_size + egui::vec2(24.0, 8.0),
+                    Sense::click(),
+                );
+                let bg = if enabled && resp.hovered() {
+                    Color32::from_rgb(62, 62, 62)
+                } else if enabled {
+                    Color32::from_rgb(44, 44, 44)
+                } else {
+                    Color32::from_rgb(36, 36, 36)
+                };
+                ui.painter().add(Shape::rect_filled(
+                    rect,
+                    egui::CornerRadius::same(6),
+                    bg,
+                ));
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(12.5),
+                    if enabled { ACCENT } else { TEXT_FAINT },
+                );
+                resp.clicked() && enabled
+            };
+
+            if page_button(ui, "\u{25c0} Prev", prev_enabled) {
+                let idx = self.search_page_index - 1;
+                self.go_to_search_page(idx);
+            }
+            let more_pages = self.search_continuation.is_some();
+            ui.label(
+                RichText::new(if more_pages {
+                    format!("Page {current} / {total}+")
+                } else {
+                    format!("Page {current} / {total}")
+                })
+                .size(12.5)
+                .color(TEXT_MUTED),
+            );
+            if page_button(ui, "Next \u{25b6}", next_enabled) {
+                let idx = self.search_page_index + 1;
+                self.go_to_search_page(idx);
+            }
+            if self.search_page_loading {
+                ui.label(
+                    RichText::new("Loading next page...")
+                        .size(12.0)
+                        .color(TEXT_FAINT),
+                );
+            }
+        });
+    }
+
+/// Start playing an online track. The stream URL is pre-resolved by the
+    /// search prefetch when possible (cache hit = no yt-dlp wait at all);
+    /// otherwise it resolves on a background thread and playback chains
+    /// automatically when the URL arrives. The audio itself downloads over
+    /// ranged HTTP into the %TEMP% cache. The LRCLIB lyrics lookup fires
+    /// immediately, in parallel with stream resolution.
+    fn play_online_track(&mut self, video_id: String, title: String, channel: String, duration_secs: u32) {
+        if !self.suppress_queue_build {
+            self.build_queue_for_current_view(true, &video_id);
+        }
+        if self.stream_buffering {
+            // Already loading a track; switching still allowed below.
         }
         let Some((cmd, _)) = &self.ytdlp else {
             self.online_error = Some("yt-dlp.exe not found".to_owned());
             return;
         };
-        self.yt_loading.insert(video_id.clone());
         // A new stream clears any stale red error from a previous attempt.
         self.online_error = None;
+        self.stream_buffering = true;
         // Assign the stable active key immediately, before buffering starts.
         let track_key = format!("yt:{video_id}");
         self.active_track_key = Some(track_key.clone());
         // Optimistic now-playing entry so the bottom bar shows intent.
+        // Carry the thumbnail URL from the clicked result row if present.
+        let thumbnail_url = self
+            .online_results
+            .iter()
+            .find(|t| t.id == video_id)
+            .and_then(|t| t.thumbnail_url.clone());
         self.online_now_playing = Some(crate::youtube::OnlineTrack {
             id: video_id.clone(),
             title: title.clone(),
             channel: channel.clone(),
             raw_channel: channel.clone(),
             duration_secs,
+            thumbnail_url,
         });
-        // Lyrics: fetch exactly once per key. If this track's lyrics are
-        // already loading or loaded, leave the panel untouched.
+        // Lyrics: fetch exactly once per key, in parallel with the audio —
+        // never after it. If this track's lyrics are already loading or
+        // loaded, leave the panel untouched.
         if self.lyrics_fetch_key.as_deref() != Some(track_key.as_str()) {
             self.lyrics_fetch_key = Some(track_key);
             self.current_lyrics = crate::lyrics::Lyrics::Searching;
             self.spawn_direct_lyrics_fetch(&title, &channel, duration_secs);
         }
 
-        let cmd = cmd.clone();
+        // One background call handles the whole chain: cached URL (if fresh)
+        // → InnerTube player URL (ANDROID_VR, then IOS) → on any HTTP error
+        // (403/expired signature) an automatic yt-dlp re-resolve. Bytes land
+        // on yt_bytes_rx; playback starts when they arrive.
+        let cached_url = self
+            .stream_url_cache
+            .get(&video_id)
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(4 * 3600))
+            .map(|(url, _)| url.clone());
         let bytes_tx = self.yt_bytes_tx();
         let stream_tx = self.yt_stream_tx.clone();
+        let url_tx = self.yt_stream_tx.clone();
+        let cmd = cmd.clone();
         std::thread::spawn(move || {
-            match crate::youtube::stream_audio_bytes(&cmd, &video_id) {
-                Ok(bytes) => {
+            match crate::youtube::fetch_stream_audio(&cmd, &video_id, cached_url) {
+                Ok((bytes, url)) => {
+                    // Remember the URL that actually worked so replaying
+                    // this track skips resolution entirely.
+                    if let Some(url) = url {
+                        let _ = url_tx.send((video_id.clone(), Ok(url)));
+                    }
                     let _ = bytes_tx.send((video_id, title, duration_secs, bytes));
                 }
                 Err(err) => {
@@ -808,18 +1296,50 @@ impl PlayerApp {
         });
     }
 
-    /// Drain failed online streams (success arrives through `poll_yt_bytes`).
+    /// Drain stream-audio fetch results. A resolved fresh URL is learned
+    /// implicitly: `fetch_stream_audio` re-caches nothing here, but poll
+    /// handlers apply errors to the active track only.
     fn poll_yt_stream(&mut self) {
         while let Ok((video_id, result)) = self.yt_stream_rx.try_recv() {
             self.yt_loading.remove(&video_id);
-            if self
-                .online_now_playing
-                .as_ref()
-                .map(|t| t.id == video_id)
-                .unwrap_or(false)
-            {
-                if let Err(err) = result {
-                    self.online_error = Some(err);
+            match result {
+                Ok(url) => {
+                    // URL that actually worked: cache it so replaying or
+                    // seeking this track skips yt-dlp resolution entirely.
+                    // Bounded: evict the oldest when the cap is hit.
+                    if self.stream_url_cache.len() >= 100 {
+                        if let Some(oldest) = self
+                            .stream_url_cache
+                            .iter()
+                            .min_by_key(|(_, (_, at))| *at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.stream_url_cache.remove(&oldest);
+                        }
+                    }
+                    if self.stream_url_cache.len() >= 100 {
+                        if let Some(oldest) = self
+                            .stream_url_cache
+                            .iter()
+                            .min_by_key(|(_, (_, at))| *at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.stream_url_cache.remove(&oldest);
+                        }
+                    }
+                    self.stream_url_cache
+                        .insert(video_id, (url, std::time::Instant::now()));
+                }
+                Err(err) => {
+                    if self
+                        .online_now_playing
+                        .as_ref()
+                        .map(|t| t.id == video_id)
+                        .unwrap_or(false)
+                    {
+                        self.stream_buffering = false;
+                        self.online_error = Some(err);
+                    }
                 }
             }
             if let Some(ctx) = &self.egui_ctx {
@@ -847,6 +1367,7 @@ impl PlayerApp {
             };
             let duration = std::time::Duration::from_secs(u64::from(duration_secs));
             if self.player.play_audio_bytes(bytes, duration) {
+                self.stream_buffering = false;
                 self.current_track_id = None;
                 self.queue.clear();
                 self.online_now_playing = Some(online);
@@ -857,6 +1378,7 @@ impl PlayerApp {
                 self.online_error =
                     Some("Could not decode the audio stream (unsupported format?)".to_owned());
                 self.online_now_playing = None;
+                self.stream_buffering = false;
             }
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
@@ -1120,14 +1642,11 @@ impl PlayerApp {
     /// Toggle play/pause from the bottom bar or the space key. Resuming
     /// must never re-dispatch a track: whatever is loaded in the player
     /// (a paused local file OR a paused online stream) simply continues
-    /// from its exact timestamp. A fresh start only happens when nothing
-    /// is loaded at all.
+    /// from its exact timestamp.
     fn handle_play_pause_request(&mut self) {
         match self.player.transport {
             Transport::Playing => self.player.pause(),
             Transport::Paused => self.player.play(),
-            // Stopped/idle: playing a loaded-but-stopped source resumes it;
-            // a genuinely empty player falls back to the first local track.
             Transport::Stopped => {
                 let something_loaded = self.current_track_id.is_some()
                     || self.online_now_playing.is_some();
@@ -1140,19 +1659,845 @@ impl PlayerApp {
         }
     }
 
-    fn skip_next(&mut self) {
-        let ids = self.queue_ids();
-        if ids.is_empty() {
+    /// True while a queue-driven play (auto-advance / skip) is in flight,
+    /// so play_track/play_online_track don't rebuild the queue from the
+    /// current view mid-navigation.
+    fn begin_queue_navigation(&mut self) {
+        self.suppress_queue_build = true;
+    }
+
+    fn end_queue_navigation(&mut self) {
+        self.suppress_queue_build = false;
+    }
+
+    /// Build a unified queue from the current view. Online plays mirror
+    /// the search-results list; local plays mirror the filtered library.
+    fn build_queue_for_current_view(&mut self, playing_online: bool, online_id: &str) {
+        self.playback_queue.clear();
+        self.queue_index = None;
+        if playing_online {
+            for (i, t) in self.online_results.iter().enumerate() {
+                if t.id == online_id {
+                    self.queue_index = Some(i);
+                }
+                self.playback_queue.push(QueueItem::Online(t.clone()));
+            }
+            // The played track must be in the queue even if it came from
+            // liked songs / a playlist rather than the live results list.
+            if self.queue_index.is_none() {
+                if let Some(t) = self
+                    .online_tracks
+                    .get(&format!("yt:{online_id}"))
+                    .cloned()
+                {
+                    self.queue_index = Some(self.playback_queue.len());
+                    self.playback_queue.push(QueueItem::Online(t));
+                } else if let Some(np) = &self.online_now_playing {
+                    self.queue_index = Some(self.playback_queue.len());
+                    self.playback_queue.push(QueueItem::Online(np.clone()));
+                }
+            }
+        } else {
+            for (i, t) in self.filtered_tracks().iter().enumerate() {
+                if self.current_track_id == Some(t.id) {
+                    self.queue_index = Some(i);
+                }
+                self.playback_queue.push(QueueItem::Local(t.id));
+            }
+            if self.queue_index.is_none() {
+                if let Some(id) = self.current_track_id {
+                    self.queue_index = Some(self.playback_queue.len());
+                    self.playback_queue.push(QueueItem::Local(id));
+                }
+            }
+        }
+    }
+
+    /// Play a queue item, dispatching to the right playback path.
+    fn play_queue_item(&mut self, index: usize) {
+        let Some(item) = self.playback_queue.get(index).cloned() else {
+            return;
+        };
+        self.queue_index = Some(index);
+        self.begin_queue_navigation();
+        match item {
+            QueueItem::Local(id) => self.play_track(id),
+            QueueItem::Online(track) => {
+                self.play_online_track(
+                    track.id.clone(),
+                    track.title.clone(),
+                    track.channel.clone(),
+                    track.duration_secs,
+                );
+            }
+        }
+        self.end_queue_navigation();
+    }
+
+    /// Advance to the next track according to shuffle, repeat mode and
+    /// queue position; auto-fetches YouTube Music radio recommendations at
+    /// the end of an online queue. Returns false when nothing can play.
+    fn advance_queue(&mut self) -> bool {
+        if self.playback_queue.is_empty() {
+            return false;
+        }
+        let current = self.queue_index.unwrap_or(0);
+        // RepeatOne: replay the current track from 0:00.
+        if self.repeat_mode == RepeatMode::One {
+            self.play_queue_item(current);
+            return true;
+        }
+        // Shuffle: random index, avoiding the current one when possible.
+        if self.shuffle && self.playback_queue.len() > 1 {
+            let mut next = current;
+            while next == current {
+                // std-only randomness: nanos mixed into a wide range.
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as usize ^ d.as_secs() as usize)
+                    .unwrap_or(0);
+                next = (nanos.wrapping_mul(2654435761)) % self.playback_queue.len();
+            }
+            self.play_queue_item(next);
+            return true;
+        }
+        // Sequential advance.
+        let next = current + 1;
+        if next < self.playback_queue.len() {
+            self.play_queue_item(next);
+            return true;
+        }
+        // End of queue.
+        if self.repeat_mode == RepeatMode::All {
+            self.play_queue_item(0);
+            return true;
+        }
+        // Online queues: fetch YouTube Music radio recommendations, then
+        // continue into them. Returns true once recommendations for this
+        // anchor are already appended.
+        if self.try_extend_queue_with_radio() && next < self.playback_queue.len() {
+            self.play_queue_item(next);
+            return true;
+        }
+        // Nothing to play: stop cleanly.
+        false
+    }
+
+    // ---------- Multi-selection helpers ----------
+
+    /// Current view key: changes whenever the visible list changes.
+    fn current_selection_view(&self) -> String {
+        match self.page {
+            Page::Tracks => "tracks".to_owned(),
+            Page::Liked => "liked".to_owned(),
+            Page::Search => "search".to_owned(),
+            _ => format!("{:?}", self.page),
+        }
+    }
+
+    /// Reset selection when the view or result set changes.
+    fn sync_selection_view(&mut self, key: String) {
+        if self.selection_view_key != key {
+            self.selection_view_key = key;
+            self.selected_indices.clear();
+            self.selection_anchor = None;
+        }
+    }
+
+    /// Resolve a row click into selection mutations. `row_count` bounds
+    /// range selection. Returns true when the click should also PLAY.
+    fn apply_row_click(&mut self, row_idx: usize, click: &RowClick, row_count: usize) -> bool {
+        match click {
+            RowClick::Play => {
+                self.selected_indices.clear();
+                self.selected_indices.insert(row_idx);
+                self.selection_anchor = Some(row_idx);
+                true
+            }
+            RowClick::Select => {
+                self.selected_indices.clear();
+                self.selected_indices.insert(row_idx);
+                self.selection_anchor = Some(row_idx);
+                true
+            }
+            RowClick::Toggle => {
+                if !self.selected_indices.remove(&row_idx) {
+                    self.selected_indices.insert(row_idx);
+                }
+                self.selection_anchor = Some(row_idx);
+                false
+            }
+            RowClick::Range => {
+                if let Some(anchor) = self.selection_anchor {
+                    let lo = anchor.min(row_idx);
+                    let hi = anchor.max(row_idx).min(row_count.saturating_sub(1));
+                    // Plain shift replaces; ctrl+shift preserves existing.
+                    if !self.ctrl_held {
+                        self.selected_indices.clear();
+                    }
+                    for i in lo..=hi {
+                        self.selected_indices.insert(i);
+                    }
+                } else {
+                    self.selected_indices.clear();
+                    self.selected_indices.insert(row_idx);
+                    self.selection_anchor = Some(row_idx);
+                }
+                false
+            }
+            RowClick::Context => {
+                // Right-click outside the selection: replace it. Inside:
+                // keep everything selected for batch actions.
+                if !self.selected_indices.contains(&row_idx) {
+                    self.selected_indices.clear();
+                    self.selected_indices.insert(row_idx);
+                    self.selection_anchor = Some(row_idx);
+                }
+                false
+            }
+        }
+    }
+
+    /// Selected row indices clamped to the current list length.
+    fn clamped_selection(&self, row_count: usize) -> Vec<usize> {
+        self.selected_indices
+            .iter()
+            .copied()
+            .filter(|i| *i < row_count)
+            .collect()
+    }
+
+    /// Row count of the currently visible list (for Ctrl+A).
+    fn current_list_row_count(&self) -> usize {
+        match self.page {
+            Page::Tracks => self.filtered_tracks().len(),
+            Page::Liked => self
+                .liked_track_list()
+                .len(),
+            Page::Search => self.online_results.len(),
+            _ => 0,
+        }
+    }
+
+    // ---------- Context-menu batch actions ----------
+
+    /// Snapshot of the tracks addressed by the current selection in the
+    /// active view: (local track, online track) pairs; one side is None.
+    fn selected_tracks_snapshot(
+        &self,
+    ) -> Vec<(Option<Track>, Option<crate::youtube::OnlineTrack>)> {
+        match self.open_track_context_menu.as_ref() {
+            Some(ContextMenuTarget::LocalTracks) => {
+                let tracks = self.filtered_tracks();
+                self.clamped_selection(tracks.len())
+                    .into_iter()
+                    .filter_map(|i| tracks.get(i).map(|t| (Some(t.clone()), None)))
+                    .collect()
+            }
+            Some(ContextMenuTarget::Liked) => {
+                let liked = self.liked_track_list();
+                self.clamped_selection(liked.len())
+                    .into_iter()
+                    .filter_map(|i| liked.get(i).map(|t| (Some(t.clone()), None)))
+                    .collect()
+            }
+            Some(ContextMenuTarget::SearchOnline) => {
+                self.clamped_selection(self.online_results.len())
+                    .into_iter()
+                    .filter_map(|i| {
+                        self.online_results.get(i).map(|t| (None, Some(t.clone())))
+                    })
+                    .collect()
+            }
+            Some(ContextMenuTarget::Playlist(name)) => {
+                let Some(pl) = self
+                    .library
+                    .playlists
+                    .iter()
+                    .find(|p| &p.name == name)
+                else {
+                    return Vec::new();
+                };
+                let resolved = pl.resolve_full(&self.library, &self.online_tracks);
+                self.clamped_selection(resolved.len())
+                    .into_iter()
+                    .filter_map(|i| {
+                        resolved
+                            .get(i)
+                            .map(|(_key, t)| (Some(t.clone()), None))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Play the first selected track and queue the rest right after it.
+    fn context_play_selected(&mut self) {
+        let snapshot = self.selected_tracks_snapshot();
+        if snapshot.is_empty() {
             return;
         }
-        let next = match self.current_track_id {
-            Some(id) if ids.contains(&id) => {
-                let pos = ids.iter().position(|&x| x == id).unwrap();
-                ids[(pos + 1) % ids.len()]
+        let mut first = true;
+        for (local, online) in &snapshot {
+            if first {
+                first = false;
+                if let Some(t) = local {
+                    self.play_track(t.id);
+                } else if let Some(t) = online {
+                    self.play_online_track(
+                        t.id.clone(),
+                        t.title.clone(),
+                        t.channel.clone(),
+                        t.duration_secs,
+                    );
+                }
+            } else if let Some(t) = local {
+                self.queue.push(t.id);
             }
-            _ => ids[0],
+        }
+    }
+
+    /// Insert the selected tracks right after `queue_index` in the unified
+    /// playback queue (Spotify's "Add to Queue").
+    fn context_add_selected_to_queue(&mut self) {
+        let snapshot = self.selected_tracks_snapshot();
+        let insert_at = self.queue_index.map(|i| i + 1).unwrap_or(0);
+        let mut offset = 0usize;
+        for (local, online) in &snapshot {
+            let item = if let Some(t) = local {
+                QueueItem::Local(t.id)
+            } else if let Some(t) = online {
+                QueueItem::Online(t.clone())
+            } else {
+                continue;
+            };
+            let pos = (insert_at + offset).min(self.playback_queue.len());
+            self.playback_queue.insert(pos, item);
+            offset += 1;
+        }
+    }
+
+    /// Batch toggle liked status for all selected tracks.
+    fn context_toggle_liked(&mut self) {
+        let snapshot = self.selected_tracks_snapshot();
+        let any_unliked = snapshot.iter().any(|(local, _)| {
+            local
+                .as_ref()
+                .map(|t| !self.favorites.contains(&t.id))
+                .unwrap_or(false)
+        });
+        for (local, online) in &snapshot {
+            if let Some(t) = local {
+                if any_unliked {
+                    self.favorites.insert(t.id);
+                } else {
+                    self.favorites.remove(&t.id);
+                }
+            } else if let Some(t) = online {
+                if any_unliked {
+                    self.online_tracks
+                        .entry(format!("yt:{}", t.id))
+                        .or_insert_with(|| t.clone());
+                    self.online_liked.insert(t.id.clone());
+                } else {
+                    self.online_liked.remove(&t.id);
+                }
+            }
+        }
+        self.save_state();
+    }
+
+    /// Batch "Go to Artist": switch to Search and query the first
+    /// selected track's artist.
+    fn context_go_to_artist(&mut self) {
+        let snapshot = self.selected_tracks_snapshot();
+        let artist = snapshot.iter().find_map(|(local, online)| {
+            if let Some(t) = local {
+                if t.artist != "Unknown Artist" {
+                    return Some(t.artist.clone());
+                }
+            }
+            if let Some(t) = online {
+                if t.channel != "Unknown artist" {
+                    return Some(t.channel.clone());
+                }
+            }
+            None
+        });
+        if let Some(artist) = artist {
+            self.context_menu_open = false;
+            self.open_track_context_menu = None;
+            self.search_text = artist.clone();
+            // Switch to the Search Results view AND fire the online search
+            // immediately — the exact path Enter / "Search Online" uses
+            // (dispatch_online_search sets yt_search_in_flight so the
+            // spinner appears in the same frame the menu closes).
+            self.force_search_now = true;
+            self.navigate_to_search(artist.clone());
+            self.dispatch_online_search(artist);
+        }
+    }
+
+    /// Batch "Save Offline (.m4a)": download all selected online tracks.
+    fn context_save_offline(&mut self) {
+        let snapshot = self.selected_tracks_snapshot();
+        for (_local, online) in &snapshot {
+            if let Some(t) = online {
+                let folder = self.sources.first().and_then(|src| src.folder.clone());
+                if let Some(folder) = folder {
+                    self.download_online_track(
+                        t.id.clone(),
+                        t.title.clone(),
+                        t.channel.clone(),
+                        folder,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Batch "Copy Title & Artist" to the clipboard.
+    fn context_copy_title_artist(&mut self, ctx: &egui::Context) {
+        let snapshot = self.selected_tracks_snapshot();
+        let lines: Vec<String> = snapshot
+            .iter()
+            .filter_map(|(local, online)| {
+                if let Some(t) = local {
+                    Some(format!("{} - {}", t.title, t.artist))
+                } else {
+                    online
+                        .as_ref()
+                        .map(|t| format!("{} - {}", t.title, t.channel))
+                }
+            })
+            .collect();
+        ctx.copy_text(lines.join("\n"));
+    }
+
+    /// Batch "Remove from this Playlist" (playlist context menu only).
+    fn context_remove_from_playlist(&mut self, playlist_name: &str) {
+        let keys: Vec<String> = {
+            let Some(pl) = self
+                .library
+                .playlists
+                .iter()
+                .find(|p| p.name == playlist_name)
+            else {
+                return;
+            };
+            let resolved = pl.resolve_full(&self.library, &self.online_tracks);
+            self.clamped_selection(resolved.len())
+                .into_iter()
+                .filter_map(|i| resolved.get(i).map(|(key, _t)| key.clone()))
+                .collect()
         };
-        self.play_track(next);
+        for key in keys {
+            for pl in &mut self.library.playlists {
+                if pl.name == playlist_name {
+                    pl.remove_key(&key);
+                }
+            }
+        }
+        self.save_state();
+        self.selected_indices.clear();
+        self.selection_anchor = None;
+    }
+
+    /// Batch "Delete Local File(s)" (Local Tracks view): remove tracks
+    /// from the library and delete the source files from disk.
+    fn context_delete_local_files(&mut self) {
+        let snapshot = self.selected_tracks_snapshot();
+        for (local, _) in snapshot {
+            if let Some(t) = local {
+                if let Some(path) = &t.path {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.remove_track(t.id);
+            }
+        }
+        self.selected_indices.clear();
+        self.selection_anchor = None;
+        self.save_state();
+    }
+
+    /// Delete the currently selected rows: Local Tracks removes tracks
+    /// from the library; the Add-Tracks playlist picker / playlist context
+    /// removes membership. Confirmation is skipped for selection deletes
+    /// (the action itself is undoable by re-adding files).
+    fn delete_selected_rows(&mut self) {
+        match self.page {
+            Page::Tracks => {
+                let tracks = self.filtered_tracks();
+                let ids: Vec<u32> = self
+                    .clamped_selection(tracks.len())
+                    .into_iter()
+                    .filter_map(|i| tracks.get(i).map(|t| t.id))
+                    .collect();
+                for id in ids {
+                    self.remove_track(id);
+                }
+                self.selected_indices.clear();
+                self.selection_anchor = None;
+            }
+            Page::Playlists => {
+                // Deletion inside a playlist happens through the playlist
+                // card rows; nothing meaningful to batch-delete here.
+            }
+            _ => {}
+        }
+        self.save_state();
+    }
+
+    /// The liked view's local track list (favorites).
+    fn liked_track_list(&self) -> Vec<Track> {
+        self.library
+            .tracks
+            .iter()
+            .filter(|t| self.favorites.contains(&t.id))
+            .cloned()
+            .collect()
+    }
+
+    /// Freeze the menu at the pointer position captured by the last
+    /// secondary click. Called the moment a row reports ContextMenu.
+    fn raise_context_menu(&mut self) {
+        if let Some(pos) = self.last_secondary_click_pos {
+            self.context_menu_pos = Some(pos);
+            self.context_menu_open = true;
+            self.playlist_submenu_expanded = false;
+        }
+    }
+
+    /// Render the Spotify-style right-click context menu for the active
+    /// selection in the view that raised it.
+    fn draw_track_context_menu(&mut self, ui: &mut Ui) {
+        let Some(target) = self.open_track_context_menu.clone() else {
+            return;
+        };
+        let count = self.selected_tracks_snapshot().len();
+        if count == 0 {
+            self.open_track_context_menu = None;
+            return;
+        }
+        let label = |base: &str| {
+            if count > 1 {
+                format!("{base} ({count})")
+            } else {
+                base.to_owned()
+            }
+        };
+
+        // Snapshot of selection for the submenu closures (immutable data).
+        let snapshot = self.selected_tracks_snapshot();
+        let header_text = if count > 1 {
+            format!("{count} songs selected")
+        } else {
+            snapshot
+                .first()
+                .map(|(local, online)| {
+                    local
+                        .as_ref()
+                        .map(|t| t.title.clone())
+                        .or_else(|| online.as_ref().map(|t| t.title.clone()))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        };
+        let playlist_names: Vec<String> = self
+            .library
+            .playlists
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let artist = snapshot.iter().find_map(|(local, online)| {
+            local
+                .as_ref()
+                .filter(|t| t.artist != "Unknown Artist")
+                .map(|t| t.artist.clone())
+                .or_else(|| {
+                    online
+                        .as_ref()
+                        .filter(|t| t.channel != "Unknown artist")
+                        .map(|t| t.channel.clone())
+                })
+        });
+        let has_undownloaded_online = snapshot.iter().any(|(_l, o)| {
+            o.as_ref()
+                .map(|t| !self.online_track_saved(&t.id, &t.title))
+                .unwrap_or(false)
+        });
+
+        egui::Frame::new()
+            .fill(Color32::from_rgb(38, 38, 38))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .shadow(egui::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha(110),
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(224.0);
+                menu_header(ui, &header_text);
+                menu_separator(ui);
+                if menu_item(ui, &label("Play Selected"), MenuIcon::Play, TEXT, false) {
+                    self.context_play_selected();
+                    self.context_menu_open = false;
+                    self.open_track_context_menu = None;
+                }
+                if menu_item(ui, &label("Add to Queue"), MenuIcon::AddQueue, TEXT, false) {
+                    self.context_add_selected_to_queue();
+                    self.context_menu_open = false;
+                    self.open_track_context_menu = None;
+                }
+                menu_separator(ui);
+                if menu_item(ui, &label("Save to Liked Songs"), MenuIcon::Heart, TEXT, false) {
+                    self.context_toggle_liked();
+                    self.context_menu_open = false;
+                    self.open_track_context_menu = None;
+                }
+                // Add to Playlist: arrow row toggles an inline indented list.
+                if menu_item(ui, &label("Add to Playlist"), MenuIcon::Plus, TEXT, true) {
+                    self.playlist_submenu_expanded = !self.playlist_submenu_expanded;
+                }
+                if self.playlist_submenu_expanded {
+                    let keys: Vec<String> = snapshot
+                        .iter()
+                        .filter_map(|(local, online)| {
+                            if let Some(t) = local {
+                                Some(t.stable_key())
+                            } else {
+                                online
+                                    .as_ref()
+                                    .map(|t| format!("yt:{}", t.id))
+                            }
+                        })
+                        .collect();
+                    for name in &playlist_names {
+                        if menu_item_indented(ui, name) {
+                            for pl in &mut self.library.playlists {
+                                if pl.name == *name {
+                                    for key in &keys {
+                                        pl.push_key(key.clone());
+                                    }
+                                }
+                            }
+                            self.save_state();
+                            self.playlist_submenu_expanded = false;
+                            self.context_menu_open = false;
+                            self.open_track_context_menu = None;
+                        }
+                    }
+                    if menu_item_indented(ui, "+ New Playlist") {
+                        let base = "New Playlist";
+                        let mut name = base.to_owned();
+                        let mut n = 1;
+                        while self.library.playlists.iter().any(|p| p.name == name) {
+                            name = format!("{base} {n}");
+                            n += 1;
+                        }
+                        self.library.playlists.push(crate::library::Playlist {
+                            name: name.clone(),
+                            color: "#1DB954".to_owned(),
+                            track_keys: keys,
+                        });
+                        self.save_state();
+                        self.playlist_submenu_expanded = false;
+                        self.context_menu_open = false;
+                        self.open_track_context_menu = None;
+                    }
+                }
+                menu_separator(ui);
+                if let Some(artist) = &artist {
+                    if menu_item(ui, &format!("Go to Artist (\"{artist}\")"), MenuIcon::Artist, TEXT, false) {
+                        self.context_go_to_artist();
+                        self.context_menu_open = false;
+                        self.open_track_context_menu = None;
+                    }
+                }
+                if has_undownloaded_online {
+                    if menu_item(ui, &label("Save Offline (.m4a)"), MenuIcon::Download, TEXT, false) {
+                        self.context_save_offline();
+                        self.context_menu_open = false;
+                        self.open_track_context_menu = None;
+                    }
+                }
+                if menu_item(ui, &label("Copy Title & Artist"), MenuIcon::Copy, TEXT, false) {
+                    self.context_copy_title_artist(ui.ctx());
+                    self.context_menu_open = false;
+                    self.open_track_context_menu = None;
+                }
+                // Destructive group (red-tinted trash icon) — the final
+                // separator only renders when a destructive row follows it
+                // (never a dangling line at the bottom of the menu).
+                let destructive = matches!(
+                    &target,
+                    ContextMenuTarget::Playlist(_) | ContextMenuTarget::LocalTracks
+                );
+                if destructive {
+                    menu_separator(ui);
+                }
+                match &target {
+                    ContextMenuTarget::Playlist(name) => {
+                        if menu_item(ui, &label("Remove from this Playlist"), MenuIcon::Trash, Color32::from_rgb(235, 90, 120), false) {
+                            self.context_remove_from_playlist(name);
+                        }
+                    }
+                    ContextMenuTarget::LocalTracks => {
+                        if menu_item(ui, &label("Delete Local File(s)"), MenuIcon::Trash, Color32::from_rgb(235, 90, 120), false) {
+                            self.context_delete_local_files();
+                        }
+                    }
+                    _ => {}
+                }
+            });
+    }
+
+    /// Kick off an asynchronous YouTube Music radio fetch for the current
+    /// online track; returns true once recommendations for this anchor are
+    /// already appended to the queue (fetch completed in an earlier call).
+    fn try_extend_queue_with_radio(&mut self) -> bool {
+        let Some(online) = self.online_now_playing.clone() else {
+            return false;
+        };
+        let anchor_key = format!("yt:{}", online.id);
+        if self.radio_fetch_key.as_deref() == Some(anchor_key.as_str()) {
+            // Fetch already completed and appended (or produced nothing):
+            // treat the queue as extended so the caller can advance.
+            return true;
+        }
+        let Some(ctx) = self.egui_ctx.clone() else {
+            return false;
+        };
+        self.radio_fetch_key = Some(anchor_key);
+        let tx = self.yt_radio_tx.clone();
+        let video_id = online.id.clone();
+        std::thread::spawn(move || {
+            let tracks = crate::youtube::innertube_radio(&video_id).unwrap_or_default();
+            let _ = tx.send((video_id, tracks));
+            ctx.request_repaint();
+        });
+        false
+    }
+
+    /// Request a thumbnail texture for `url`, loading it on a background
+    /// thread (HTTP GET + decode + 96x96 center-crop RGBA). Returns the
+    /// cached texture when ready; `None` means "show the monogram badge".
+    /// `ctx` wakes the UI when the image lands.
+    fn thumbnail_texture(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        fallback_seed: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(cached) = self.thumbnail_cache.get(url) {
+            return cached.clone();
+        }
+        // First request: mark in-flight and spawn the loader.
+        self.thumbnail_cache.insert(url.to_owned(), None);
+        let tx = self.thumbnail_tx.clone();
+        let ctx = ctx.clone();
+        let url = url.to_owned();
+        std::thread::spawn(move || {
+            let outcome = load_thumbnail_bytes(&url);
+            let _ = tx.send((url, outcome.0, outcome.1, outcome.2));
+            ctx.request_repaint();
+        });
+        let _ = fallback_seed;
+        None
+    }
+
+    /// Convenience wrapper: resolve (and lazily load) a track's thumbnail
+    /// texture. Uses the captured egui context; safe from draw code.
+    fn thumbnail_for(
+        &mut self,
+        track: &crate::youtube::OnlineTrack,
+    ) -> Option<egui::TextureHandle> {
+        let ctx = self.egui_ctx.clone()?;
+        let url = track
+            .thumbnail_url
+            .clone()
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id));
+        self.thumbnail_texture(&ctx, &url, &track.title)
+    }
+
+    /// Drain loaded thumbnails into the texture cache.
+    fn poll_thumbnails(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        while let Ok((url, rgba, w, h)) = self.thumbnail_rx.try_recv() {
+            if rgba.is_empty() {
+                // Load failed: keep the None marker (monogram fallback).
+                continue;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                &rgba,
+            );
+            let handle = ctx.load_texture(
+                format!("thumb:{url}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.thumbnail_cache.insert(url, Some(handle));
+            changed = true;
+        }
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Drain YouTube Music radio recommendations and append new unique
+    /// tracks to the queue and search results list ("Up Next").
+    fn poll_yt_radio(&mut self) {
+        let mut changed = false;
+        while let Ok((anchor_id, tracks)) = self.yt_radio_rx.try_recv() {
+            let mut existing: std::collections::HashSet<String> = self
+                .playback_queue
+                .iter()
+                .map(|item| item.key())
+                .collect();
+            for t in tracks {
+                let key = format!("yt:{}", t.id);
+                if key == format!("yt:{anchor_id}") || existing.contains(&key) {
+                    continue;
+                }
+                self.online_tracks
+                    .entry(key.clone())
+                    .or_insert_with(|| t.clone());
+                self.playback_queue.push(QueueItem::Online(t.clone()));
+                self.online_results.push(t);
+                existing.insert(key);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn skip_next(&mut self) {
+        if self.playback_queue.is_empty() || self.queue_index.is_none() {
+            // No unified queue (fresh start): legacy local navigation.
+            let ids = self.queue_ids();
+            if ids.is_empty() {
+                return;
+            }
+            let next = match self.current_track_id {
+                Some(id) if ids.contains(&id) => {
+                    let pos = ids.iter().position(|&x| x == id).unwrap();
+                    ids[(pos + 1) % ids.len()]
+                }
+                _ => ids[0],
+            };
+            self.play_track(next);
+            return;
+        }
+        self.advance_queue();
     }
 
     fn skip_previous(&mut self) {
@@ -1160,24 +2505,104 @@ impl PlayerApp {
             self.player.seek(0.0);
             return;
         }
-        let ids = self.queue_ids();
-        if ids.is_empty() {
+        if self.playback_queue.is_empty() || self.queue_index.is_none() {
+            let ids = self.queue_ids();
+            if ids.is_empty() {
+                return;
+            }
+            let prev = match self.current_track_id {
+                Some(id) if ids.contains(&id) => {
+                    let pos = ids.iter().position(|&x| x == id).unwrap();
+                    ids[(pos + ids.len() - 1) % ids.len()]
+                }
+                _ => ids[0],
+            };
+            self.play_track(prev);
             return;
         }
-        let prev = match self.current_track_id {
-            Some(id) if ids.contains(&id) => {
-                let pos = ids.iter().position(|&x| x == id).unwrap();
-                ids[(pos + ids.len() - 1) % ids.len()]
-            }
-            _ => ids[0],
+        let current = self.queue_index.unwrap_or(0);
+        let prev = if current > 0 {
+            current - 1
+        } else if self.repeat_mode == RepeatMode::All {
+            self.playback_queue.len() - 1
+        } else {
+            current
         };
-        self.play_track(prev);
+        self.play_queue_item(prev);
     }
 }
 
 // ---------------------------------------------------------------------------
 // Custom-drawn widgets
 // ---------------------------------------------------------------------------
+
+/// Download and decode an image URL into a 96x96 center-cropped RGBA
+/// buffer `(rgba, width, height)`; `([], 0, 0)` on any failure (network,
+/// decode). The 96x96 square keeps GPU/RAM cost tiny per thumbnail.
+fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
+    const TARGET: u32 = 96;
+    let empty = (Vec::new(), 0u32, 0u32);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_global(Some(std::time::Duration::from_secs(6)))
+        .user_agent("rustify-player/0.1.0")
+        .build()
+        .into();
+    let Ok(mut response) = agent.get(url).call() else {
+        return empty;
+    };
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    if response.body_mut().as_reader().read_to_end(&mut bytes).is_err() {
+        return empty;
+    }
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return empty;
+    };
+    // Center-crop to a square, then resize to TARGET x TARGET.
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return empty;
+    }
+    let side = w.min(h);
+    let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    let scaled = cropped.resize_exact(
+        TARGET,
+        TARGET,
+        image::imageops::FilterType::Triangle,
+    );
+    let rgba = scaled.into_rgba8().into_raw();
+    (rgba, TARGET, TARGET)
+}
+
+/// Draw a track's artwork: the loaded thumbnail texture (rounded corners)
+/// when available, else the colored monogram badge fallback.
+fn draw_track_art(
+    painter: &egui::Painter,
+    rect: Rect,
+    seed_text: &str,
+    thumbnail: Option<&egui::TextureHandle>,
+) {
+    match thumbnail {
+        Some(tex) => {
+            // egui UVs are NORMALIZED (0..1) across the whole texture —
+            // passing pixel sizes sampled one clamped edge pixel and
+            // rendered a solid-color square.
+            painter.image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => album_badge(painter, rect, seed_text),
+    }
+}
 
 /// Deterministic dual-tone gradient square with initials — no image files.
 fn album_badge(painter: &egui::Painter, rect: Rect, seed_text: &str) {
@@ -1552,13 +2977,160 @@ impl eframe::App for PlayerApp {
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());
         }
-        // Auto-advance when the current track finishes.
-        if self.player.tick() {
-            self.skip_next();
+
+        // Physical mouse Back/Forward side buttons and Alt+Left/Right map
+        // to the same handlers as the top-bar < / > chevrons. Skipped while
+        // a modal/dialog is open so they can't dismiss or navigate mid-edit.
+        let modal_open = self.confirm_delete_track.is_some()
+            || self.confirm_delete_playlist.is_some()
+            || self.add_tracks_playlist.is_some()
+            || self.online_add_menu.is_some()
+            || self.add_menu_track.is_some()
+            || self.renaming_playlist.is_some();
+        if !modal_open {
+            let (
+                back_click,
+                fwd_click,
+                alt_left,
+                alt_right,
+            ) = ctx.input(|i| {
+                (
+                    i.pointer.button_clicked(egui::PointerButton::Extra1),
+                    i.pointer.button_clicked(egui::PointerButton::Extra2),
+                    i.key_pressed(egui::Key::ArrowLeft) && i.modifiers.alt,
+                    i.key_pressed(egui::Key::ArrowRight) && i.modifiers.alt,
+                )
+            });
+            if back_click || alt_left {
+                self.nav_back();
+            }
+            if fwd_click || alt_right {
+                self.nav_forward();
+            }
+        }
+        // Auto-advance when the current track finishes. Guarded: a stream
+        // download in flight or a pending buffer must never read as
+        // "track finished".
+        let stream_pending = self.stream_buffering;
+        if self.player.tick() && !stream_pending {
+            self.advance_queue();
         }
 
         // Pick up finished background LRCLIB fetches.
         self.poll_online_lyrics();
+        // Pick up YouTube Music radio recommendations.
+        self.poll_yt_radio();
+        // Pick up completed next-page continuation fetches.
+        self.poll_search_page();
+        // Pick up loaded thumbnails.
+        self.poll_thumbnails(ctx);
+
+    // Right-click context menu for the active multi-selection.
+        if self.open_track_context_menu.is_some() && self.context_menu_open {
+            const MENU_WIDTH: f32 = 210.0;
+            let pos = self.context_menu_pos.unwrap_or(egui::pos2(200.0, 200.0));
+            // Clamp inside the window: never clip off the bottom/right.
+            let screen = ctx.content_rect();
+            let x = pos.x.min(screen.right() - MENU_WIDTH - 8.0).max(screen.left() + 4.0);
+            let y = pos.y.min(screen.bottom() - 340.0).max(screen.top() + 4.0);
+
+            let area_response = egui::Area::new(egui::Id::new("track_context_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(x, y))
+                .show(ctx, |ui| {
+                    let menu_frame = egui::Frame::new()
+                        .fill(Color32::from_rgb(40, 40, 40))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgb(62, 62, 62),
+                        ))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(4, 4))
+                        .shadow(egui::Shadow::NONE)
+                        .show(ui, |ui| {
+                            self.draw_track_context_menu(ui);
+                        });
+                    // Any click landing inside the menu rect marks the flag
+                    // (items also close the menu themselves).
+                    let menu_rect = menu_frame.response.rect;
+                    if ctx.input(|i| i.pointer.any_click())
+                        && menu_rect.contains(
+                            ctx.input(|i| i.pointer.latest_pos().unwrap_or_default()),
+                        )
+                    {
+                        self.context_menu_clicked_this_frame = true;
+                    }
+                });
+            // Close on Escape or any click outside the menu.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                || area_response.response.clicked_elsewhere()
+            {
+                self.context_menu_open = false;
+                self.open_track_context_menu = None;
+            }
+        } else if self.open_track_context_menu.is_some() {
+            // Raised without a position (shouldn't happen): drop it.
+            self.open_track_context_menu = None;
+        }
+
+        // Capture this frame's secondary-click position for menu raising.
+        self.last_secondary_click_pos = ctx.input(|i| {
+            if i.pointer.button_clicked(egui::PointerButton::Secondary) {
+                i.pointer.latest_pos()
+            } else {
+                None
+            }
+        });
+
+        // Multi-selection keyboard shortcuts (when no text input focused).
+        self.track_row_clicked_this_frame = false;
+        self.context_menu_clicked_this_frame = false;
+
+        // Global UI scale: apply every frame + keyboard shortcuts
+        // (Ctrl +/-/0). egui 0.33 uses set_zoom_factor.
+        ctx.set_zoom_factor(self.ui_scale);
+        if !ctx.wants_keyboard_input() {
+            let zoom_in = ctx.input(|i| {
+                i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus)
+            }) && (ctx.input(|i| i.modifiers.command) || ctx.input(|i| i.modifiers.ctrl));
+            let zoom_out = ctx.input(|i| {
+                i.key_pressed(egui::Key::Minus)
+            }) && (ctx.input(|i| i.modifiers.command) || ctx.input(|i| i.modifiers.ctrl));
+            let reset = ctx.input(|i| i.key_pressed(egui::Key::Num0))
+                && (ctx.input(|i| i.modifiers.command) || ctx.input(|i| i.modifiers.ctrl));
+            if zoom_in {
+                self.ui_scale = (self.ui_scale + 0.05).min(1.50);
+                self.save_state();
+            }
+            if zoom_out {
+                self.ui_scale = (self.ui_scale - 0.05).max(0.80);
+                self.save_state();
+            }
+            if reset {
+                self.ui_scale = 1.0;
+                self.save_state();
+            }
+        }
+        self.ctrl_held = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::A))
+                && (ctx.input(|i| i.modifiers.command) || ctx.input(|i| i.modifiers.ctrl))
+            {
+                let count = self.current_list_row_count();
+                if count > 0 {
+                    self.selected_indices = (0..count).collect();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.selected_indices.clear();
+                self.selection_anchor = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete))
+                && (self.page == Page::Tracks || self.page == Page::Playlists)
+            {
+                self.delete_selected_rows();
+            }
+        }
 
         // Periodic background rescan of registered folders (every 3s).
         let rescan_due = self
@@ -1593,6 +3165,10 @@ impl eframe::App for PlayerApp {
         // Repaint while a yt-dlp search is running so its completion shows.
         if self.yt_search_in_flight {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // Repaint while any thumbnail is still loading (None entries).
+        if self.thumbnail_cache.values().any(|t| t.is_none()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
 
         // Live search: a non-empty query forces the Search Results view
@@ -1741,6 +3317,31 @@ impl PlayerApp {
                             Page::Search => self.search_page(ui),
                         }
                         ui.add_space(16.0);
+
+                        // Empty-space click clears the selection: a primary
+                        // click inside the panel that no track row or context
+                        // menu consumed (and no drag is in progress).
+                        let panel_rect = ui.max_rect();
+                        let primary_clicked = ui.input(|i| {
+                            i.pointer
+                                .any_click()
+                                && i.pointer
+                                    .button_clicked(egui::PointerButton::Primary)
+                        });
+                        if primary_clicked
+                            && !self.track_row_clicked_this_frame
+                            && !self.context_menu_clicked_this_frame
+                            && !ui.ctx().is_using_pointer()
+                        {
+                            if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                                if panel_rect.contains(pos) {
+                                    self.selected_indices.clear();
+                                    self.selection_anchor = None;
+                                    self.context_menu_open = false;
+                                    self.open_track_context_menu = None;
+                                }
+                            }
+                        }
                     });
             });
     }
@@ -1757,7 +3358,16 @@ impl PlayerApp {
             .resizable(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("rustify").size(22.0).color(TEXT).strong());
+                    // Sonora vector logo (28x28 emerald waveform mark).
+                    let (logo_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(28.0, 28.0),
+                        egui::Sense::hover(),
+                    );
+                    crate::paint_sonora_logo(ui.painter(), logo_rect);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Sonora").size(22.0).color(TEXT).strong(),
+                    );
                 });
                 ui.add_space(16.0);
 
@@ -1775,7 +3385,83 @@ impl PlayerApp {
                 if sidebar_item(ui, "♥", "Liked Songs", self.page == Page::Liked) {
                     self.navigate_to(Page::Liked);
                 }
-                ui.add_space(16.0);
+                ui.add_space(10.0);
+                hline(ui);
+                ui.add_space(8.0);
+
+                // --- Text size controls: A- | {pct}% | A+ ---
+                ui.label(
+                    RichText::new("Text Size").size(11.5).color(
+                        Color32::from_rgb(0xA7, 0xA7, 0xA7),
+                    ),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    // Full-width dark rounded button helper.
+                    let scale_button =
+                        |ui: &mut Ui, label: &str, w: f32, accent: bool| -> bool {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(w, 30.0),
+                                Sense::click(),
+                            );
+                            let bg = if resp.hovered() {
+                                Color32::from_rgb(54, 54, 54)
+                            } else {
+                                Color32::from_rgb(36, 36, 36)
+                            };
+                            ui.painter().add(Shape::rect_filled(
+                                rect,
+                                egui::CornerRadius::same(6),
+                                bg,
+                            ));
+                            ui.painter().add(Shape::rect_stroke(
+                                rect,
+                                egui::CornerRadius::same(6),
+                                egui::Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)),
+                                egui::StrokeKind::Inside,
+                            ));
+                            let text_color = if accent {
+                                ACCENT
+                            } else if resp.hovered() {
+                                TEXT
+                            } else {
+                                TEXT_MUTED
+                            };
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                FontId::proportional(if accent { 13.5 } else { 14.0 }),
+                                text_color,
+                            );
+                            resp.clicked()
+                        };
+                    // A- (zoom out)
+                    if scale_button(ui, "A-", 46.0, false) {
+                        self.ui_scale = (self.ui_scale - 0.05).max(0.80);
+                        self.save_state();
+                    }
+                    ui.add_space(6.0);
+                    // {pct}% reset button (green when away from 100%).
+                    let pct = (self.ui_scale * 100.0).round() as i32;
+                    let accent = self.ui_scale != 1.0;
+                    let pct_label = if accent {
+                        format!("{pct}%")
+                    } else {
+                        "100%".to_owned()
+                    };
+                    if scale_button(ui, &pct_label, 62.0, accent) && accent {
+                        self.ui_scale = 1.0;
+                        self.save_state();
+                    }
+                    ui.add_space(6.0);
+                    // A+ (zoom in)
+                    if scale_button(ui, "A+", 46.0, false) {
+                        self.ui_scale = (self.ui_scale + 0.05).min(1.50);
+                        self.save_state();
+                    }
+                });
+ui.add_space(8.0);
                 hline(ui);
                 ui.add_space(16.0);
 
@@ -2208,6 +3894,16 @@ impl PlayerApp {
     }
 
     fn draw_lyrics_panel(&mut self, ctx: &egui::Context) {
+        // Track identity: resets scroll-follow state on track change.
+        let track_id = self
+            .current_track_id
+            .map(|id| format!("loc:{id}"))
+            .or_else(|| self.online_now_playing.as_ref().map(|t| format!("yt:{}", t.id)));
+        if track_id != self.last_scrolled_track_id {
+            self.last_scrolled_track_id = track_id;
+            self.last_scrolled_lyric_idx = None;
+            self.lyrics_follow_disabled = false;
+        }
         // Active track: a local library track, or the online (YouTube)
         // stream — both count; the panel must not fall back to the idle
         // placeholder while an online song plays.
@@ -2227,7 +3923,41 @@ impl PlayerApp {
             .width_range(240.0..=360.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Lyrics").size(20.0).strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Lyrics").size(20.0).strong().color(TEXT));
+                    if self.lyrics_follow_disabled {
+                        // Small "Follow" pill: re-enables auto-scroll.
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let (pill_rect, pill_resp) = ui.allocate_exact_size(
+                                    egui::vec2(64.0, 22.0),
+                                    Sense::click(),
+                                );
+                                let pill_bg = if pill_resp.hovered() {
+                                    Color32::from_rgb(62, 62, 62)
+                                } else {
+                                    Color32::from_rgb(44, 44, 44)
+                                };
+                                ui.painter().add(Shape::rect_filled(
+                                    pill_rect,
+                                    egui::CornerRadius::same(11),
+                                    pill_bg,
+                                ));
+                                ui.painter().text(
+                                    pill_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Follow",
+                                    FontId::proportional(11.5),
+                                    ACCENT,
+                                );
+                                if pill_resp.clicked() {
+                                    self.lyrics_follow_disabled = false;
+                                }
+                            },
+                        );
+                    }
+                });
                 if let Some(title) = &track_title {
                     ui.label(RichText::new(title).small().color(TEXT_MUTED));
                 }
@@ -2279,13 +4009,23 @@ impl PlayerApp {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                let max_text_width =
+                                    (ui.available_width() - 16.0).max(120.0);
                                 for line in text.lines() {
                                     let line = line.trim();
                                     if line.is_empty() {
                                         ui.add_space(8.0);
                                     } else {
-                                        ui.label(
-                                            RichText::new(line).size(15.0).color(TEXT_MUTED),
+                                        // Wrapped within the panel width so
+                                        // long lines never clip on the right.
+                                        ui.add_sized(
+                                            egui::vec2(max_text_width, 0.0),
+                                            egui::Label::new(
+                                                RichText::new(line)
+                                                    .size(15.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .wrap(),
                                         );
                                     }
                                 }
@@ -2296,39 +4036,98 @@ impl PlayerApp {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                // Rows are left-aligned by the vertical
+                                // ScrollArea's default top_down(LEFT) layout;
+                                // add_sized Labels wrap from the left edge.
+                                // Manual-scroll detection: wheel movement over
+                                // the lyrics panel disables follow until the
+                                // user re-enables it via the Follow pill.
+                                let wheel = ui.input(|i| i.raw_scroll_delta.y);
+                                if wheel != 0.0 {
+                                    let over_panel = ui
+                                        .input(|i| i.pointer.latest_pos())
+                                        .is_some_and(|p| {
+                                            ui.max_rect().contains(p)
+                                        });
+                                    if over_panel {
+                                        self.lyrics_follow_disabled = true;
+                                    }
+                                }
+                                // Wrap lines within the panel: 12px right
+                                // padding keeps text clear of the scrollbar.
+                                let max_text_width =
+                                    (ui.available_width() - 16.0).max(120.0);
                                 for (i, line) in lines.iter().enumerate() {
                                     let is_active = Some(i) == active_idx;
-                                    let label = if is_active {
-                                        ui.label(
-                                            RichText::new(&line.text)
-                                                .size(18.0)
-                                                .strong()
-                                                .color(TEXT),
-                                        )
+                                    // Per-line click-to-seek: the wrapped
+                                    // Label itself is interactive, so any
+                                    // wrapped continuation line is clickable.
+                                    let color = if is_active {
+                                        TEXT
                                     } else if active_idx.is_some_and(|a| i < a) {
-                                        ui.label(
-                                            RichText::new(&line.text)
-                                                .size(15.0)
-                                                .color(TEXT_MUTED),
-                                        )
+                                        TEXT_MUTED
                                     } else {
-                                        ui.label(
-                                            RichText::new(&line.text)
-                                                .size(15.0)
-                                                .color(TEXT_FAINT),
-                                        )
+                                        TEXT_FAINT
                                     };
-                                    // Auto-scroll the active line into view.
-                                    if is_active {
+                                    let (size, strong) = if is_active {
+                                        (18.0, true)
+                                    } else {
+                                        (15.0, false)
+                                    };
+                                    let mut rich = RichText::new(line.text.as_str())
+                                        .size(size)
+                                        .color(color);
+                                    if strong {
+                                        rich = rich.strong();
+                                    }
+                                    // Wrapped, clickable label: egui wraps at
+                                    // the max width so long lines flow onto
+                                    // multiple rows instead of clipping.
+                                    let response = ui
+                                        .add_sized(
+                                            egui::vec2(max_text_width, 0.0),
+                                            egui::Label::new(rich)
+                                                .wrap()
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(
+                                            egui::CursorIcon::PointingHand,
+                                        );
+                                    let hovered = response.hovered();
+                                    let line_rect = response.rect;
+                                    let clicked = response.clicked();
+                                    // Hover hint: the line's timestamp.
+                                    if hovered {
+                                        let mm = line.time.as_secs() / 60;
+                                        let ss = line.time.as_secs() % 60;
+                                        response.on_hover_text(format!(
+                                            "{mm}:{ss:02}"
+                                        ));
+                                    }
+                                    if clicked {
+                                        // Same seek path as the progress bar.
+                                        self.player.seek(
+                                            (line.time.as_secs_f32()
+                                                / self.player.duration.as_secs_f32())
+                                            .clamp(0.0, 1.0),
+                                        );
+                                    }
+                                    // Auto-scroll ONLY when the active line
+                                    // index changed this frame (not every
+                                    // frame), and only while follow is on.
+                                    if is_active
+                                        && self.last_scrolled_lyric_idx != active_idx
+                                        && !self.lyrics_follow_disabled
+                                    {
+                                        self.last_scrolled_lyric_idx = active_idx;
                                         ui.scroll_to_rect(
-                                            label.rect,
+                                            line_rect,
                                             Some(egui::Align::Center),
                                         );
                                     }
                                     ui.add_space(6.0);
                                 }
-                            });
-                    }
+                            });                    }
                 }
             });
     }
@@ -2340,11 +4139,9 @@ impl PlayerApp {
             .current_track()
             .cloned()
             .or_else(|| self.online_now_playing.as_ref().map(|t| track_from_online(t)));
-        let online_buffering = self
-            .online_now_playing
-            .as_ref()
-            .map(|t| self.yt_loading.contains(&t.id))
-            .unwrap_or(false);
+        // "Loading stream..." while the active online track resolves its URL
+        // or downloads audio — covers both phases of the new pipeline.
+        let online_buffering = self.stream_buffering;
         let is_fav = self
             .current_track_id
             .map(|id| self.favorites.contains(&id))
@@ -2355,7 +4152,7 @@ impl PlayerApp {
         let cur_time = format_duration(self.player.position());
         let dur_time = format_duration(self.player.duration);
         let shuffle = self.shuffle;
-        let repeat = self.repeat;
+        let repeat_mode = self.repeat_mode;
 
         egui::TopBottomPanel::bottom("playback_bar")
             .frame(
@@ -2377,10 +4174,19 @@ impl PlayerApp {
                         ui.allocate_exact_size(Vec2::new(left_w, zone_h), Sense::hover());
                     if let Some(track) = &now_playing {
                         let badge = Rect::from_min_size(
-                            Pos2::new(lrect.left() + 6.0, lrect.center().y - 32.0),
-                            Vec2::splat(64.0),
+                            Pos2::new(lrect.left() + 6.0, lrect.center().y - 24.0),
+                            Vec2::splat(48.0),
                         );
-                        album_badge(ui.painter(), badge, &track.title);
+                        let thumb = self
+                            .online_now_playing
+                            .clone()
+                            .and_then(|t| self.thumbnail_for(&t));
+                        draw_track_art(
+                            ui.painter(),
+                            badge,
+                            &track.title,
+                            thumb.as_ref(),
+                        );
                         let text_x = badge.right() + 14.0;
                         // The heart occupies the rightmost 40px of the left
                         // panel (32x32 + 8px gap); the text column is
@@ -2401,7 +4207,7 @@ impl PlayerApp {
                             TEXT,
                         );
                         let subtitle = if online_buffering {
-                            "Buffering audio..."
+                            "Loading stream..."
                         } else {
                             &track.artist
                         };
@@ -2552,7 +4358,7 @@ impl PlayerApp {
                             let resp = ui.interact(btn_rect, id, Sense::click());
                             let active = match icon {
                                 "🔀" => shuffle,
-                                "🔁" => repeat,
+                                "🔁" => repeat_mode != RepeatMode::Off,
                                 _ => false,
                             };
                             let color = if active {
@@ -2569,6 +4375,17 @@ impl PlayerApp {
                                 FontId::proportional(size),
                                 color,
                             );
+                            // Repeat-one: small "1" badge at the icon's
+                            // lower-right corner, Spotify-green.
+                            if icon == "🔁" && repeat_mode == RepeatMode::One {
+                                ui.painter().text(
+                                    Pos2::new(btn_rect.right() - 2.0, btn_rect.bottom() - 2.0),
+                                    Align2::CENTER_CENTER,
+                                    "1",
+                                    FontId::proportional(10.0),
+                                    ACCENT,
+                                );
+                            }
                             match icon {
                                 "🔀" => {
                                     if resp.clicked() {
@@ -2577,7 +4394,11 @@ impl PlayerApp {
                                 }
                                 "🔁" => {
                                     if resp.clicked() {
-                                        self.repeat = !self.repeat;
+                                        self.repeat_mode = match self.repeat_mode {
+                                            RepeatMode::Off => RepeatMode::All,
+                                            RepeatMode::All => RepeatMode::One,
+                                            RepeatMode::One => RepeatMode::Off,
+                                        };
                                     }
                                 }
                                 "⏮" => {
@@ -2722,6 +4543,7 @@ fn truncate(s: &str, max_chars: f32) -> String {
 impl PlayerApp {
     fn home_page(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("Good evening").size(26.0).strong().color(TEXT));
+        // Rebranded app: the wordmark above already says Sonora.
         ui.add_space(4.0);
         ui.label(RichText::new("Quick picks from your library").color(TEXT_MUTED));
         ui.add_space(14.0);
@@ -2768,13 +4590,40 @@ impl PlayerApp {
         let count = self.filtered_tracks().len();
         ui.label(RichText::new(format!("{count} tracks")).color(TEXT_MUTED));
         ui.add_space(4.0);
+        if count == 0 {
+            // Clean empty state: point the user at streaming & Sources.
+            ui.label(
+                RichText::new(
+                    "No local tracks yet — search online to stream & save songs, or add a music folder in Sources",
+                )
+                .color(TEXT_FAINT),
+            );
+            return;
+        }
         track_table_header(ui, true);
         ui.add_space(4.0);
 
         let tracks = self.filtered_tracks();
         let favorites = self.favorites.clone();
+        self.sync_selection_view(self.current_selection_view());
         for (i, track) in tracks.iter().enumerate() {
-            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, true) {
+            let selected = self.selected_indices.contains(&i);
+            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, true, i, selected, &mut self.track_row_clicked_this_frame) {
+                RowAction::SelectSolo(idx) => {
+                    self.apply_row_click(idx, &RowClick::Select, tracks.len());
+                    self.play_track(track.id);
+                }
+                RowAction::SelectToggle(idx) => {
+                    self.apply_row_click(idx, &RowClick::Toggle, tracks.len());
+                }
+                RowAction::SelectRange(idx) => {
+                    self.apply_row_click(idx, &RowClick::Range, tracks.len());
+                }
+                RowAction::ContextMenu(idx) => {
+                    self.apply_row_click(idx, &RowClick::Context, tracks.len());
+                    self.open_track_context_menu = Some(ContextMenuTarget::LocalTracks);
+                    self.raise_context_menu();
+                }
                 RowAction::Play(id) => self.play_track(id),
                 RowAction::ToggleFavorite(id) => {
                     if self.favorites.contains(&id) {
@@ -2784,16 +4633,16 @@ impl PlayerApp {
                     }
                     self.save_state();
                 }
-                RowAction::AddToPlaylist(id) => {
-                    if let Some(t) = self.library.track(id) {
-                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
-                    }
-                }
                 RowAction::Remove(id) => {
                     // Open the delete confirmation (with the full track) —
                     // removal only happens after the user confirms.
                     if let Some(track) = self.library.track(id).cloned() {
                         self.confirm_delete_track = Some(track);
+                    }
+                }
+                RowAction::AddToPlaylist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
                     }
                 }
                 RowAction::None => {}
@@ -2856,6 +4705,7 @@ impl PlayerApp {
             // newly added tracks appear immediately.
             let tracks = playlist.resolve_full(&self.library, &self.online_tracks);
             let mut card_action = PlaylistCardAction::None;
+            let selected = self.selected_indices.clone();
             playlist_grid_card(
                 ui,
                 &playlist,
@@ -2863,19 +4713,36 @@ impl PlayerApp {
                 self.current_track_id,
                 card_w,
                 &mut card_action,
+                &selected,
             );
+            self.sync_selection_view(self.current_selection_view());
             match card_action {
-                PlaylistCardAction::None => {}
-                PlaylistCardAction::PlayTrack(track) => {
-                    // Play this track now, with the playlist (in key order)
-                    // as the persistent queue.
-                    let queue: Vec<u32> = playlist
-                        .resolve(&self.library)
-                        .into_iter()
-                        .map(|t| t.id)
-                        .collect();
-                    self.play_from_queue(queue, track.id);
+                PlaylistCardAction::SelectSolo(idx) => {
+                    self.track_row_clicked_this_frame = true;
+                    self.apply_row_click(idx, &RowClick::Select, tracks.len());
+                    if let Some((_k, t)) = tracks.get(idx) {
+                        self.play_track(t.id);
+                    }
                 }
+                PlaylistCardAction::SelectToggle(idx) => {
+                    self.track_row_clicked_this_frame = true;
+                    self.apply_row_click(idx, &RowClick::Toggle, tracks.len());
+                }
+                PlaylistCardAction::SelectRange(idx) => {
+                    self.track_row_clicked_this_frame = true;
+                    self.apply_row_click(idx, &RowClick::Range, tracks.len());
+                }
+                PlaylistCardAction::ContextMenu(idx) => {
+                    self.track_row_clicked_this_frame = true;
+                    self.apply_row_click(idx, &RowClick::Context, tracks.len());
+                    self.open_track_context_menu =
+                        Some(ContextMenuTarget::Playlist(playlist.name.clone()));
+                }
+                PlaylistCardAction::PlayDouble(track) => {
+                    self.track_row_clicked_this_frame = true;
+                    self.play_track(track.id);
+                }
+                PlaylistCardAction::None => {}
                 PlaylistCardAction::PlayPlaylist => {
                     // Play the whole playlist from its first track.
                     let resolved = playlist.resolve(&self.library);
@@ -2940,16 +4807,40 @@ impl PlayerApp {
                 let resolved =
                     playlist.resolve_full(&self.library, &self.online_tracks);
                 let mut action = PlaylistCardAction::None;
-                playlist_grid_card(ui, playlist, &resolved, self.current_track_id, card_w, &mut action);
+                let selected = self.selected_indices.clone();
+                playlist_grid_card(
+                    ui,
+                    playlist,
+                    &resolved,
+                    self.current_track_id,
+                    card_w,
+                    &mut action,
+                    &selected,
+                );
+                self.sync_selection_view(self.current_selection_view());
                 match action {
                     PlaylistCardAction::None => {}
-                    PlaylistCardAction::PlayTrack(track) => {
-                        let queue: Vec<u32> = playlist
-                            .resolve(&self.library)
-                            .into_iter()
-                            .map(|t| t.id)
-                            .collect();
-                        self.play_from_queue(queue, track.id);
+                    PlaylistCardAction::SelectSolo(idx) => {
+                        self.track_row_clicked_this_frame = true;
+                        self.apply_row_click(idx, &RowClick::Select, resolved.len());
+                        if let Some((_k, t)) = resolved.get(idx) {
+                            self.play_track(t.id);
+                        }
+                    }
+                    PlaylistCardAction::SelectToggle(idx) => {
+                        self.apply_row_click(idx, &RowClick::Toggle, resolved.len());
+                    }
+                    PlaylistCardAction::SelectRange(idx) => {
+                        self.apply_row_click(idx, &RowClick::Range, resolved.len());
+                    }
+                    PlaylistCardAction::ContextMenu(idx) => {
+                        self.apply_row_click(idx, &RowClick::Context, resolved.len());
+                        self.open_track_context_menu =
+                            Some(ContextMenuTarget::Playlist(playlist.name.clone()));
+                    }
+                    PlaylistCardAction::PlayDouble(track) => {
+                        self.track_row_clicked_this_frame = true;
+                        self.play_track(track.id);
                     }
                     PlaylistCardAction::PlayPlaylist => {
                         let resolved = playlist.resolve(&self.library);
@@ -3001,8 +4892,25 @@ impl PlayerApp {
             ui.add_space(4.0);
         }
         let favorites = self.favorites.clone();
+        self.sync_selection_view(self.current_selection_view());
         for (i, track) in tracks.iter().enumerate() {
-            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, true) {
+            let selected = self.selected_indices.contains(&i);
+            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, true, i, selected, &mut self.track_row_clicked_this_frame) {
+                RowAction::SelectSolo(idx) => {
+                    self.apply_row_click(idx, &RowClick::Select, tracks.len());
+                    self.play_track(track.id);
+                }
+                RowAction::SelectToggle(idx) => {
+                    self.apply_row_click(idx, &RowClick::Toggle, tracks.len());
+                }
+                RowAction::SelectRange(idx) => {
+                    self.apply_row_click(idx, &RowClick::Range, tracks.len());
+                }
+                RowAction::ContextMenu(idx) => {
+                    self.apply_row_click(idx, &RowClick::Context, tracks.len());
+                    self.open_track_context_menu = Some(ContextMenuTarget::LocalTracks);
+                    self.raise_context_menu();
+                }
                 RowAction::Play(id) => self.play_track(id),
                 RowAction::ToggleFavorite(id) => {
                     if self.favorites.contains(&id) {
@@ -3012,16 +4920,16 @@ impl PlayerApp {
                     }
                     self.save_state();
                 }
-                RowAction::AddToPlaylist(id) => {
-                    if let Some(t) = self.library.track(id) {
-                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
-                    }
-                }
                 RowAction::Remove(id) => {
                     // Open the delete confirmation (with the full track) —
                     // removal only happens after the user confirms.
                     if let Some(track) = self.library.track(id).cloned() {
                         self.confirm_delete_track = Some(track);
+                    }
+                }
+                RowAction::AddToPlaylist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
                     }
                 }
                 RowAction::None => {}
@@ -3037,6 +4945,10 @@ impl PlayerApp {
     /// duration, Play (stream) and Save MP3/M4A (download) buttons.
     fn draw_online_results(&mut self, ui: &mut Ui) {
         ui.add_space(14.0);
+        let ytdlp_info = self
+            .ytdlp
+            .as_ref()
+            .map(|(_cmd, source)| source.label().to_owned());
         match &self.ytdlp {
             None => {
                 ui.label(
@@ -3048,14 +4960,27 @@ impl PlayerApp {
                 );
                 return;
             }
-            Some((_, source)) => {
+            Some(_) => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Online Results").strong().color(TEXT));
-                    ui.label(
-                        RichText::new(format!("• yt-dlp ({})", source.label()))
-                            .small()
-                            .color(TEXT_FAINT),
-                    );
+                    if let Some(label) = &ytdlp_info {
+                        ui.label(
+                            RichText::new(format!("• yt-dlp ({label})"))
+                                .small()
+                                .color(TEXT_FAINT),
+                        );
+                    }
+                    // Pagination controls in the header bar.
+                    if self.search_pages.len() > 1
+                        || self.search_continuation.is_some()
+                    {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                self.draw_search_pagination(ui);
+                            },
+                        );
+                    }
                 });
             }
         }
@@ -3070,13 +4995,24 @@ impl PlayerApp {
         let results = if self.online_results_for == query {
             self.online_results.clone()
         } else {
-            Vec::new()
+            // Query changed since this search: fall back to the cache for
+            // an instant hit before the new search completes ("Andy Lau"
+            // vs "andy lau" share the same normalized entry). A cache hit
+            // here also restores the pagination set so Next keeps working.
+            if let Some((pages, continuation, _)) = self.search_cache.get(&query) {
+                self.search_pages = pages.clone();
+                self.search_page_index = 0;
+                self.search_continuation = continuation.clone();
+                pages[0].clone()
+            } else {
+                Vec::new()
+            }
         };
         // Always-visible status line: searching spinner, results, or the
         // exact yt-dlp error.
         if self.yt_search_in_flight {
             ui.label(
-                RichText::new("Searching YouTube via yt-dlp...")
+                RichText::new("Searching YouTube Music...")
                     .small()
                     .color(TEXT_MUTED),
             );
@@ -3100,7 +5036,7 @@ impl PlayerApp {
             );
             return;
         }
-        for result in &results {
+        for (i, result) in results.iter().enumerate() {
             let loading = self.yt_loading.contains(&result.id);
             let downloading = self.yt_downloading.contains(&result.id);
             let saved = self.online_track_saved(&result.id, &result.title);
@@ -3111,6 +5047,7 @@ impl PlayerApp {
                 .map(|t| t.id == result.id)
                 .unwrap_or(false);
             let result = result.clone();
+            let selected = self.selected_indices.contains(&i);
             match online_result_row(
                 ui,
                 &result,
@@ -3119,7 +5056,34 @@ impl PlayerApp {
                 downloading,
                 saved,
                 liked,
+                self.thumbnail_for(&result).as_ref(),
+                selected,
+                i,
+                &mut self.track_row_clicked_this_frame,
             ) {
+                OnlineRowAction::SelectSolo(idx) => {
+                    self.apply_row_click(idx, &RowClick::Select, self.online_results.len());
+                }
+                OnlineRowAction::SelectToggle(idx) => {
+                    self.apply_row_click(idx, &RowClick::Toggle, self.online_results.len());
+                }
+                OnlineRowAction::SelectRange(idx) => {
+                    self.apply_row_click(idx, &RowClick::Range, self.online_results.len());
+                }
+                OnlineRowAction::ContextMenu(idx) => {
+                    self.apply_row_click(idx, &RowClick::Context, self.online_results.len());
+                    self.open_track_context_menu = Some(ContextMenuTarget::SearchOnline);
+                    self.raise_context_menu();
+                }
+                OnlineRowAction::PlayDouble => {
+                    let r = &self.online_results[i];
+                    self.play_online_track(
+                        r.id.clone(),
+                        r.title.clone(),
+                        r.channel.clone(),
+                        r.duration_secs,
+                    );
+                }
                 OnlineRowAction::Play => {
                     self.play_online_track(
                         result.id.clone(),
@@ -3170,6 +5134,9 @@ impl PlayerApp {
             }
             ui.add_space(2.0);
         }
+        // Bottom pagination controls.
+        ui.add_space(6.0);
+        self.draw_search_pagination(ui);
     }
 
     /// Liked Songs collection: every track with a filled heart, click to
@@ -3320,13 +5287,15 @@ impl PlayerApp {
             return;
         }
         // Online liked rows first (click to stream).
-        for online in &liked_online {
+        for (i, online) in liked_online.iter().enumerate() {
             let is_current = self
                 .online_now_playing
                 .as_ref()
                 .map(|t| t.id == online.id)
                 .unwrap_or(false);
             let loading = self.yt_loading.contains(&online.id);
+            let thumbnail = self.thumbnail_for(online);
+            let selected = self.selected_indices.contains(&i);
             match online_result_row(
                 ui,
                 online,
@@ -3335,7 +5304,33 @@ impl PlayerApp {
                 false,
                 self.online_track_saved(&online.id, &online.title),
                 true,
+                thumbnail.as_ref(),
+                selected,
+                i,
+                &mut self.track_row_clicked_this_frame,
             ) {
+                OnlineRowAction::SelectSolo(idx) => {
+                    self.apply_row_click(idx, &RowClick::Select, self.online_results.len());
+                }
+                OnlineRowAction::SelectToggle(idx) => {
+                    self.apply_row_click(idx, &RowClick::Toggle, self.online_results.len());
+                }
+                OnlineRowAction::SelectRange(idx) => {
+                    self.apply_row_click(idx, &RowClick::Range, self.online_results.len());
+                }
+                OnlineRowAction::ContextMenu(idx) => {
+                    self.apply_row_click(idx, &RowClick::Context, self.online_results.len());
+                    self.open_track_context_menu = Some(ContextMenuTarget::SearchOnline);
+                    self.raise_context_menu();
+                }
+                OnlineRowAction::PlayDouble => {
+                    self.play_online_track(
+                        online.id.clone(),
+                        online.title.clone(),
+                        online.channel.clone(),
+                        online.duration_secs,
+                    );
+                }
                 OnlineRowAction::Play => {
                     self.play_online_track(
                         online.id.clone(),
@@ -3361,9 +5356,26 @@ impl PlayerApp {
         track_table_header(ui, true);
         ui.add_space(4.0);
         let favorites = self.favorites.clone();
+        self.sync_selection_view(self.current_selection_view());
         for (i, track) in liked.iter().enumerate() {
+            let selected = self.selected_indices.contains(&i);
             // Liked Songs: no Delete — unliking is done via the heart.
-            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, false) {
+            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, false, i, selected, &mut self.track_row_clicked_this_frame) {
+                RowAction::SelectSolo(idx) => {
+                    self.apply_row_click(idx, &RowClick::Select, liked.len());
+                    self.play_track(track.id);
+                }
+                RowAction::SelectToggle(idx) => {
+                    self.apply_row_click(idx, &RowClick::Toggle, liked.len());
+                }
+                RowAction::SelectRange(idx) => {
+                    self.apply_row_click(idx, &RowClick::Range, liked.len());
+                }
+                RowAction::ContextMenu(idx) => {
+                    self.apply_row_click(idx, &RowClick::Context, liked.len());
+                    self.open_track_context_menu = Some(ContextMenuTarget::Liked);
+                    self.raise_context_menu();
+                }
                 RowAction::Play(id) => self.play_track(id),
                 RowAction::ToggleFavorite(id) => {
                     if self.favorites.contains(&id) {
@@ -3373,16 +5385,16 @@ impl PlayerApp {
                     }
                     self.save_state();
                 }
-                RowAction::AddToPlaylist(id) => {
-                    if let Some(t) = self.library.track(id) {
-                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
-                    }
-                }
                 RowAction::Remove(id) => {
                     // Open the delete confirmation (with the full track) —
                     // removal only happens after the user confirms.
                     if let Some(track) = self.library.track(id).cloned() {
                         self.confirm_delete_track = Some(track);
+                    }
+                }
+                RowAction::AddToPlaylist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
                     }
                 }
                 RowAction::None => {}
@@ -3514,204 +5526,210 @@ fn source_track_list(
     track_table_header(ui, true);
     let mut action = SourceTrackAction::None;
     for (i, track) in tracks.iter().enumerate() {
-        let height = 40.0;
-        let total_w = ui.available_width() - RIGHT_PAD;
-        let col_title = col_title_w(total_w);
+        let mut out = SourceTrackAction::None;
         let is_current = current_track_id == Some(track.id);
         let is_fav = favorites.contains(&track.id);
-        let mut out = SourceTrackAction::None;
 
-        ui.allocate_ui_with_layout(
-            egui::vec2(total_w, height),
-            Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-
-                // # (indented under the parent source row)
-                fixed_cell(ui, COL_NUM, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.set_min_width(COL_NUM);
-                    ui.label(
-                        RichText::new(format!("{}", i + 1))
-                            .monospace()
-                            .color(if is_current { ACCENT } else { TEXT_FAINT }),
-                    );
-                });
-
-                // TITLE + artist, clickable to play.
-                fixed_cell(ui, col_title, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                    let title_rect = ui
-                        .allocate_ui_with_layout(
-                            egui::vec2((col_title - 8.0).max(40.0), height),
-                            Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.set_max_width((col_title - 8.0).max(40.0));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&track.title)
-                                            .size(13.5)
-                                            .color(if is_current { ACCENT } else { TEXT }),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&track.artist)
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.response().rect
-                            },
-                        )
-                        .inner;
-                    let play_resp = ui
-                        .interact(
-                            title_rect,
-                            Id::new("src-track-play").with(track.id),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if play_resp.clicked() {
-                        out = SourceTrackAction::Play(track.id);
-                    }
-                });
-
-                // FORMAT
-                fixed_cell(ui, COL_FORMAT, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                    let fmt = track
-                        .path
-                        .as_ref()
-                        .and_then(|p| p.extension())
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("DEMO")
-                        .to_uppercase();
-                    ui.label(RichText::new(fmt).small().color(TEXT_FAINT));
-                });
-
-                // ACTIONS: heart | Delete.
-                fixed_cell(ui, COL_ACTIONS, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    let (heart_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
-                    let heart_center = heart_rect.center();
-                    let heart_resp = ui
-                        .interact(
-                            heart_rect,
-                            Id::new("src-heart").with(track.id),
-                            Sense::click(),
-                        )
-                        .on_hover_text(if is_fav {
-                            "Remove from Liked Songs"
-                        } else {
-                            "Add to Liked Songs"
-                        });
-                    if heart_resp.hovered() {
-                        ui.painter().add(Shape::circle_filled(
-                            heart_center,
-                            16.0,
-                            Color32::from_rgb(58, 58, 58),
-                        ));
-                    }
-                    ui.painter().text(
-                        heart_center,
-                        Align2::CENTER_CENTER,
-                        if is_fav { "♥" } else { "♡" },
-                        FontId::proportional(18.0),
-                        if is_fav {
-                            ACCENT
-                        } else if heart_resp.hovered() || rect_contains_pointer(ui, ui.min_rect()) {
-                            Color32::from_rgb(136, 136, 136)
-                        } else {
-                            TEXT_FAINT
-                        },
-                    );
-                    if heart_resp.clicked() {
-                        out = SourceTrackAction::ToggleFavorite(track.id);
-                    }
-
-                    // + add-to-playlist (32x28)
-                    let (plus_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
-                    let plus_center = plus_rect.center();
-                    let plus_resp = ui
-                        .interact(
-                            plus_rect,
-                            Id::new("src-add").with(track.id),
-                            Sense::click(),
-                        )
-                        .on_hover_text("Add to playlist");
-                    if plus_resp.hovered() {
-                        ui.painter().add(Shape::circle_filled(
-                            plus_center,
-                            16.0,
-                            Color32::from_rgb(58, 58, 58),
-                        ));
-                    }
-                    let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
-                    let arm = 6.0;
-                    ui.painter().add(Shape::rect_filled(
-                        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
-                        egui::CornerRadius::same(1),
-                        plus_color,
-                    ));
-                    ui.painter().add(Shape::rect_filled(
-                        Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
-                        egui::CornerRadius::same(1),
-                        plus_color,
-                    ));
-                    if plus_resp.clicked() {
-                        out = SourceTrackAction::AddToPlaylist(track.id);
-                    }
-
-                    let (del_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(56.0, 24.0), Sense::click());
-                    let del_resp = ui
-                        .interact(
-                            del_rect,
-                            Id::new("src-delete").with(track.id),
-                            Sense::click(),
-                        )
-                        .on_hover_text("Delete track (removes file from disk)");
-                    let del_bg = if del_resp.hovered() {
-                        Color32::from_rgb(120, 40, 42)
-                    } else {
-                        Color32::from_rgb(64, 34, 36)
-                    };
-                    ui.painter().add(Shape::rect_filled(
-                        del_rect,
-                        egui::CornerRadius::same(12),
-                        del_bg,
-                    ));
-                    ui.painter().text(
-                        del_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Delete",
-                        FontId::proportional(11.5),
-                        if del_resp.hovered() {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(230, 130, 130)
-                        },
-                    );
-                    if del_resp.clicked() {
-                        out = SourceTrackAction::Delete(track.id);
-                    }
-                });
-
-                // DURATION right-aligned (exact right edge, matches header).
-                fixed_cell(ui, COL_DURATION, height, Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.painter().text(
-                        Pos2::new(ui.max_rect().right(), ui.max_rect().center().y),
-                        Align2::RIGHT_CENTER,
-                        track.duration_label(),
-                        FontId::proportional(12.0),
-                        TEXT_MUTED,
-                    );
-                });
-            },
+        // Full-width row rect first: hover/selection highlight and the
+        // click surface span the entire row.
+        const ROW_H: f32 = 44.0;
+        let full_width = ui.available_width();
+        let (row_rect, row_response) = ui.allocate_exact_size(
+            egui::vec2(full_width, ROW_H),
+            Sense::click(),
         );
+        if is_current {
+            ui.painter().add(Shape::rect_filled(
+                row_rect,
+                egui::CornerRadius::same(6),
+                Color32::from_rgb(44, 44, 44),
+            ));
+        } else if row_response.hovered() {
+            ui.painter().add(Shape::rect_filled(
+                row_rect,
+                egui::CornerRadius::same(6),
+                Color32::from_rgb(36, 36, 36),
+            ));
+        }
+
+        // Columns at absolute right-anchored X offsets (mirrors track_row).
+        let right = row_rect.max.x;
+        let center_y = row_rect.center().y;
+
+        // # track number.
+        ui.painter().text(
+            Pos2::new(row_rect.min.x + COL_X_NUM, center_y),
+            Align2::LEFT_CENTER,
+            format!("{}", i + 1),
+            FontId::monospace(12.5),
+            if is_current { ACCENT } else { TEXT_FAINT },
+        );
+
+        // TITLE + artist (left-aligned, clipped before FORMAT).
+        let text_left = row_rect.min.x + COL_X_TITLE;
+        let title_max_w = (right - 255.0 - text_left).max(60.0);
+        ui.painter().text(
+            Pos2::new(text_left, center_y - 8.0),
+            Align2::LEFT_CENTER,
+            truncate(&track.title, title_max_w / 6.5),
+            FontId::proportional(13.5),
+            if is_current { ACCENT } else { TEXT },
+        );
+        ui.painter().text(
+            Pos2::new(text_left, center_y + 8.0),
+            Align2::LEFT_CENTER,
+            truncate(&track.artist, title_max_w / 5.6),
+            FontId::proportional(11.0),
+            TEXT_MUTED,
+        );
+
+        // FORMAT badge.
+        let fmt = track
+            .path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("DEMO")
+            .to_uppercase();
+        ui.painter().text(
+            Pos2::new(right + COL_X_FORMAT, center_y),
+            Align2::CENTER_CENTER,
+            fmt,
+            FontId::proportional(11.5),
+            TEXT_FAINT,
+        );
+
+        // ACTIONS: heart | + | Delete.
+        let actions_left = right + COL_X_ACTIONS_LEFT;
+        let mut actions_child = ui.new_child(
+            egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                Pos2::new(actions_left, row_rect.min.y),
+                egui::vec2(130.0, ROW_H),
+            )),
+        );
+        actions_child.horizontal(|ui| {
+            ui.set_min_height(ROW_H);
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            let (heart_rect, _) =
+                ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+            let heart_center = heart_rect.center();
+            let heart_resp = ui
+                .interact(
+                    heart_rect,
+                    Id::new("src-heart").with(track.id),
+                    Sense::click(),
+                )
+                .on_hover_text(if is_fav {
+                    "Remove from Liked Songs"
+                } else {
+                    "Add to Liked Songs"
+                });
+            if heart_resp.hovered() {
+                ui.painter().add(Shape::circle_filled(
+                    heart_center,
+                    16.0,
+                    Color32::from_rgb(58, 58, 58),
+                ));
+            }
+            ui.painter().text(
+                heart_center,
+                Align2::CENTER_CENTER,
+                if is_fav { "\u{2665}" } else { "\u{2661}" },
+                FontId::proportional(19.0),
+                if is_fav { ACCENT } else { TEXT_MUTED },
+            );
+            if heart_resp.clicked() {
+                out = SourceTrackAction::ToggleFavorite(track.id);
+            }
+
+            let (plus_rect, _) =
+                ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+            let plus_center = plus_rect.center();
+            let plus_resp = ui
+                .interact(
+                    plus_rect,
+                    Id::new("src-track-add").with(track.id),
+                    Sense::click(),
+                )
+                .on_hover_text("Add to playlist");
+            if plus_resp.hovered() {
+                ui.painter().add(Shape::circle_filled(
+                    plus_center,
+                    16.0,
+                    Color32::from_rgb(58, 58, 58),
+                ));
+            }
+            let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
+            let arm = 6.0;
+            ui.painter().add(Shape::rect_filled(
+                Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+                egui::CornerRadius::same(1),
+                plus_color,
+            ));
+            ui.painter().add(Shape::rect_filled(
+                Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+                egui::CornerRadius::same(1),
+                plus_color,
+            ));
+            if plus_resp.clicked() {
+                out = SourceTrackAction::AddToPlaylist(track.id);
+            }
+
+            let (del_rect, _) =
+                ui.allocate_exact_size(egui::vec2(56.0, 24.0), Sense::click());
+            let del_resp = ui
+                .interact(
+                    del_rect,
+                    Id::new("src-delete").with(track.id),
+                    Sense::click(),
+                )
+                .on_hover_text("Delete track (removes file from disk)");
+            let del_bg = if del_resp.hovered() {
+                Color32::from_rgb(120, 40, 42)
+            } else {
+                Color32::from_rgb(64, 34, 36)
+            };
+            ui.painter().add(Shape::rect_filled(
+                del_rect,
+                egui::CornerRadius::same(12),
+                del_bg,
+            ));
+            ui.painter().text(
+                del_rect.center(),
+                Align2::CENTER_CENTER,
+                "Delete",
+                FontId::proportional(11.5),
+                if del_resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(230, 130, 130)
+                },
+            );
+            if del_resp.clicked() {
+                out = SourceTrackAction::Delete(track.id);
+            }
+        });
+
+        // DURATION right-aligned at max.x - 16 (matches header).
+        ui.painter().text(
+            Pos2::new(right + COL_X_DURATION, center_y),
+            Align2::RIGHT_CENTER,
+            track.duration_label(),
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+
+        // Full-row interaction: click plays, double-click plays, right-click
+        // opens the add-to-playlist menu.
+        if row_response.clicked()
+            || row_response.double_clicked()
+            || row_response.secondary_clicked()
+        {
+            out = SourceTrackAction::Play(track.id);
+        } else if row_response.secondary_clicked() {
+            out = SourceTrackAction::AddToPlaylist(track.id);
+        }
         if out != SourceTrackAction::None {
             action = out;
         }
@@ -3748,78 +5766,55 @@ fn add_folder_button(ui: &mut Ui) -> bool {
 
 const ACCENT_HOVER_BTN: Color32 = Color32::from_rgb(30, 215, 96); // #1ED760
 
-// --- Track-table column widths (shared by header + every row so columns
-// align to the exact pixel across All Tracks / Liked Songs / Search /
-// Sources) ---
 pub const COL_NUM: f32 = 36.0;
-pub const COL_FORMAT: f32 = 68.0;
-pub const COL_ACTIONS: f32 = 160.0;
-pub const COL_DURATION: f32 = 64.0;
 
-/// Right padding between the DURATION column and the window edge/scrollbar.
-pub const RIGHT_PAD: f32 = 24.0;
-
-/// Title column width for a given total row width.
-fn col_title_w(total_w: f32) -> f32 {
-    (total_w - COL_NUM - COL_FORMAT - COL_ACTIONS - COL_DURATION - RIGHT_PAD).max(140.0)
-}
-
-/// A fixed-size cell: the inner closure gets exactly `width` x `height` of
-/// space (no shrink-to-fit) laid out with `layout`. This is the backbone of
-/// the aligned track tables — without the explicit min/max size the cell
-/// would collapse to its text width and stagger every following column.
-fn fixed_cell(
-    ui: &mut egui::Ui,
-    width: f32,
-    height: f32,
-    layout: egui::Layout,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    // Allocate the exact rect first, then render inside it: the cell can
-    // never shrink horizontally (under-filled columns stay put) or stretch
-    // vertically (rows keep their intended height).
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-    child_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-    add_contents(&mut child_ui);
-}
+// Shared column X-positions for track tables (headers AND rows). Rows and
+// headers must use these exact coordinates so FORMAT/DURATION/etc line up
+// pixel-for-pixel across every library view.
+const COL_X_NUM: f32 = 14.0;
+const COL_X_TITLE: f32 = 44.0;
+const COL_X_FORMAT: f32 = -235.0; // from row right edge, CENTERED
+const COL_X_ACTIONS_LEFT: f32 = -180.0; // from row right edge
+const COL_X_DURATION: f32 = -16.0; // from row right edge, RIGHT-aligned
 
 /// Track-table header row: `#  TITLE  FORMAT  [actions]  DURATION`.
 fn track_table_header(ui: &mut Ui, show_format: bool) {
-    let total_w = ui.available_width() - RIGHT_PAD;
-    let col_title = col_title_w(total_w);
-    let header_h = 24.0;
-    ui.allocate_ui_with_layout(
-        egui::vec2(total_w, header_h),
-        Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            // Zero outer spacing: column x-positions match rows exactly.
-            ui.spacing_mut().item_spacing.x = 0.0;
-            fixed_cell(ui, COL_NUM, header_h, Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("#").small().strong().color(TEXT_FAINT));
-            });
-            fixed_cell(ui, col_title, header_h, Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("TITLE").small().strong().color(TEXT_FAINT));
-            });
-            if show_format {
-                fixed_cell(ui, COL_FORMAT, header_h, Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("FORMAT").small().strong().color(TEXT_FAINT));
-                });
-            }
-            // Empty spacer over the actions column.
-            fixed_cell(ui, COL_ACTIONS, header_h, Layout::left_to_right(egui::Align::Center), |_| {});
-            fixed_cell(ui, COL_DURATION, header_h, Layout::right_to_left(egui::Align::Center), |ui| {
-                // Paint at the cell's exact right edge so header and value
-                // align to the pixel regardless of label padding quirks.
-                ui.painter().text(
-                    Pos2::new(ui.max_rect().right(), ui.max_rect().center().y),
-                    Align2::RIGHT_CENTER,
-                    "DURATION",
-                    FontId::proportional(12.0),
-                    TEXT_FAINT,
-                );
-            });
-        },
+    const HEADER_H: f32 = 24.0;
+    let full_width = ui.available_width();
+    let (header_rect, _) =
+        ui.allocate_exact_size(egui::vec2(full_width, HEADER_H), Sense::hover());
+    let right = header_rect.max.x;
+    let center_y = header_rect.center().y;
+    let header_font = FontId::proportional(12.0);
+    ui.painter().text(
+        Pos2::new(header_rect.min.x + COL_X_NUM, center_y),
+        Align2::LEFT_CENTER,
+        "#",
+        header_font.clone(),
+        TEXT_FAINT,
+    );
+    ui.painter().text(
+        Pos2::new(header_rect.min.x + COL_X_TITLE, center_y),
+        Align2::LEFT_CENTER,
+        "TITLE",
+        header_font.clone(),
+        TEXT_FAINT,
+    );
+    if show_format {
+        ui.painter().text(
+            Pos2::new(right + COL_X_FORMAT, center_y),
+            Align2::CENTER_CENTER,
+            "FORMAT",
+            header_font.clone(),
+            TEXT_FAINT,
+        );
+    }
+    ui.painter().text(
+        Pos2::new(right + COL_X_DURATION, center_y),
+        Align2::RIGHT_CENTER,
+        "DURATION",
+        header_font,
+        TEXT_FAINT,
     );
     ui.add_space(2.0);
 }
@@ -3828,6 +5823,16 @@ fn track_table_header(ui: &mut Ui, show_format: bool) {
 // Cards & rows
 // ---------------------------------------------------------------------------
 
+/// Where a right-click context menu was raised, so batch actions resolve
+/// against the right list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContextMenuTarget {
+    LocalTracks,
+    Liked,
+    SearchOnline,
+    Playlist(String),
+}
+
 enum RowAction {
     None,
     Play(u32),
@@ -3835,6 +5840,14 @@ enum RowAction {
     Remove(u32),
     /// Open the add-to-playlist menu for this track.
     AddToPlaylist(u32),
+    /// Plain click: solo-select this row (callers also play).
+    SelectSolo(usize),
+    /// Ctrl+click: toggle row membership in the selection.
+    SelectToggle(usize),
+    /// Shift+click: range-select from the anchor.
+    SelectRange(usize),
+    /// Right-click: open the context menu anchored at this row.
+    ContextMenu(usize),
 }
 
 /// 2-column quick-pick card with a 56x56 badge and hover play button.
@@ -3894,8 +5907,13 @@ fn home_card(
         // 32x32 badge allocated explicitly (advances the cursor), then a
         // 10px gap before the text so nothing overlaps.
         let (badge_rect, _) =
-            child.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
-        album_badge(child.painter(), badge_rect, &track.title);
+            child.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+        draw_track_art(
+            child.painter(),
+            badge_rect,
+            &track.title,
+            None,
+        );
         child.add_space(10.0);
         child
             .allocate_ui_with_layout(
@@ -4036,202 +6054,253 @@ fn track_row(
     is_current: bool,
     favorites: &std::collections::HashSet<u32>,
     show_delete: bool,
+    row_idx: usize,
+    selected: bool,
+    row_click_handled: &mut bool,
 ) -> RowAction {
-    let height = 46.0;
-    let total_w = ui.available_width() - RIGHT_PAD;
-    let col_title = col_title_w(total_w);
+    const ROW_H: f32 = 54.0;
     let mut out = RowAction::None;
     let is_fav = favorites.contains(&track.id);
 
-    // Hover highlight behind the whole row: computed from the cursor
-    // before the columns are laid out, painted inside the first cell.
-    let row_top = ui.cursor().min;
-    let row_rect = Rect::from_min_size(row_top, egui::vec2(total_w, height));
-
-    ui.allocate_ui_with_layout(
-        egui::vec2(total_w, height),
-        Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            // Zero outer spacing: column x-positions match the header.
-            ui.spacing_mut().item_spacing.x = 0.0;
-
-            // # (row number)
-            fixed_cell(ui, COL_NUM, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                if hovered(row_rect, ui) {
-                    ui.painter().add(Shape::rect_filled(
-                        row_rect,
-                        egui::CornerRadius::same(4),
-                        CARD_HOVER,
-                    ));
-                }
-                ui.label(
-                    RichText::new(format!("{index}"))
-                        .monospace()
-                        .color(if is_current { ACCENT } else { TEXT_FAINT }),
-                );
-            });
-
-            // TITLE + artist, clickable to play, truncated.
-            fixed_cell(ui, col_title, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                let title_rect = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2((col_title - 8.0).max(40.0), height),
-                        Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            ui.set_max_width((col_title - 8.0).max(40.0));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title)
-                                        .size(14.0)
-                                        .color(if is_current { ACCENT } else { TEXT }),
-                                )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{} - {}", track.artist, track.album))
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                )
-                                .truncate(),
-                            );
-                            ui.response().rect
-                        },
-                    )
-                    .inner;
-                let play_resp = ui
-                    .interact(title_rect, Id::new("track-body").with(track.id), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if play_resp.clicked() {
-                    out = RowAction::Play(track.id);
-                }
-            });
-
-            // FORMAT (file extension badge).
-            fixed_cell(ui, COL_FORMAT, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                let fmt = track
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("DEMO")
-                    .to_uppercase();
-                ui.label(RichText::new(fmt).small().color(TEXT_FAINT));
-            });
-
-            // ACTIONS: heart | + | Delete (left-to-right, 8px gaps).
-            fixed_cell(ui, COL_ACTIONS, height, Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-
-                // ♥ (32x28)
-                let (heart_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
-                let heart_center = heart_rect.center();
-                let heart_resp = ui
-                    .interact(heart_rect, Id::new("heart").with(track.id), Sense::click())
-                    .on_hover_text(if is_fav {
-                        "Remove from Liked Songs"
-                    } else {
-                        "Add to Liked Songs"
-                    });
-                if heart_resp.hovered() {
-                    ui.painter().add(Shape::circle_filled(
-                        heart_center,
-                        16.0,
-                        Color32::from_rgb(58, 58, 58),
-                    ));
-                }
-                ui.painter().text(
-                    heart_center,
-                    Align2::CENTER_CENTER,
-                    if is_fav { "♥" } else { "♡" },
-                    FontId::proportional(19.0),
-                    if is_fav { ACCENT } else { TEXT_MUTED },
-                );
-                if heart_resp.clicked() {
-                    out = RowAction::ToggleFavorite(track.id);
-                }
-
-                // + add-to-playlist (32x28)
-                let (plus_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
-                let plus_center = plus_rect.center();
-                let plus_resp = ui
-                    .interact(plus_rect, Id::new("track-add").with(track.id), Sense::click())
-                    .on_hover_text("Add to playlist");
-                if plus_resp.hovered() {
-                    ui.painter().add(Shape::circle_filled(
-                        plus_center,
-                        16.0,
-                        Color32::from_rgb(58, 58, 58),
-                    ));
-                }
-                let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
-                let arm = 6.0;
-                ui.painter().add(Shape::rect_filled(
-                    Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
-                    egui::CornerRadius::same(1),
-                    plus_color,
-                ));
-                ui.painter().add(Shape::rect_filled(
-                    Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
-                    egui::CornerRadius::same(1),
-                    plus_color,
-                ));
-                if plus_resp.clicked() {
-                    out = RowAction::AddToPlaylist(track.id);
-                }
-
-                // Red Delete pill (hidden on Liked Songs).
-                if show_delete && hovered(row_rect, ui) {
-                    let (del_rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 24.0), Sense::click());
-                    let del_resp = ui
-                        .interact(
-                            del_rect,
-                            Id::new("track-delete").with(track.id),
-                            Sense::click(),
-                        )
-                        .on_hover_text("Delete track (removes file from disk)");
-                    let del_bg = if del_resp.hovered() {
-                        Color32::from_rgb(120, 40, 42)
-                    } else {
-                        Color32::from_rgb(64, 34, 36)
-                    };
-                    ui.painter().add(Shape::rect_filled(
-                        del_rect,
-                        egui::CornerRadius::same(12),
-                        del_bg,
-                    ));
-                    ui.painter().text(
-                        del_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Delete",
-                        FontId::proportional(11.5),
-                        if del_resp.hovered() {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(230, 130, 130)
-                        },
-                    );
-                    if del_resp.clicked() {
-                        out = RowAction::Remove(track.id);
-                    }
-                }
-            });
-
-            // DURATION — painted at the exact right edge, aligned with the
-            // header above.
-            fixed_cell(ui, COL_DURATION, height, Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.painter().text(
-                    Pos2::new(ui.max_rect().right(), ui.max_rect().center().y),
-                    Align2::RIGHT_CENTER,
-                    track.duration_label(),
-                    FontId::proportional(12.0),
-                    TEXT_MUTED,
-                );
-            });
-        },
+    // 1. Allocate the FULL-width row rect FIRST: from # on the left all the
+    // way past the duration on the right. All fills and clicks attach here.
+    let full_width = ui.available_width();
+    let (row_rect, row_response) = ui.allocate_exact_size(
+        egui::vec2(full_width, ROW_H),
+        Sense::click(),
     );
+
+    // 2. Paint hover / selection across the ENTIRE row before the columns.
+    if selected {
+        ui.painter().add(Shape::rect_filled(
+            row_rect,
+            egui::CornerRadius::same(6),
+            Color32::from_rgb(44, 44, 44),
+        ));
+        ui.painter().add(Shape::rect_stroke(
+            row_rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0_f32, ACCENT),
+            egui::StrokeKind::Inside,
+        ));
+    } else if row_response.hovered() {
+        ui.painter().add(Shape::rect_filled(
+            row_rect,
+            egui::CornerRadius::same(6),
+            Color32::from_rgb(36, 36, 36),
+        ));
+    }
+
+    // Title text block rect (set below) so a plain click on the
+    // title/artist text plays the track.
+    let title_text_rect;
+    // 3. Columns painted at absolute X offsets right-anchored to
+    // row_rect so they never overlap the left-aligned title, and line up
+    // with the header row above.
+    let right = row_rect.max.x;
+    let center_y = row_rect.center().y;
+
+    // # track number: min.x + 12.
+    ui.painter().text(
+        Pos2::new(row_rect.min.x + COL_X_NUM, center_y),
+        Align2::LEFT_CENTER,
+        format!("{index}"),
+        FontId::monospace(12.5),
+        if is_current { ACCENT } else { TEXT_FAINT },
+    );
+
+    // TITLE + artist two-line block: left-aligned at min.x + 44, clipped
+    // cleanly before max.x - 265 so long titles never hit FORMAT/buttons.
+    let text_left = row_rect.min.x + COL_X_TITLE;
+    let title_max_w = (right - 255.0 - text_left).max(60.0);
+    ui.painter().text(
+        Pos2::new(text_left, center_y - 9.0),
+        Align2::LEFT_CENTER,
+        truncate(&track.title, title_max_w / 6.8),
+        FontId::proportional(14.0),
+        if is_current { ACCENT } else { TEXT },
+    );
+    ui.painter().text(
+        Pos2::new(text_left, center_y + 9.0),
+        Align2::LEFT_CENTER,
+        truncate(
+            &format!("{} - {}", track.artist, track.album),
+            title_max_w / 5.6,
+        ),
+        FontId::proportional(11.5),
+        TEXT_MUTED,
+    );
+    title_text_rect = Rect::from_min_size(
+        Pos2::new(text_left - 4.0, row_rect.min.y),
+        egui::vec2(title_max_w + 8.0, ROW_H),
+    );
+
+    // FORMAT: centered at max.x - 235 (matches FORMAT header).
+    let fmt = track
+        .path
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("DEMO")
+        .to_uppercase();
+    ui.painter().text(
+        Pos2::new(right - 255.0, center_y),
+        Align2::CENTER_CENTER,
+        fmt,
+        FontId::proportional(11.5),
+        TEXT_FAINT,
+    );
+
+    // ACTIONS: like at -205, plus at -175, Delete (-148..-94) — zero overlap.
+    // Row hover: stable across the whole row so Delete doesn't vanish when
+    // the cursor enters the button.
+    let is_row_hovered = row_response.hovered() || ui.rect_contains_pointer(row_rect);
+
+    // \u{2665} like button: centered at max.x - 205.
+    let heart_center = Pos2::new(right - 205.0, center_y);
+    let heart_rect = Rect::from_center_size(heart_center, egui::vec2(32.0, 28.0));
+    let heart_resp = ui
+        .interact(heart_rect, Id::new("heart").with(track.id), Sense::click())
+        .on_hover_text(if is_fav {
+            "Remove from Liked Songs"
+        } else {
+            "Add to Liked Songs"
+        });
+    if heart_resp.hovered() {
+        ui.painter().add(Shape::circle_filled(
+            heart_center,
+            16.0,
+            Color32::from_rgb(58, 58, 58),
+        ));
+    }
+    ui.painter().text(
+        heart_center,
+        Align2::CENTER_CENTER,
+        if is_fav { "\u{2665}" } else { "\u{2661}" },
+        FontId::proportional(19.0),
+        if is_fav { ACCENT } else { TEXT_MUTED },
+    );
+    if heart_resp.clicked() {
+        *row_click_handled = true;
+        out = RowAction::ToggleFavorite(track.id);
+    }
+
+    // + add-to-playlist: centered at max.x - 175.
+    let plus_center = Pos2::new(right - 175.0, center_y);
+    let plus_rect = Rect::from_center_size(plus_center, egui::vec2(32.0, 28.0));
+    let plus_resp = ui
+        .interact(plus_rect, Id::new("track-add").with(track.id), Sense::click())
+        .on_hover_text("Add to playlist");
+    if plus_resp.hovered() {
+        ui.painter().add(Shape::circle_filled(
+            plus_center,
+            16.0,
+            Color32::from_rgb(58, 58, 58),
+        ));
+    }
+    let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
+    let arm = 6.0;
+    ui.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    ui.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    if plus_resp.clicked() {
+        *row_click_handled = true;
+        out = RowAction::AddToPlaylist(track.id);
+    }
+
+    // Delete pill: real local files only (never DEMO tracks), visible while
+    // the row is hovered, spanning -148..-94 (right of + with zero overlap).
+    let is_local_file = track.path.is_some();
+    if show_delete && is_local_file && is_row_hovered {
+        let del_rect = Rect::from_min_size(
+            Pos2::new(right - 148.0, center_y - 12.0),
+            egui::vec2(54.0, 24.0),
+        );
+        let del_resp = ui
+            .interact(
+                del_rect,
+                Id::new("track-delete").with(track.id),
+                Sense::click(),
+            )
+            .on_hover_text("Delete track (removes file from disk)");
+        let del_bg = if del_resp.hovered() {
+            Color32::from_rgb(120, 40, 42)
+        } else {
+            Color32::from_rgb(64, 34, 36)
+        };
+        ui.painter().add(Shape::rect_filled(
+            del_rect,
+            egui::CornerRadius::same(12),
+            del_bg,
+        ));
+        ui.painter().text(
+            del_rect.center(),
+            Align2::CENTER_CENTER,
+            "Delete",
+            FontId::proportional(11.5),
+            if del_resp.hovered() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(230, 130, 130)
+            },
+        );
+        if del_resp.clicked() {
+            *row_click_handled = true;
+            out = RowAction::Remove(track.id);
+        }
+    }
+
+    // DURATION: right-aligned at max.x - 16 (matches DURATION header).
+    ui.painter().text(
+        Pos2::new(right - 16.0, center_y),
+        Align2::RIGHT_CENTER,
+        track.duration_label(),
+        FontId::proportional(12.0),
+        TEXT_MUTED,
+    );
+
+    // 4. Full-row click handling on row_response (columns' own buttons sit
+    // on nested interact regions that win over the row surface). Plain
+    // Labels use Sense::hover, so they never block the row hit test — the
+    // highlight shows even when the cursor is over the text.
+    if row_response.secondary_clicked()
+        || row_response.double_clicked()
+        || row_response.clicked()
+    {
+        *row_click_handled = true;
+    }
+    if row_response.secondary_clicked() {
+        out = RowAction::ContextMenu(row_idx);
+    } else if row_response.double_clicked() {
+        out = RowAction::Play(track.id);
+    } else if row_response.clicked() {
+        let (shift, ctrl) = ctx_input_modifiers(&row_response.ctx);
+        if shift {
+            out = RowAction::SelectRange(row_idx);
+        } else if ctrl {
+            out = RowAction::SelectToggle(row_idx);
+        } else {
+            out = RowAction::SelectSolo(row_idx);
+            // Clicking the title/artist text plays immediately (Spotify
+            // behavior); clicking elsewhere on the row just selects.
+            let pointer = row_response
+                .interact_pointer_pos()
+                .unwrap_or(Pos2::ZERO);
+            if title_text_rect.contains(pointer) {
+                out = RowAction::Play(track.id);
+            }
+        }
+    }
     out
 }
+
 /// Outcome of clicking an online result row's buttons.
 #[derive(PartialEq)]
 enum OnlineRowAction {
@@ -4242,10 +6311,15 @@ enum OnlineRowAction {
     ToggleLike,
     /// Open the add-to-playlist menu for this online track.
     AddToPlaylist,
+    /// Selection intents from the row surface.
+    SelectSolo(usize),
+    SelectToggle(usize),
+    SelectRange(usize),
+    ContextMenu(usize),
+    /// Double-click play (plain double-click on the row).
+    PlayDouble,
 }
 
-/// Full-width online result row: badge, title, channel, duration, and
-/// Like / Add / Save / Play buttons on the right.
 fn online_result_row(
     ui: &mut Ui,
     track: &crate::youtube::OnlineTrack,
@@ -4254,6 +6328,10 @@ fn online_result_row(
     downloading: bool,
     saved: bool,
     liked: bool,
+    thumbnail: Option<&egui::TextureHandle>,
+    selected: bool,
+    row_idx: usize,
+    row_click_handled: &mut bool,
 ) -> OnlineRowAction {
     let row_h = 48.0;
     let inner_w = ui.available_width();
@@ -4269,8 +6347,48 @@ fn online_result_row(
     ui.painter().add(Shape::rect_filled(
         full_rect,
         egui::CornerRadius::same(6),
-        if hovered { CARD_HOVER } else { CARD_BG },
+        if selected {
+            Color32::from_rgb(42, 42, 42)
+        } else if hovered {
+            CARD_HOVER
+        } else {
+            CARD_BG
+        },
     ));
+    if selected {
+        ui.painter().add(Shape::rect_stroke(
+            full_rect,
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0_f32, ACCENT),
+            egui::StrokeKind::Inside,
+        ));
+    }
+    // Selection / context-menu interactions over the full row (behind the
+    // action buttons: they're separate interact regions on top).
+    let sel_resp = ui.interact(
+        full_rect,
+        Id::new("online-row-sel").with(&track.id),
+        Sense::click(),
+    );
+    if sel_resp.secondary_clicked() || sel_resp.double_clicked() || sel_resp.clicked() {
+        *row_click_handled = true;
+    }
+    let selection_click = if sel_resp.secondary_clicked() {
+        Some(RowClick::Context)
+    } else if sel_resp.double_clicked() {
+        Some(RowClick::Play)
+    } else if sel_resp.clicked() {
+        let (shift, ctrl) = ctx_input_modifiers(&sel_resp.ctx);
+        if shift {
+            Some(RowClick::Range)
+        } else if ctrl {
+            Some(RowClick::Toggle)
+        } else {
+            Some(RowClick::Select)
+        }
+    } else {
+        None
+    };
 
     let right_w = actions_w + right_pad;
     let left_rect = Rect::from_min_max(
@@ -4283,6 +6401,15 @@ fn online_result_row(
     );
 
     let mut action = OnlineRowAction::None;
+    if let Some(click) = selection_click {
+        action = match click {
+            RowClick::Select => OnlineRowAction::SelectSolo(row_idx),
+            RowClick::Toggle => OnlineRowAction::SelectToggle(row_idx),
+            RowClick::Range => OnlineRowAction::SelectRange(row_idx),
+            RowClick::Context => OnlineRowAction::ContextMenu(row_idx),
+            RowClick::Play => OnlineRowAction::PlayDouble,
+        };
+    }
 
     // --- Left rect: YT + badge + truncated title/artist, clickable. ---
     let mut child = ui.new_child(
@@ -4295,8 +6422,8 @@ fn online_result_row(
         // 32x32 badge allocated explicitly (advances the cursor), then a
         // 10px gap, then the text column — strictly right of the badge.
         let (badge_rect, _) =
-            child.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
-        album_badge(child.painter(), badge_rect, &track.title);
+            child.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+        draw_track_art(child.painter(), badge_rect, &track.title, thumbnail);
         child.add_space(10.0);
         child
             .allocate_ui_with_layout(
@@ -4588,7 +6715,6 @@ fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist, delete_requested: &mu
 /// Outcome of interacting with a playlist card on the Playlists page.
 enum PlaylistCardAction {
     None,
-    PlayTrack(Track),
     /// Remove this playlist key (works for local and online tracks).
     RemoveTrack(String),
     DeletePlaylist,
@@ -4597,6 +6723,14 @@ enum PlaylistCardAction {
     Rename,
     /// Play the whole playlist from its first track.
     PlayPlaylist,
+    /// Selection intents from a card track row (playlist-qualified).
+    SelectSolo(usize),
+    SelectToggle(usize),
+    SelectRange(usize),
+    /// Right-click on row `usize` of this playlist's track list.
+    ContextMenu(usize),
+    /// Double-click on a card row: play that track.
+    PlayDouble(Track),
 }
 
 /// Playlists page grid card: clickable track rows with hover highlight and
@@ -4609,6 +6743,7 @@ fn playlist_grid_card(
     current_track_id: Option<u32>,
     width: f32,
     action: &mut PlaylistCardAction,
+    selected_indices: &std::collections::BTreeSet<usize>,
 ) {
     let track_row_h = 30.0;
     let height = 86.0 + tracks.len() as f32 * track_row_h + 40.0;
@@ -4750,9 +6885,36 @@ fn playlist_grid_card(
             FontId::proportional(12.0),
             TEXT_FAINT,
         );
-        if row_resp.clicked() {
-            *action = PlaylistCardAction::PlayTrack(track.clone());
+        let row_idx = y as usize / track_row_h as usize;
+        let selected = selected_indices.contains(&row_idx);
+        if selected {
+            ui.painter().add(Shape::rect_filled(
+                track_rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgb(42, 42, 42),
+            ));
+            ui.painter().add(Shape::rect_stroke(
+                track_rect,
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.0_f32, ACCENT),
+                egui::StrokeKind::Inside,
+            ));
         }
+        let (shift, ctrl) = ctx_input_modifiers(&row_resp.ctx);
+        if row_resp.secondary_clicked() {
+            *action = PlaylistCardAction::ContextMenu(row_idx);
+        } else if row_resp.double_clicked() {
+            *action = PlaylistCardAction::PlayDouble(track.clone());
+        } else if row_resp.clicked() {
+            if shift {
+                *action = PlaylistCardAction::SelectRange(row_idx);
+            } else if ctrl {
+                *action = PlaylistCardAction::SelectToggle(row_idx);
+            } else {
+                *action = PlaylistCardAction::SelectSolo(row_idx);
+            }
+        }
+        let _ = selected;
         // Per-track remove × in the rightmost 36px — a separate click
         // region completely outside the play hitbox.
         let rm_center = Pos2::new(track_rect.right() - 18.0, track_rect.center().y);
@@ -5072,8 +7234,258 @@ fn paint_x(ui: &Ui, center: Pos2, arm: f32, color: Color32) {
 
 /// Whether the pointer currently sits inside `rect` — closure-friendly
 /// shorthand for row hover highlights.
-fn hovered(rect: Rect, ui: &Ui) -> bool {
-    ui.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)))
+/// Icon kinds drawn as crisp vector shapes (never font glyphs).
+#[derive(Clone, Copy, PartialEq)]
+pub enum MenuIcon {
+    Play,
+    AddQueue,
+    Heart,
+    Plus,
+    Artist,
+    Download,
+    Copy,
+    Trash,
+}
+
+/// Draw a 14x14 vector icon centered at `center` in `color`.
+fn draw_menu_icon(painter: &egui::Painter, center: Pos2, icon: MenuIcon, color: Color32) {
+    let c = center;
+    let stroke = egui::Stroke::new(1.4_f32, color);
+    match icon {
+        MenuIcon::Play => {
+            // Solid right-pointing triangle.
+            let pts = [
+                Pos2::new(c.x - 3.5, c.y - 5.0),
+                Pos2::new(c.x - 3.5, c.y + 5.0),
+                Pos2::new(c.x + 5.5, c.y),
+            ];
+            painter.add(Shape::convex_polygon(
+                pts.to_vec(),
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        MenuIcon::AddQueue => {
+            // Three stacked lines + a small plus at the bottom right.
+            for (i, dy) in [-4.5, 0.0].iter().enumerate() {
+                let y = c.y + dy;
+                painter.add(Shape::line_segment(
+                    [Pos2::new(c.x - 5.0, y), Pos2::new(c.x + 3.0, y)],
+                    stroke,
+                ));
+                let _ = i;
+            }
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x - 1.0, c.y + 4.0), Pos2::new(c.x + 5.0, c.y + 4.0)],
+                stroke,
+            ));
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x + 2.0, c.y + 1.0), Pos2::new(c.x + 2.0, c.y + 7.0)],
+                stroke,
+            ));
+        }
+        MenuIcon::Heart => {
+            // Heart from two circles + a triangle.
+            let r = 2.6;
+            painter.add(Shape::circle_filled(
+                Pos2::new(c.x - 2.3, c.y - 1.8),
+                r,
+                color,
+            ));
+            painter.add(Shape::circle_filled(
+                Pos2::new(c.x + 2.3, c.y - 1.8),
+                r,
+                color,
+            ));
+            painter.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 4.6, c.y - 1.2),
+                    Pos2::new(c.x + 4.6, c.y - 1.2),
+                    Pos2::new(c.x, c.y + 5.5),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        MenuIcon::Plus => {
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)],
+                stroke,
+            ));
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x, c.y - 4.5), Pos2::new(c.x, c.y + 4.5)],
+                stroke,
+            ));
+        }
+        MenuIcon::Artist => {
+            // Head circle + shoulders arc.
+            painter.add(Shape::circle_stroke(
+                Pos2::new(c.x, c.y - 2.5),
+                2.5,
+                stroke,
+            ));
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x - 5.0, c.y + 5.5), Pos2::new(c.x + 5.0, c.y + 5.5)],
+                stroke,
+            ));
+        }
+        MenuIcon::Download => {
+            // Down arrow into a tray.
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 1.5)],
+                stroke,
+            ));
+            painter.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.5, c.y - 1.5),
+                    Pos2::new(c.x + 3.5, c.y - 1.5),
+                    Pos2::new(c.x, c.y + 3.5),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x - 5.0, c.y + 5.5), Pos2::new(c.x + 5.0, c.y + 5.5)],
+                stroke,
+            ));
+        }
+        MenuIcon::Copy => {
+            // Two overlapping rounded rectangles.
+            painter.add(Shape::rect_stroke(
+                Rect::from_min_size(Pos2::new(c.x - 5.5, c.y - 5.5), egui::vec2(8.0, 9.0)),
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            ));
+            painter.add(Shape::rect_stroke(
+                Rect::from_min_size(Pos2::new(c.x - 2.5, c.y - 2.5), egui::vec2(8.0, 9.0)),
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            ));
+        }
+        MenuIcon::Trash => {
+            // Lid + tapered body.
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x - 5.0, c.y - 4.0), Pos2::new(c.x + 5.0, c.y - 4.0)],
+                stroke,
+            ));
+            painter.add(Shape::line_segment(
+                [Pos2::new(c.x - 1.5, c.y - 6.0), Pos2::new(c.x + 1.5, c.y - 6.0)],
+                stroke,
+            ));
+            painter.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.5, c.y - 2.5),
+                    Pos2::new(c.x + 3.5, c.y - 2.5),
+                    Pos2::new(c.x + 2.5, c.y + 5.5),
+                    Pos2::new(c.x - 2.5, c.y + 5.5),
+                ],
+                color,
+                stroke,
+            ));
+        }
+    }
+}
+
+/// One polished Spotify context-menu row: 32px tall, 10px padding, 14x14
+/// vector icon at the left, 13px label. Hover fill is transparent unless
+/// hovered. Returns true when clicked.
+fn menu_item(
+    ui: &mut Ui,
+    label: &str,
+    icon: MenuIcon,
+    icon_color: Color32,
+    submenu_arrow: bool,
+) -> bool {
+    const ROW_W: f32 = 224.0;
+    const ROW_H: f32 = 32.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ROW_W, ROW_H), Sense::click());
+    if resp.hovered() {
+        ui.painter().add(Shape::rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            Color32::from_rgb(62, 62, 62),
+        ));
+    }
+    draw_menu_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 10.0 + 7.0, rect.center().y),
+        icon,
+        icon_color,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0 + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        Color32::from_rgb(235, 235, 235),
+    );
+    if submenu_arrow {
+        // Vector triangle (the unicode glyph renders as a missing box).
+        let tri_center = Pos2::new(rect.right() - 12.0, rect.center().y);
+        let c = Color32::from_rgb(180, 180, 180);
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                Pos2::new(tri_center.x - 2.0, tri_center.y - 4.0),
+                Pos2::new(tri_center.x - 2.0, tri_center.y + 4.0),
+                Pos2::new(tri_center.x + 4.0, tri_center.y),
+            ],
+            c,
+            egui::Stroke::NONE,
+        ));
+    }
+    resp.clicked()
+}
+
+/// Muted header row: truncated track title or "N songs selected".
+fn menu_header(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(224.0, 24.0), Sense::hover());
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        truncate(text, 30.0),
+        FontId::proportional(11.5),
+        Color32::from_rgb(0xA7, 0xA7, 0xA7),
+    );
+}
+
+/// Thin 1px separator with 4px vertical padding (between groups only).
+fn menu_separator(ui: &mut Ui) {
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(224.0, 1.0), Sense::hover());
+    ui.painter().add(Shape::line_segment(
+        [rect.left_top(), rect.right_top()],
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)),
+    ));
+    ui.add_space(4.0);
+}
+
+/// Submenu row (indented, 28px) inside the Add to Playlist card.
+fn menu_item_indented(ui: &mut Ui, label: &str) -> bool {
+    const ROW_W: f32 = 200.0;
+    const ROW_H: f32 = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ROW_W, ROW_H), Sense::click());
+    if resp.hovered() {
+        ui.painter().add(Shape::rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            Color32::from_rgb(62, 62, 62),
+        ));
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        Color32::from_rgb(200, 200, 200),
+    );
+    resp.clicked()
+}
+
+/// Read the current shift/ctrl modifier state from the frame input.
+fn ctx_input_modifiers(ctx: &egui::Context) -> (bool, bool) {
+    ctx.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl))
 }
 
 /// Whether the pointer currently sits inside `rect` (for hand-painted cards
@@ -5081,4 +7493,3 @@ fn hovered(rect: Rect, ui: &Ui) -> bool {
 fn rect_contains_pointer(ui: &Ui, rect: Rect) -> bool {
     ui.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)))
 }
-

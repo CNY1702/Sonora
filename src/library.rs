@@ -145,51 +145,13 @@ pub struct Library {
     pub playlists: Vec<Playlist>,
 }
 
-/// Source id for the built-in demo tracks (removable via Sources).
-pub const DEMO_SOURCE_ID: usize = 0;
-
 impl Library {
-    /// Placeholder library until real directory scanning lands.
+    /// Empty starting library: real tracks come from scanned user folders.
     pub fn placeholder() -> Self {
-        let mk = |title: &str, artist: &str, album: &str, secs: u32| Track {
-            id: Track::stable_id(None, title),
-            title: title.into(),
-            artist: artist.into(),
-            album: album.into(),
-            duration_secs: secs,
-            path: None,
-            source_id: DEMO_SOURCE_ID,
-        };
-        let tracks = vec![
-            mk("Neon Corridor", "Static Bloom", "Halogen", 214),
-            mk("Paper Lanterns", "Marisol Vane", "Evening Ferry", 187),
-            mk("Low Tide Signal", "Cinder & Ash", "Driftline", 243),
-            mk("Glasshouse Waltz", "Odette Ferrand", "Salon Recordings", 176),
-            mk("Rust & Rainfall", "The Quiet Foundry", "Workshop Tapes", 258),
-            mk("Aurora Freight", "Static Bloom", "Halogen", 201),
-        ];
-        let key_of = |title: &str| format!("demo:{}", title.to_lowercase());
-        let playlists = vec![
-            Playlist {
-                name: "Chill Mix".into(),
-                color: "#509BF5".into(),
-                track_keys: vec![
-                    key_of("Paper Lanterns"),
-                    key_of("Glasshouse Waltz"),
-                    key_of("Low Tide Signal"),
-                ],
-            },
-            Playlist {
-                name: "Focus Flow".into(),
-                color: "#EB5A78".into(),
-                track_keys: vec![
-                    key_of("Neon Corridor"),
-                    key_of("Aurora Freight"),
-                    key_of("Rust & Rainfall"),
-                ],
-            },
-        ];
-        Self { tracks, playlists }
+        Self {
+            tracks: Vec::new(),
+            playlists: Vec::new(),
+        }
     }
 
     pub fn track(&self, id: u32) -> Option<&Track> {

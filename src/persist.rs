@@ -42,9 +42,16 @@ pub struct PersistedState {
     pub volume: f32,
     #[serde(default)]
     pub muted: bool,
+    /// Global UI text scale (1.0 = default; 0.80..=1.50).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
     /// Offline lyrics cache from LRCLIB fetches.
     #[serde(default)]
     pub lyrics: Vec<CachedLyrics>,
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
 }
 
 fn default_volume() -> f32 {

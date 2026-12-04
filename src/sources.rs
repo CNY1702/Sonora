@@ -17,9 +17,9 @@ pub struct Source {
     pub id: usize,
     pub name: String,
     pub kind: SourceKind,
-    /// Display path (e.g. `C:\Users\ianch\Music`); `(built-in)` for demo.
+    /// Display path (e.g. `C:\Users\ianch\Music`).
     pub path: String,
-    /// Folder to rescan, `None` for the demo source.
+    /// Folder to rescan.
     pub folder: Option<PathBuf>,
     pub track_count: u32,
 }
@@ -27,28 +27,20 @@ pub struct Source {
 #[derive(PartialEq, Clone)]
 pub enum SourceKind {
     LocalFolder,
-    Demo,
 }
 
 impl Source {
     pub fn kind_label(&self) -> &'static str {
         match self.kind {
             SourceKind::LocalFolder => "Local folder",
-            SourceKind::Demo => "Demo content",
         }
     }
 }
 
-/// Demo source only; real folders are added by the user at runtime.
+/// Empty starting source list; real folders are added by the user at
+/// runtime (the app defaults to the user's Music folder on first run).
 pub fn placeholder_sources() -> Vec<Source> {
-    vec![Source {
-        id: crate::library::DEMO_SOURCE_ID,
-        name: "Demo Library".into(),
-        kind: SourceKind::Demo,
-        path: "(built-in)".into(),
-        folder: None,
-        track_count: 6,
-    }]
+    Vec::new()
 }
 
 const AUDIO_EXTENSIONS: [&str; 5] = ["mp3", "flac", "wav", "ogg", "m4a"];
