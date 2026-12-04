@@ -10,7 +10,7 @@ use lofty::file::TaggedFileExt;
 use lofty::probe::read_from_path;
 use lofty::tag::ItemKey;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LyricLine {
     pub time: Duration,
     pub text: String,
@@ -20,6 +20,9 @@ pub struct LyricLine {
 pub enum Lyrics {
     /// Real lyrics with timestamps, sorted by time.
     Synced(Vec<LyricLine>),
+    /// Unsynced plain-text lyrics from an online source. Never persisted
+    /// with timestamps; plain text is stable enough to cache.
+    Plain(String),
     /// A background online fetch is in flight. Never persisted.
     #[serde(skip)]
     Searching,
@@ -32,9 +35,11 @@ pub enum Lyrics {
 
 /// Outcome of a background online lyrics fetch, including the failure
 /// reason so the UI can show exactly what happened.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum LyricsFetch {
     Found(Vec<LyricLine>),
+    /// Unsynced plain-text lyrics (no timestamps available).
+    Plain(String),
     NotFound,
     Error(String),
 }
@@ -80,11 +85,19 @@ struct LrcLibResponse {
 struct LrcLibSearchItem {
     #[serde(default)]
     syncedLyrics: Option<String>,
+    #[serde(default)]
+    plainLyrics: Option<String>,
+    /// Track duration in seconds, when the API provides it. LRCLIB emits
+    /// this as a JSON float (`266.0`), so parse via f64.
+    #[serde(default)]
+    duration: Option<f64>,
 }
 
-/// Keywords marking YouTube/web-download suffix junk in titles.
-const JUNK_KEYWORDS: [&str; 9] = [
+/// Keywords marking YouTube/web-download suffix junk in titles. Includes
+/// Chinese tags common on YouTube (`歌词版`, `Cover`, `動態歌詞`).
+const JUNK_KEYWORDS: [&str; 12] = [
     "official", "lyric", "video", "audio", "mv", "visualizer", "hd", "4k", "sub",
+    "歌词", "歌詞", "cover",
 ];
 
 /// Clean a track title for online search: strip smart/straight quotes, cut
@@ -147,41 +160,50 @@ fn strip_junk_tags(title: &str) -> String {
             || lower.contains("español")
             || lower.contains("espanol")
     };
-    let mut cleaned = title.to_owned();
-    for (open, close) in [('(', ')'), ('[', ']')] {
-        let mut search_from = 0;
-        while let Some(rel) = cleaned[search_from..].find(open) {
-            let start = search_from + rel;
-            match cleaned[start..].find(close) {
-                // Balanced tag: remove it if junk, else skip past it.
-                Some(rel_end) => {
-                    let end = start + rel_end;
-                    let inner = &cleaned[start + 1..end];
-                    if is_junk_tag(inner) {
-                        cleaned.replace_range(start..=end, "");
-                        // Keep scanning from the same offset — the next tag
-                        // (if any) now starts exactly where we are.
-                    } else {
-                        search_from = end + 1;
-                    }
+    // Char-index based scan: full-width brackets (`【`, `（`) are multi-byte,
+    // so byte-offset slicing would panic on char boundaries.
+    let chars: Vec<char> = title.chars().collect();
+    let openers: [(char, char); 5] =
+        [('(', ')'), ('[', ']'), ('（', '）'), ('【', '】'), ('［', '］')];
+    let mut cleaned: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let Some((_, close)) = openers.iter().find(|(open, _)| *open == c) else {
+            cleaned.push(c);
+            i += 1;
+            continue;
+        };
+        match chars[i + 1..].iter().position(|&ch| ch == *close) {
+            // Balanced tag: drop it if junk, else keep it verbatim.
+            Some(rel_end) => {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                if is_junk_tag(&inner) {
+                    i += rel_end + 2;
+                } else {
+                    cleaned.extend(&chars[i..=i + rel_end + 1]);
+                    i += rel_end + 2;
                 }
-                // Unbalanced opener: junk-cut to the end if the tail is
-                // noise, otherwise keep everything from here.
-                None => {
-                    let tail = &cleaned[start + 1..];
-                    if is_junk_tag(tail) {
-                        cleaned.truncate(start);
-                    }
+            }
+            // Unbalanced opener: junk-cut to the end if the tail is noise,
+            // otherwise keep everything from here.
+            None => {
+                let tail: String = chars[i + 1..].iter().collect();
+                if is_junk_tag(&tail) {
                     break;
                 }
+                cleaned.extend(&chars[i..]);
+                break;
             }
         }
     }
+    let cleaned: String = cleaned.into_iter().collect();
     // Collapse the double spaces removals leave behind, then trim.
-    while cleaned.contains("  ") {
-        cleaned = cleaned.replace("  ", " ");
+    let mut result = cleaned;
+    while result.contains("  ") {
+        result = result.replace("  ", " ");
     }
-    cleaned.trim().to_owned()
+    result.trim().to_owned()
 }
 
 /// Shared HTTP agent: NativeTls provider (Windows SChannel — avoids the
@@ -280,6 +302,42 @@ fn split_artist_song(title: &str) -> Option<(String, String)> {
     Some((left.to_owned(), right.to_owned()))
 }
 
+/// Pick the best `/api/search` result: prefer entries with non-empty
+/// `syncedLyrics`, ranking them by how close their `duration` is to the
+/// track's duration (unknown durations sort last). If no synced entry
+/// exists, fall back to the best `plainLyrics` entry the same way.
+/// Returns `None` when the list holds nothing usable.
+fn pick_best_search_result(items: &[LrcLibSearchItem], track_duration: Duration) -> Option<LyricsFetch> {
+    let target = track_duration.as_secs_f64();
+    let rank = |item: &LrcLibSearchItem| -> u64 {
+        item.duration
+            .map(|d| (d - target).abs().round() as u64)
+            .unwrap_or(u64::MAX / 2)
+    };
+    // 1. Closest-duration entry that has parseable synced lyrics.
+    let mut synced: Vec<&LrcLibSearchItem> = items
+        .iter()
+        .filter(|i| i.syncedLyrics.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .collect();
+    synced.sort_by_key(|i| rank(i));
+    for item in synced {
+        if let Some(lines) = parse_lrc_response(item.syncedLyrics.as_deref().unwrap_or("")) {
+            return Some(LyricsFetch::Found(lines));
+        }
+    }
+    // 2. No synced version anywhere: best plain lyrics instead.
+    let mut plain: Vec<&LrcLibSearchItem> = items
+        .iter()
+        .filter(|i| i.plainLyrics.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .collect();
+    plain.sort_by_key(|i| rank(i));
+    if let Some(item) = plain.first() {
+        let text = item.plainLyrics.as_deref().unwrap_or("").trim().to_owned();
+        return Some(LyricsFetch::Plain(text));
+    }
+    None
+}
+
 /// Query `https://lrclib.net/api/get`; if that fails or returns no synced
 /// lyrics, fall back to `/api/search` — first `q=<title> <secondary segment>`
 /// (e.g. "Golden KPop Demon Hunters"), then `q=<title>`, then
@@ -366,12 +424,8 @@ pub fn fetch_online(
             Ok(mut response) => {
                 match response.body_mut().read_json::<Vec<LrcLibSearchItem>>() {
                     Ok(items) => {
-                        for item in items {
-                            if let Some(text) = item.syncedLyrics.as_deref() {
-                                if let Some(lines) = parse_lrc_response(&text) {
-                                    return LyricsFetch::Found(lines);
-                                }
-                            }
+                        if let Some(outcome) = pick_best_search_result(&items, duration) {
+                            return outcome;
                         }
                     }
                     Err(e) => last_error = Some(format!("Lyrics error: {e}")),
@@ -629,6 +683,14 @@ mod title_tests {
             clean_search_title("Dynamite [4K] (Sub Español)"),
             "Dynamite"
         );
+    }
+
+    #[test]
+    fn strips_chinese_and_cover_tags() {
+        assert_eq!(clean_search_title("忘情水 (歌詞版)"), "忘情水");
+        assert_eq!(clean_search_title("忘情水【動態歌詞】"), "忘情水");
+        assert_eq!(clean_search_title("Hello (Official Audio)"), "Hello");
+        assert_eq!(clean_search_title("Yesterday Once More Cover"), "Yesterday Once More");
     }
 
     #[test]

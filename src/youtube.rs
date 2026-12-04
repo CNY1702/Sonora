@@ -132,6 +132,15 @@ impl CommandTemplate {
         let mut cmd = match self {
             CommandTemplate::Path(path) => Command::new(path),
         };
+        // yt-dlp is a Python program: on Windows its stdout defaults to the
+        // legacy console code page (e.g. cp950/cp1252), so non-ASCII titles
+        // come through the pipe mangled. Force UTF-8 both via env vars and
+        // the `--encoding` flag so `%(title)s` / `%(channel)s` keep CJK
+        // characters intact.
+        cmd.env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .arg("--encoding")
+            .arg("utf-8");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -173,10 +182,13 @@ fn extract_artist(value: &serde_json::Value) -> Option<String> {
         }
     }
     // 4. Channel/uploader, stripping the auto-generated " - Topic" suffix.
+    // `strip_suffix` removes exactly one occurrence from the end — never
+    // characters from the middle of the name.
     for key in ["uploader", "channel"] {
         if let Some(name) = value.get(key).and_then(|v| v.as_str()) {
             if !name.trim().is_empty() {
-                return Some(name.trim_end_matches(" - Topic").to_owned());
+                let trimmed = name.strip_suffix(" - Topic").unwrap_or(name);
+                return Some(trimmed.to_owned());
             }
         }
     }
@@ -275,28 +287,12 @@ fn is_video_result(title: &str) -> bool {
     VIDEO_TITLE_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Search plain YouTube (`ytsearch15:<query> audio`): its flat-playlist
-/// JSON reliably carries `channel`, `uploader`, and numeric `duration` in
-/// seconds. Results are filtered down to clean *songs* (no official
-/// videos / lyric videos unless the query asked for them), prioritizing
-/// official " - Topic" audio channels, capped at 10 entries. Blocks — run
-/// on a background thread only.
-pub fn search(cmd: &CommandTemplate, query: &str, _limit: u32) -> Result<Vec<OnlineTrack>, String> {
-    let output = cmd
-        .command()
-        .arg("--flat-playlist")
-        .arg("--dump-json")
-        .arg("--no-warnings")
-        .arg(format!("ytsearch15:{query} audio"))
-        .output()
-        .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
-        return Err(first_line.to_owned());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut tracks = parse_search_lines(&stdout);
+/// Post-process raw flat-playlist lines into displayable tracks: strip
+/// " - Topic" from channel names, drop official video / lyric video results
+/// (unless the query asked for them), prioritize official audio channels,
+/// and cap the list. Returns an empty vec when nothing survived.
+fn finish_search(text: &str, query: &str) -> Vec<OnlineTrack> {
+    let mut tracks = parse_search_lines(text);
     // Songs only: drop official video / lyric video results unless the
     // user explicitly typed "video" or "lyrics".
     if !query_wants_videos(query) {
@@ -309,10 +305,121 @@ pub fn search(cmd: &CommandTemplate, query: &str, _limit: u32) -> Result<Vec<Onl
         !official as u8
     });
     tracks.truncate(10);
-    if tracks.is_empty() {
-        return Err("No online results found".to_owned());
+    tracks
+}
+
+/// Run one yt-dlp flat-playlist search command and collect stdout. Returns
+/// `None` when yt-dlp itself fails (its stderr's first line is the reason).
+fn run_flat_search(cmd: &CommandTemplate, args: &[&str]) -> Result<String, String> {
+    let mut command = cmd.command();
+    for arg in args {
+        command.arg(arg);
     }
-    Ok(tracks)
+    let output = command
+        .output()
+        .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
+        return Err(first_line.to_owned());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Search YouTube Music's *Songs* filter:
+/// `https://music.youtube.com/search?q=<query>#songs`. Without
+/// `--flat-playlist` yt-dlp resolves each entry's full metadata, which is
+/// what carries the artist `channel` and numeric `duration` (flat mode
+/// returns `NA` for both). `--print` emits tab-separated fields per line,
+/// so each line is reassembled into a JSON object before parsing. If the
+/// Songs filter yields nothing, fall back to `ytsearch8:<query> official
+/// audio`. Blocks — run on a background thread only.
+pub fn search(cmd: &CommandTemplate, query: &str, _limit: u32) -> Result<Vec<OnlineTrack>, String> {
+    // 1. YouTube Music Songs filter via its search URL.
+    let encoded: String = urlencoding_lite(query);
+    let songs_url = format!("https://music.youtube.com/search?q={encoded}#songs");
+    let print_fmt = "%(id)s\t%(title)s\t%(channel)s\t%(duration)s";
+    if let Ok(stdout) = run_flat_search(
+        cmd,
+        &[
+            "--playlist-end",
+            "8",
+            "--no-warnings",
+            "--quiet",
+            "--ignore-errors",
+            "--print",
+            print_fmt,
+            &songs_url,
+        ],
+    ) {
+        let tracks = finish_search(&convert_print_lines(&stdout), query);
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+    }
+    if let Ok(stdout) = run_flat_search(
+        cmd,
+        &[
+            "--flat-playlist",
+            "--dump-json",
+            "--no-warnings",
+            "--quiet",
+            "--ignore-errors",
+            &format!("ytsearch8:{query} official audio"),
+        ],
+    ) {
+        let tracks = finish_search(&stdout, query);
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+    }
+    Err("No online results found".to_owned())
+}
+
+/// Percent-encode a query for use in a URL path/query component. Bytes that
+/// are unreserved (alphanumeric or `-._~`) pass through; everything else —
+/// including CJK — becomes `%XX` (UTF-8).
+fn urlencoding_lite(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Reassemble yt-dlp `--print` tab-separated lines into the JSON-object
+/// shape `parse_search_lines` expects, so both command modes share one
+/// parser. Missing fields become empty strings.
+fn convert_print_lines(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let id = parts.next().unwrap_or("").trim();
+        if id.is_empty() {
+            continue;
+        }
+        let title = parts.next().unwrap_or("").trim();
+        let channel = parts.next().unwrap_or("").trim();
+        let duration = parts.next().unwrap_or("").trim();
+        let object = serde_json::json!({
+            "id": id,
+            "title": title,
+            "channel": channel,
+            "duration_string": duration,
+        });
+        out.push_str(&object.to_string());
+        out.push('\n');
+    }
+    out
 }
 
 /// Outcome of a download-to-library attempt.
@@ -497,6 +604,33 @@ not json
         assert_eq!(tracks[0].channel, "One Direction");
         assert_eq!(tracks[1].channel, "Creator A, Creator B");
         assert_eq!(tracks[1].duration_secs, 3725);
+    }
+
+    #[test]
+    fn converts_print_lines_to_json() {
+        let text = "abc123\tHello\tAdele\t296\n\ndef456\t忘情水\t劉德華\tNA\n";
+        let tracks = parse_search_lines(&convert_print_lines(text));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "abc123");
+        assert_eq!(tracks[0].channel, "Adele");
+        assert_eq!(tracks[0].duration_secs, 296);
+        // Missing duration ("NA") falls back to 0 without breaking the row.
+        assert_eq!(tracks[1].title, "忘情水");
+        assert_eq!(tracks[1].duration_secs, 0);
+    }
+
+    #[test]
+    fn strips_topic_suffix_once_preserving_cjk() {
+        let text = r#"{"id":"c1","title":"不變的愛","channel":"Edwin Siu - Topic","duration":274}
+{"id":"c2","title":"歌","channel":"泥土音樂Clay Music","duration":277}
+{"id":"c3","title":"T","channel":"DJ - Topic - Topic","duration":10}"#;
+        let tracks = parse_search_lines(text);
+        // Single suffix strip — no over-trimming.
+        assert_eq!(tracks[0].channel, "Edwin Siu");
+        // CJK channel names without the suffix pass through untouched.
+        assert_eq!(tracks[1].channel, "泥土音樂Clay Music");
+        // Only one occurrence is removed (strip_suffix, not trim_end_matches).
+        assert_eq!(tracks[2].channel, "DJ - Topic");
     }
 
     #[test]

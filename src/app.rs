@@ -341,10 +341,12 @@ impl PlayerApp {
             .online_lyrics
             .entries()
             .filter_map(|(key, lyrics)| match lyrics {
-                crate::lyrics::Lyrics::Synced(_) => Some(crate::persist::CachedLyrics {
-                    key: key.to_owned(),
-                    lyrics: lyrics.clone(),
-                }),
+                crate::lyrics::Lyrics::Synced(_) | crate::lyrics::Lyrics::Plain(_) => {
+                    Some(crate::persist::CachedLyrics {
+                        key: key.to_owned(),
+                        lyrics: lyrics.clone(),
+                    })
+                }
                 _ => None,
             })
             .collect();
@@ -628,6 +630,19 @@ impl PlayerApp {
             match outcome {
                 crate::lyrics::LyricsFetch::Found(lines) => {
                     let lyrics = crate::lyrics::Lyrics::Synced(lines);
+                    if is_current {
+                        self.current_lyrics = lyrics.clone();
+                    }
+                    if !is_online_fetch {
+                        self.online_lyrics.insert(track_id, lyrics.clone());
+                        if let Some(key) = self.library.track(track_id).map(|t| t.stable_key()) {
+                            self.online_lyrics.insert_key(key, lyrics);
+                        }
+                    }
+                    changed = true;
+                }
+                crate::lyrics::LyricsFetch::Plain(text) => {
+                    let lyrics = crate::lyrics::Lyrics::Plain(text);
                     if is_current {
                         self.current_lyrics = lyrics.clone();
                     }
@@ -1102,6 +1117,29 @@ impl PlayerApp {
         self.play_track(start);
     }
 
+    /// Toggle play/pause from the bottom bar or the space key. Resuming
+    /// must never re-dispatch a track: whatever is loaded in the player
+    /// (a paused local file OR a paused online stream) simply continues
+    /// from its exact timestamp. A fresh start only happens when nothing
+    /// is loaded at all.
+    fn handle_play_pause_request(&mut self) {
+        match self.player.transport {
+            Transport::Playing => self.player.pause(),
+            Transport::Paused => self.player.play(),
+            // Stopped/idle: playing a loaded-but-stopped source resumes it;
+            // a genuinely empty player falls back to the first local track.
+            Transport::Stopped => {
+                let something_loaded = self.current_track_id.is_some()
+                    || self.online_now_playing.is_some();
+                if something_loaded {
+                    self.player.play();
+                } else if let Some(first) = self.library.tracks.first().map(|t| t.id) {
+                    self.play_track(first);
+                }
+            }
+        }
+    }
+
     fn skip_next(&mut self) {
         let ids = self.queue_ids();
         if ids.is_empty() {
@@ -1536,15 +1574,7 @@ impl eframe::App for PlayerApp {
 
         // Space toggles play/pause (unless the search field has focus).
         if ctx.input(|i| i.key_pressed(Key::Space)) && !ctx.wants_keyboard_input() {
-            match self.player.transport {
-                Transport::Playing => self.player.pause(),
-                _ if self.current_track_id.is_some() => self.player.play(),
-                _ => {
-                    if let Some(first) = self.library.tracks.first().map(|t| t.id) {
-                        self.play_track(first);
-                    }
-                }
-            }
+            self.handle_play_pause_request();
         }
 
         // Keep the UI repainting while audio plays so the seek bar moves.
@@ -2245,6 +2275,22 @@ impl PlayerApp {
                             .color(TEXT_FAINT),
                         );
                     }
+                    crate::lyrics::Lyrics::Plain(text) => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for line in text.lines() {
+                                    let line = line.trim();
+                                    if line.is_empty() {
+                                        ui.add_space(8.0);
+                                    } else {
+                                        ui.label(
+                                            RichText::new(line).size(15.0).color(TEXT_MUTED),
+                                        );
+                                    }
+                                }
+                            });
+                    }
                     crate::lyrics::Lyrics::Synced(lines) => {
                         let active_idx = crate::lyrics::active_line_index(&lines, pos);
                         egui::ScrollArea::vertical()
@@ -2550,15 +2596,7 @@ impl PlayerApp {
                         x += size + gap;
                     }
                     if play_clicked {
-                        match self.player.transport {
-                            Transport::Playing => self.player.pause(),
-                            _ if self.current_track_id.is_some() => self.player.play(),
-                            _ => {
-                                if let Some(first) = self.library.tracks.first().map(|t| t.id) {
-                                    self.play_track(first);
-                                }
-                            }
-                        }
+                        self.handle_play_pause_request();
                     }
                     // Seek bar flanked by timestamps: 6px tall, up to 620px
                     // wide, comfortably filling the center column.

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Transport {
     Stopped,
     Playing,
@@ -328,7 +328,8 @@ impl AudioPlayer {
     }
 
     /// Advance simulated playback and detect track end for auto-advance.
-    /// Returns `true` when the current track just finished.
+    /// Returns `true` when the current track just finished. Paused tracks
+    /// never tick, so a pause can never be mistaken for track end.
     pub fn tick(&mut self) -> bool {
         if self.transport != Transport::Playing {
             return false;
@@ -336,11 +337,19 @@ impl AudioPlayer {
         match &self.backend {
             Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 let pos = player.get_pos();
-                if player.empty() && !self.duration.is_zero() && pos >= self.duration {
+                // Online streams: require both an exhausted queue AND the
+                // position to have actually reached the end. A temporary
+                // buffer underrun (network stall) empties the sink mid-track
+                // but the position stays short of `duration` — treat that as
+                // a stall, not a finish.
+                let streamed = self.source == PlaybackSource::OnlineBytes;
+                let near_end = !streamed || self.duration.is_zero()
+                    || pos >= self.duration.saturating_sub(Duration::from_secs(1));
+                if player.empty() && near_end && !self.duration.is_zero() && pos >= self.duration {
                     self.transport = Transport::Stopped;
                     return true;
                 }
-                if player.empty() && self.duration.is_zero() {
+                if player.empty() && near_end && self.duration.is_zero() {
                     // Unknown duration: treat exhaustion as end.
                     self.transport = Transport::Stopped;
                     return true;
@@ -376,4 +385,45 @@ impl AudioPlayer {
 pub fn format_duration(d: Duration) -> String {
     let total = d.as_secs();
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_then_resume_keeps_transport_and_position() {
+        let mut player = AudioPlayer::new();
+        // Simulated backend always available; 3-minute track.
+        player.play_simulated(Duration::from_secs(180));
+        assert_eq!(player.transport, Transport::Playing);
+        std::thread::sleep(Duration::from_millis(120));
+        let pos_before = player.position();
+        player.pause();
+        assert_eq!(player.transport, Transport::Paused);
+        let pos_paused = player.position();
+        std::thread::sleep(Duration::from_millis(120));
+        // Position frozen while paused.
+        assert_eq!(player.position(), pos_paused);
+        // tick() must not report track end while paused.
+        assert!(!player.tick());
+        player.play();
+        assert_eq!(player.transport, Transport::Playing);
+        // Resume continues from the paused timestamp (±100ms), no restart.
+        std::thread::sleep(Duration::from_millis(120));
+        let resumed = player.position();
+        assert!(resumed >= pos_before, "resume must not restart the track");
+        assert!(resumed < Duration::from_secs(5), "resume stays near pause point");
+    }
+
+    #[test]
+    fn tick_never_fires_end_when_paused() {
+        let mut player = AudioPlayer::new();
+        player.play_simulated(Duration::from_secs(2));
+        // Fast-forward the simulation to the very end, then pause.
+        player.sim_position = Duration::from_secs(2);
+        player.pause();
+        assert!(!player.tick(), "paused track must not auto-advance");
+        assert_eq!(player.transport, Transport::Paused);
+    }
 }
