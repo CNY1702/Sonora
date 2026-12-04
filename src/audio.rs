@@ -94,6 +94,12 @@ impl AudioPlayer {
         }
     }
 
+    /// Public view of the live rodio player, for callers that need to push
+    /// an initial volume/mute level right after restoring persisted state.
+    pub fn live_player_pub(&self) -> Option<&Player> {
+        self.live_player()
+    }
+
     /// Load and immediately play a file. Falls back to simulation timing if
     /// the file cannot be decoded (or no device is available).
     pub fn play_file(&mut self, path: &Path, duration: Duration) -> bool {

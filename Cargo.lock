@@ -2600,6 +2600,7 @@ dependencies = [
  "rfd",
  "rodio",
  "serde",
+ "serde_json",
  "ureq",
  "walkdir",
 ]

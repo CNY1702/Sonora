@@ -58,13 +58,20 @@ impl Track {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Playlist {
     pub name: String,
+    /// Accent color used for the sidebar/card badge, stored as `#RRGGBB`.
+    #[serde(default = "default_playlist_color")]
+    pub color: String,
     /// Tracks are referenced by `Track::stable_key()` — the normalized file
     /// path (or `demo:<title>`) — which survives folder rescans and id
     /// recomputation. NEVER cleared or rewritten during rescans.
     pub track_keys: Vec<String>,
+}
+
+fn default_playlist_color() -> String {
+    "#1DB954".to_owned()
 }
 
 impl Playlist {
@@ -130,6 +137,7 @@ impl Library {
         let playlists = vec![
             Playlist {
                 name: "Chill Mix".into(),
+                color: "#509BF5".into(),
                 track_keys: vec![
                     key_of("Paper Lanterns"),
                     key_of("Glasshouse Waltz"),
@@ -138,6 +146,7 @@ impl Library {
             },
             Playlist {
                 name: "Focus Flow".into(),
+                color: "#EB5A78".into(),
                 track_keys: vec![
                     key_of("Neon Corridor"),
                     key_of("Aurora Freight"),

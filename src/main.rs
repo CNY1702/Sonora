@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod library;
 mod lyrics;
+mod persist;
 mod sources;
 
 use eframe::egui;

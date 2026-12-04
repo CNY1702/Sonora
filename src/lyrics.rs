@@ -10,19 +10,21 @@ use lofty::file::TaggedFileExt;
 use lofty::probe::read_from_path;
 use lofty::tag::ItemKey;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct LyricLine {
     pub time: Duration,
     pub text: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Lyrics {
     /// Real lyrics with timestamps, sorted by time.
     Synced(Vec<LyricLine>),
-    /// A background online fetch is in flight.
+    /// A background online fetch is in flight. Never persisted.
+    #[serde(skip)]
     Searching,
-    /// The online fetch failed; carries the reason for display.
+    /// The online fetch failed; carries the reason for display. Never persisted.
+    #[serde(skip)]
     Error(String),
     /// Track has no lyrics source at all.
     None,
@@ -278,15 +280,18 @@ pub fn fetch_online(
     }
 }
 
-/// In-memory cache of online-lyrics results keyed by track id.
+/// In-memory cache of online-lyrics results, kept both by track id (for the
+/// fast in-session path) and by stable key (for persistence across restarts).
 pub struct OnlineLyricsCache {
     cache: std::collections::HashMap<u32, Lyrics>,
+    by_key: std::collections::HashMap<String, Lyrics>,
 }
 
 impl Default for OnlineLyricsCache {
     fn default() -> Self {
         Self {
             cache: std::collections::HashMap::new(),
+            by_key: std::collections::HashMap::new(),
         }
     }
 }
@@ -298,6 +303,21 @@ impl OnlineLyricsCache {
 
     pub fn insert(&mut self, track_id: u32, lyrics: Lyrics) {
         self.cache.insert(track_id, lyrics);
+    }
+
+    /// Insert under a stable key (used when restoring persisted entries).
+    pub fn insert_key(&mut self, key: String, lyrics: Lyrics) {
+        self.by_key.insert(key, lyrics);
+    }
+
+    /// Look up by stable key.
+    pub fn get_key(&self, key: &str) -> Option<&Lyrics> {
+        self.by_key.get(key)
+    }
+
+    /// Persistable entries (key, lyrics) from the stable-key table.
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &Lyrics)> {
+        self.by_key.iter()
     }
 }
 
