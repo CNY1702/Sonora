@@ -13,6 +13,17 @@ pub struct CachedLyrics {
     pub lyrics: crate::lyrics::Lyrics,
 }
 
+/// A remembered online (YouTube) track: identified by video id, playable
+/// directly by re-streaming, and referenceable from Liked Songs and
+/// playlists via the `"yt:<id>"` key.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PersistedOnlineTrack {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_secs: u32,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct PersistedState {
     /// Absolute paths of user-added music folders; rescanned on startup.
@@ -21,9 +32,12 @@ pub struct PersistedState {
     /// Custom playlists (name, color, track_keys).
     #[serde(default)]
     pub playlists: Vec<crate::library::Playlist>,
-    /// Liked track keys (`Track::stable_key()`), in like order.
+    /// Liked track keys (`Track::stable_key()` or `"yt:<id>"`), in like order.
     #[serde(default)]
     pub liked_keys: Vec<String>,
+    /// Online (YouTube) tracks referenced by liked keys / playlists.
+    #[serde(default)]
+    pub online_tracks: Vec<PersistedOnlineTrack>,
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]

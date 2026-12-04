@@ -81,6 +81,43 @@ pub fn scan_folder(folder: &Path) -> Vec<Track> {
     tracks
 }
 
+/// Sanitize tag text for egui rendering: replace fullwidth pipes and other
+/// fullwidth forms with ASCII, strip emojis / pictographs / control glyphs
+/// (the boxes `□` egui shows for missing glyphs), and collapse whitespace.
+pub fn sanitize_tag_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        let c = match c {
+            '｜' => '|',   // fullwidth vertical line
+            '＿' => '_',
+            '：' => ':',
+            '　' => ' ',   // ideographic space
+            // Fullwidth ASCII forms ＼ ＾ ｀ ａ-ｚ Ａ-Ｚ ０-９ map to ASCII.
+            c if ('\u{FF01}'..='\u{FF5E}').contains(&c) => {
+                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+            }
+            c => c,
+        };
+        // Drop emojis/pictographs/symbols egui's default font can't render,
+        // plus control characters (they show as □ tofu boxes).
+        let is_symbol_or_emoji = matches!(c,
+            '\u{1F000}'..='\u{1FAFF}'   // pictographs, emojis, game symbols
+            | '\u{2600}'..='\u{27BF}'   // misc symbols & dingbats
+            | '\u{FE00}'..='\u{FE0F}'   // variation selectors
+            | '\u{200D}'                // ZWJ
+            | '\u{2190}'..='\u{21FF}'   // arrows
+            | '\u{2B00}'..='\u{2BFF}'   // misc symbols & arrows
+            | '\u{E000}'..='\u{F8FF}'   // private use area
+        );
+        let is_control = c.is_control();
+        if !is_symbol_or_emoji && !is_control {
+            out.push(c);
+        }
+    }
+    // Collapse runs of whitespace left by stripped symbols.
+    out.split_whitespace().collect::<Vec<&str>>().join(" ")
+}
+
 /// Read one audio file into a `Track`, tolerating missing/broken tags.
 fn read_track(path: &Path) -> Option<Track> {
     let tagged = match read_from_path(path) {
@@ -100,11 +137,23 @@ fn read_track(path: &Path) -> Option<Track> {
         None => (None, None, None),
     };
     let fallback_title = Track::title_from_filename(path);
+    let mut title = sanitize_tag_text(&title.unwrap_or(fallback_title));
+    let mut artist = sanitize_tag_text(&artist.unwrap_or_else(|| "Unknown Artist".into()));
+    // No embedded tags (or a " - Topic" auto-channel): split the "Artist -
+    // Title" form from the title, and clean " - Topic" suffixes so saved
+    // YouTube tracks show their real artist instead of "Unknown Artist".
+    artist = artist.trim_end_matches(" - Topic").to_owned();
+    if (artist == "Unknown Artist" || artist.is_empty()) && title.contains(" - ") {
+        if let Some((embedded_artist, song)) = crate::lyrics::split_artist_song_public(&title) {
+            artist = embedded_artist;
+            title = song;
+        }
+    }
     Some(Track {
         id: 0,
-        title: title.unwrap_or(fallback_title),
-        artist: artist.unwrap_or_else(|| "Unknown Artist".into()),
-        album: album.unwrap_or_else(|| "Local Files".into()),
+        title,
+        artist,
+        album: sanitize_tag_text(&album.unwrap_or_else(|| "Local Files".into())),
         duration_secs,
         path: Some(path.to_path_buf()),
         source_id: 0, // assigned by the caller

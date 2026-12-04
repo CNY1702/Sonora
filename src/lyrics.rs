@@ -101,16 +101,8 @@ pub fn clean_search_title(raw: &str) -> String {
     if let Some(pos) = cleaned.find('|') {
         cleaned.truncate(pos);
     }
-    // 3. Cut at `(` or `[` when the tail holds a junk keyword.
-    for sep in ['(', '['] {
-        if let Some(pos) = cleaned.find(sep) {
-            let tail = &cleaned[pos + 1..];
-            let tail_lower = tail.to_lowercase();
-            if JUNK_KEYWORDS.iter().any(|k| tail_lower.contains(k)) {
-                cleaned.truncate(pos);
-            }
-        }
-    }
+    // 3. Remove bracketed junk tags wholesale (see `strip_junk_tags`).
+    cleaned = strip_junk_tags(&cleaned);
     // 4. For '-' check every occurrence: only cut when the tail has a keyword.
     while let Some(pos) = cleaned.find('-') {
         let tail = &cleaned[pos + 1..];
@@ -135,11 +127,67 @@ pub fn clean_search_title(raw: &str) -> String {
     cleaned.trim().to_owned()
 }
 
+/// Remove bracketed junk tags — `(Lyrics)`, `(Official Video)`,
+/// `(Official HD Video)`, `(Audio)`, `[MV]`, `[4K]`, `(Sub Español)` —
+/// from a title, repeatedly for both bracket styles. Meaningful
+/// qualifiers like `(Remix)` or `(Live)` are kept: only tags whose
+/// content matches a junk keyword (or is a language subtitle marker)
+/// are cut.
+fn strip_junk_tags(title: &str) -> String {
+    let is_junk_tag = |inner: &str| -> bool {
+        let lower = inner.to_lowercase();
+        let words: Vec<String> = lower
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_owned())
+            .collect();
+        JUNK_KEYWORDS
+            .iter()
+            .any(|k| lower.contains(k) || words.iter().any(|w| w == *k))
+            || lower.contains("sub")
+            || lower.contains("español")
+            || lower.contains("espanol")
+    };
+    let mut cleaned = title.to_owned();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        let mut search_from = 0;
+        while let Some(rel) = cleaned[search_from..].find(open) {
+            let start = search_from + rel;
+            match cleaned[start..].find(close) {
+                // Balanced tag: remove it if junk, else skip past it.
+                Some(rel_end) => {
+                    let end = start + rel_end;
+                    let inner = &cleaned[start + 1..end];
+                    if is_junk_tag(inner) {
+                        cleaned.replace_range(start..=end, "");
+                        // Keep scanning from the same offset — the next tag
+                        // (if any) now starts exactly where we are.
+                    } else {
+                        search_from = end + 1;
+                    }
+                }
+                // Unbalanced opener: junk-cut to the end if the tail is
+                // noise, otherwise keep everything from here.
+                None => {
+                    let tail = &cleaned[start + 1..];
+                    if is_junk_tag(tail) {
+                        cleaned.truncate(start);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Collapse the double spaces removals leave behind, then trim.
+    while cleaned.contains("  ") {
+        cleaned = cleaned.replace("  ", " ");
+    }
+    cleaned.trim().to_owned()
+}
+
 /// Shared HTTP agent: NativeTls provider (Windows SChannel — avoids the
 /// `ring` C dependency), 6-second global timeout, and the User-Agent header
 /// LRCLIB's API guidelines require.
-fn lrc_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn lrc_agent() -> ureq::Agent {    ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
@@ -194,6 +242,44 @@ fn secondary_segment(raw: &str) -> Option<String> {
     None
 }
 
+/// Public wrapper so the app layer can clean YouTube titles when checking
+/// whether a downloaded track already exists in the library.
+pub fn clean_search_title_public(raw: &str) -> String {
+    clean_search_title(raw)
+}
+
+/// Split a YouTube-style "Artist - Song" title on its first " - " (or a
+/// bare hyphen between single spaces is not required; the longest half is
+/// treated as the song). Returns (artist, song). Public wrapper for the
+/// app layer's online-track lyrics lookup.
+pub fn split_artist_song_public(title: &str) -> Option<(String, String)> {
+    split_artist_song(title)
+}
+
+/// Split a YouTube-style "Artist - Song" title on its first " - " (or a
+/// bare hyphen between single spaces is not required; the longest half is
+/// treated as the song). Returns (artist, song).
+fn split_artist_song(title: &str) -> Option<(String, String)> {
+    // Prefer " - " (spaced dash) — the canonical YouTube separator.
+    let spaced = title.find(" - ");
+    let (pos, sep_len) = match spaced {
+        Some(p) => (p, 3),
+        None => (title.find('-')?, 1),
+    };
+    let left = title[..pos].trim();
+    let right = title[pos + sep_len..].trim();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    // Guard against cutting legit hyphenated words ("Half-Life Soundtrack")
+    // — require both halves to look like multi-word phrases or the spaced
+    // separator explicitly.
+    if !title.contains(" - ") && !left.contains(' ') && !right.contains(' ') {
+        return None;
+    }
+    Some((left.to_owned(), right.to_owned()))
+}
+
 /// Query `https://lrclib.net/api/get`; if that fails or returns no synced
 /// lyrics, fall back to `/api/search` — first `q=<title> <secondary segment>`
 /// (e.g. "Golden KPop Demon Hunters"), then `q=<title>`, then
@@ -211,15 +297,25 @@ pub fn fetch_online(
     let cleaned_artist = clean_search_title(artist);
     let mut last_error: Option<String> = None;
 
-    // 1. Exact-match get endpoint (skip when the artist is a placeholder —
-    // /api/get requires an accurate artist name).
+    // Candidate (title, artist) pairs, best first: the cleaned pair, then
+    // the "Artist - Song" split embedded in the title (its song half with
+    // the extracted artist, then song-only).
+    let mut get_pairs: Vec<(String, String)> = Vec::new();
     if !is_placeholder_artist(&cleaned_artist) {
+        get_pairs.push((cleaned_title.clone(), cleaned_artist.clone()));
+    }
+    if let Some((embedded_artist, song)) = split_artist_song(&cleaned_title) {
+        if !is_placeholder_artist(&embedded_artist) {
+            get_pairs.push((song.clone(), embedded_artist.clone()));
+        }
+    }
+    for (track_name, artist_name) in &get_pairs {
         let get_url = "https://lrclib.net/api/get";
         let duration_secs = duration.as_secs().to_string();
         let get_result = agent
             .get(get_url)
-            .query("track_name", &cleaned_title)
-            .query("artist_name", &cleaned_artist)
+            .query("track_name", track_name)
+            .query("artist_name", artist_name)
             .query("duration", &duration_secs)
             .call();
         match get_result {
@@ -240,7 +336,8 @@ pub fn fetch_online(
     }
 
     // 2. Search fallback: "<title> <secondary segment>" first (best match),
-    // then the plain title, then "<title> <artist>" for real artists.
+    // then the plain title, then "<title> <artist>" for real artists, then
+    // the split "Artist - Song" form when the title embeds both.
     let search_url = "https://lrclib.net/api/search";
     let mut queries: Vec<String> = Vec::new();
     if let Some(segment) = secondary_segment(title) {
@@ -249,6 +346,16 @@ pub fn fetch_online(
     queries.push(normalize_query(&cleaned_title));
     if !is_placeholder_artist(&cleaned_artist) {
         queries.push(normalize_query(&format!("{cleaned_title} {cleaned_artist}")));
+    }
+    // 3. "Artist - Song" split: YouTube titles often lead with the artist
+    // ("Backstreet Boys - I Want It That Way"). Split on the first " - "
+    // (or bare "-") and try the song half with, then without, the artist.
+    if let Some((left, right)) = split_artist_song(&cleaned_title) {
+        queries.push(normalize_query(&format!("{right} {left}")));
+        // The song part alone (the extracted artist may be wrong).
+        queries.push(normalize_query(&right));
+        // Reversed split in case the form is "Song - Artist".
+        queries.push(normalize_query(&format!("{left} {right}")));
     }
     for q in queries {
         if q.trim().is_empty() {
@@ -505,5 +612,32 @@ mod title_tests {
     #[test]
     fn cleans_artist_too() {
         assert_eq!(clean_search_title("Sia ““Unstoppable””"), "Sia Unstoppable");
+    }
+
+    #[test]
+    fn strips_paren_junk_tags_anywhere() {
+        // Junk tags are removed wherever they appear, kept tags survive.
+        assert_eq!(
+            clean_search_title("I Want It That Way (Official HD Video)"),
+            "I Want It That Way"
+        );
+        assert_eq!(
+            clean_search_title("Song [MV] (Audio) with (Live) tag"),
+            "Song with (Live) tag"
+        );
+        assert_eq!(
+            clean_search_title("Dynamite [4K] (Sub Español)"),
+            "Dynamite"
+        );
+    }
+
+    #[test]
+    fn splits_artist_song_on_hyphen() {
+        use super::split_artist_song;
+        let (artist, song) = split_artist_song("Backstreet Boys - I Want It That Way").unwrap();
+        assert_eq!(artist, "Backstreet Boys");
+        assert_eq!(song, "I Want It That Way");
+        // Single-word halves without the spaced separator: no split.
+        assert!(split_artist_song("Half-Life").is_none());
     }
 }

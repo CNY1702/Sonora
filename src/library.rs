@@ -85,6 +85,41 @@ impl Playlist {
             .collect()
     }
 
+    /// Resolve playlist keys to `Track`s, including online tracks
+    /// ("yt:<id>") which materialize as pseudo-Track entries with a
+    /// negative id — used by the Playlists view so newly added online
+    /// tracks render immediately.
+    pub fn resolve_full(
+        &self,
+        library: &Library,
+        online_tracks: &std::collections::HashMap<String, crate::youtube::OnlineTrack>,
+    ) -> Vec<(String, Track)> {
+        self.track_keys
+            .iter()
+            .filter_map(|key| {
+                if let Some(t) = library.track_by_key(key) {
+                    Some((key.clone(), t.clone()))
+                } else if let Some(online) = online_tracks.get(key) {
+                    Some((
+                        key.clone(),
+                        Track {
+                            // u32::MAX: cannot collide with local ids.
+                            id: u32::MAX,
+                            title: online.title.clone(),
+                            artist: online.channel.clone(),
+                            album: "YouTube".to_owned(),
+                            duration_secs: online.duration_secs,
+                            path: None,
+                            source_id: 0,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// True when the playlist contains this track key.
     pub fn contains_key(&self, key: &str) -> bool {
         self.track_keys.iter().any(|k| k == key)

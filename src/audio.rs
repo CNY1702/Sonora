@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rodio::{Decoder, DeviceSinkBuilder, Player};
+use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Transport {
@@ -35,6 +35,18 @@ enum Backend {
     Simulated,
 }
 
+/// What is loaded in the player right now. Online (YouTube) tracks stream
+/// from an in-memory buffer of the decoded-source bytes instead of a file.
+#[derive(PartialEq, Clone)]
+pub enum PlaybackSource {
+    /// A local file on disk.
+    File(PathBuf),
+    /// Fully-buffered remote audio bytes (m4a/webm/opus), decoded on play.
+    OnlineBytes,
+    /// A demo/placeholder track with no real audio.
+    Demo,
+}
+
 pub struct AudioPlayer {
     backend: Backend,
     pub transport: Transport,
@@ -43,8 +55,12 @@ pub struct AudioPlayer {
     pub duration: Duration,
     pub volume: f32,
     pub muted: bool,
+    /// What is currently loaded (file path / online buffer / demo).
+    pub source: PlaybackSource,
     /// Path of the file currently loaded, if any.
     pub current_path: Option<PathBuf>,
+    /// True while the current track came from an online (YouTube) stream.
+    pub streaming: bool,
     last_tick: Option<Instant>,
 }
 
@@ -76,7 +92,9 @@ impl AudioPlayer {
             duration: Duration::ZERO,
             volume: 0.8,
             muted: false,
+            source: PlaybackSource::Demo,
             current_path: None,
+            streaming: false,
             last_tick: None,
         }
     }
@@ -124,7 +142,9 @@ impl AudioPlayer {
                 player.set_volume(self.effective_volume());
                 player.play();
                 self.transport = Transport::Playing;
+                self.source = PlaybackSource::File(path.to_path_buf());
                 self.current_path = Some(path.to_path_buf());
+                self.streaming = false;
                 self.duration = if duration.is_zero() {
                     Duration::from_secs(0)
                 } else {
@@ -136,7 +156,9 @@ impl AudioPlayer {
                 self.sim_position = Duration::ZERO;
                 self.duration = duration;
                 self.transport = Transport::Playing;
+                self.source = PlaybackSource::File(path.to_path_buf());
                 self.current_path = Some(path.to_path_buf());
+                self.streaming = false;
                 self.last_tick = Some(Instant::now());
                 true
             }
@@ -148,11 +170,57 @@ impl AudioPlayer {
         self.sim_position = Duration::ZERO;
         self.duration = duration;
         self.transport = Transport::Playing;
+        self.source = PlaybackSource::Demo;
         self.current_path = None;
+        self.streaming = false;
         self.last_tick = Some(Instant::now());
         // Stop any live audio so the demo doesn't play over old output.
         if let Some(player) = self.live_player() {
             player.stop();
+        }
+    }
+
+    /// Play fully-buffered remote audio bytes (m4a/webm/opus from a YouTube
+    /// stream). Symphonia decodes them in-memory; position comes from rodio.
+    /// Returns `false` when decoding fails so the caller can show an error.
+    pub fn play_audio_bytes(&mut self, bytes: Vec<u8>, duration: Duration) -> bool {
+        match &self.backend {
+            Backend::Live { player, .. } => {
+                let cursor = std::io::Cursor::new(bytes);
+                let decoder = match Decoder::new(cursor) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        eprintln!("audio: cannot decode online stream: {err}");
+                        return false;
+                    }
+                };
+                // The decoder knows the real length of the buffered audio —
+                // prefer it over search metadata, which is often 0:00.
+                self.duration = decoder.total_duration().unwrap_or(duration);
+                if self.duration.is_zero() {
+                    self.duration = duration;
+                }
+                player.stop();
+                player.append(decoder);
+                player.set_volume(self.effective_volume());
+                player.play();
+                self.transport = Transport::Playing;
+                self.source = PlaybackSource::OnlineBytes;
+                self.current_path = None;
+                self.streaming = true;
+                true
+            }
+            Backend::Simulated => {
+                // No audio device: simulate timing so the UI still works.
+                self.sim_position = Duration::ZERO;
+                self.duration = duration;
+                self.transport = Transport::Playing;
+                self.source = PlaybackSource::OnlineBytes;
+                self.current_path = None;
+                self.streaming = true;
+                self.last_tick = Some(Instant::now());
+                true
+            }
         }
     }
 
@@ -161,7 +229,7 @@ impl AudioPlayer {
             return;
         }
         if let Some(player) = self.live_player() {
-            if self.current_path.is_some() {
+            if self.source != PlaybackSource::Demo {
                 player.play();
                 self.transport = Transport::Playing;
                 return;
@@ -177,7 +245,7 @@ impl AudioPlayer {
             return;
         }
         if let Some(player) = self.live_player() {
-            if self.current_path.is_some() {
+            if self.source != PlaybackSource::Demo {
                 player.pause();
             }
         }
@@ -227,10 +295,12 @@ impl AudioPlayer {
         }
         let target = self.duration.mul_f64(fraction as f64);
         match &self.backend {
-            Backend::Live { player, .. } if self.current_path.is_some() => {
+            Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 if let Err(err) = player.try_seek(target) {
                     eprintln!("audio: seek failed, restarting track ({err})");
-                    // Safe fallback: restart from the beginning.
+                    // Safe fallback: restart from the beginning (local files
+                    // only; online buffers just reset via the sim path below
+                    // never happens here since the source is a file).
                     if let Some(path) = self.current_path.clone() {
                         let duration = self.duration;
                         self.play_file(&path, duration);
@@ -246,7 +316,7 @@ impl AudioPlayer {
     /// Elapsed playback position.
     pub fn position(&self) -> Duration {
         match &self.backend {
-            Backend::Live { player, .. } if self.current_path.is_some() => {
+            Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 if self.transport == Transport::Stopped {
                     Duration::ZERO
                 } else {
@@ -264,7 +334,7 @@ impl AudioPlayer {
             return false;
         }
         match &self.backend {
-            Backend::Live { player, .. } if self.current_path.is_some() => {
+            Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 let pos = player.get_pos();
                 if player.empty() && !self.duration.is_zero() && pos >= self.duration {
                     self.transport = Transport::Stopped;

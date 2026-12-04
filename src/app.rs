@@ -54,6 +54,14 @@ pub enum Page {
     Search,
 }
 
+/// A navigation history entry: which view was shown, plus enough context
+/// (search query) to reconstruct it.
+#[derive(Clone, PartialEq)]
+pub enum NavState {
+    Page(Page),
+    Search(String),
+}
+
 pub struct PlayerApp {
     page: Page,
     library: Library,
@@ -90,11 +98,80 @@ pub struct PlayerApp {
     add_tracks_playlist: Option<String>,
     /// Live search text inside the add-tracks picker.
     add_tracks_search: String,
+    /// Playlist currently being renamed inline, with the live edit buffer.
+    renaming_playlist: Option<(String, String)>,
+    // --- Online (yt-dlp / YouTube) state ---
+    /// Resolved yt-dlp command template + where it was found (None = absent).
+    ytdlp: Option<(crate::youtube::CommandTemplate, crate::youtube::YtDlpSource)>,
+    /// Online search results for the current query.
+    online_results: Vec<crate::youtube::OnlineTrack>,
+    /// Error message from the last online search / stream attempt.
+    online_error: Option<String>,
+    /// Query the displayed `online_results` belong to.
+    online_results_for: String,
+    /// Incoming completed yt-dlp searches: (query, result).
+    yt_search_rx: std::sync::mpsc::Receiver<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
+    yt_search_tx: std::sync::mpsc::Sender<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
+    /// Incoming stream-resolution results: (video id, stream URL or error).
+    yt_stream_rx: std::sync::mpsc::Receiver<(String, Result<String, String>)>,
+    yt_stream_tx: std::sync::mpsc::Sender<(String, Result<String, String>)>,
+    /// Incoming buffered online audio: (video id, title, duration, bytes).
+    yt_bytes_rx: std::sync::mpsc::Receiver<(String, String, u32, Vec<u8>)>,
+    yt_bytes_tx: std::sync::mpsc::Sender<(String, String, u32, Vec<u8>)>,
+    /// Video ids currently resolving/loading (spinner state).
+    yt_loading: std::collections::HashSet<String>,
+    /// Incoming download outcomes: (video id, saved title, folder, outcome).
+    yt_download_rx: std::sync::mpsc::Receiver<(String, String, std::path::PathBuf, crate::youtube::DownloadOutcome)>,
+    yt_download_tx: std::sync::mpsc::Sender<(String, String, std::path::PathBuf, crate::youtube::DownloadOutcome)>,
+    /// Video ids with an in-flight download.
+    yt_downloading: std::collections::HashSet<String>,
+    /// Video ids already downloaded this session (Save button hides).
+    yt_saved: std::collections::HashSet<String>,
+    /// Registry of online (YouTube) tracks referenced by liked keys or
+    /// playlists, keyed by "yt:<video id>".
+    online_tracks: std::collections::HashMap<String, crate::youtube::OnlineTrack>,
+    /// Liked online track video ids (parallel to `favorites` for locals).
+    online_liked: std::collections::HashSet<String>,
+    /// Online result whose "+" add-to-playlist menu is open (video id).
+    online_add_menu: Option<String>,
+    /// Track (local or online) pending "add to playlist": (key, title).
+    add_menu_track: Option<(String, String)>,
+    /// Auto-dismissing toast banner: (message, shown-at instant).
+    toast: Option<(String, std::time::Instant)>,
+    /// Track pending delete confirmation, if any.
+    confirm_delete_track: Option<Track>,
+    /// Navigation history stack + current index (back/forward buttons).
+    nav_history: Vec<NavState>,
+    nav_index: usize,
+    /// True while applying a history step (don't push new entries).
+    nav_restoring: bool,
+    /// Wall-clock time the search text last changed (for the 600ms debounce).
+    last_search_edit: Option<std::time::Instant>,
+    /// Query already dispatched (avoids re-searching the same text).
+    last_dispatched_query: String,
+    /// Set when the user presses Enter or clicks "Search Online" — bypasses
+    /// the debounce entirely on the next frame.
+    force_search_now: bool,
+    /// True while a yt-dlp background search is running (spinner state).
+    yt_search_in_flight: bool,
+    /// The online track currently being buffered/played, for the bottom bar.
+    online_now_playing: Option<crate::youtube::OnlineTrack>,
+    /// Stable identity of the active track ("yt:<id>" for online, stable
+    /// key for local) used to keep lyrics state consistent across the
+    /// buffer-then-play transition.
+    active_track_key: Option<String>,
+    /// Key the in-flight/loaded LRCLIB lookup belongs to; a repeated play
+    /// of the same online track must NOT restart or clear its lyrics.
+    lyrics_fetch_key: Option<String>,
 }
 
 impl Default for PlayerApp {
     fn default() -> Self {
         let (lyrics_tx, lyrics_rx) = std::sync::mpsc::channel();
+        let (yt_search_tx, yt_search_rx) = std::sync::mpsc::channel();
+        let (yt_stream_tx, yt_stream_rx) = std::sync::mpsc::channel();
+        let (yt_bytes_tx, yt_bytes_rx) = std::sync::mpsc::channel();
+        let (yt_download_tx, yt_download_rx) = std::sync::mpsc::channel();
         Self {
             page: Page::Home,
             library: Library::placeholder(),
@@ -118,6 +195,38 @@ impl Default for PlayerApp {
             confirm_delete_playlist: None,
             add_tracks_playlist: None,
             add_tracks_search: String::new(),
+            renaming_playlist: None,
+            ytdlp: crate::youtube::locate_ytdlp(),
+            online_results: Vec::new(),
+            online_error: None,
+            online_results_for: String::new(),
+            yt_search_rx,
+            yt_search_tx,
+            yt_stream_rx,
+            yt_stream_tx,
+            yt_bytes_rx,
+            yt_bytes_tx,
+            yt_loading: std::collections::HashSet::new(),
+            yt_download_rx,
+            yt_download_tx,
+            yt_downloading: std::collections::HashSet::new(),
+            yt_saved: std::collections::HashSet::new(),
+            online_tracks: std::collections::HashMap::new(),
+            online_liked: std::collections::HashSet::new(),
+            online_add_menu: None,
+            add_menu_track: None,
+            toast: None,
+            confirm_delete_track: None,
+            nav_history: vec![NavState::Page(Page::Home)],
+            nav_index: 0,
+            nav_restoring: false,
+            last_search_edit: None,
+            last_dispatched_query: String::new(),
+            force_search_now: false,
+            yt_search_in_flight: false,
+            active_track_key: None,
+            lyrics_fetch_key: None,
+            online_now_playing: None,
         }
     }
 }
@@ -193,10 +302,40 @@ impl PlayerApp {
             .filter_map(|s| s.folder.as_ref())
             .map(|f| f.display().to_string())
             .collect();
-        let liked_keys: Vec<String> = self
+        // Liked keys: local tracks by stable key, online tracks by "yt:<id>".
+        let mut liked_keys: Vec<String> = self
             .favorites
             .iter()
             .filter_map(|id| self.library.track(*id).map(|t| t.stable_key()))
+            .collect();
+        liked_keys.extend(
+            self.online_liked
+                .iter()
+                .filter(|id| self.online_tracks.contains_key(&format!("yt:{id}")))
+                .map(|id| format!("yt:{id}")),
+        );
+        // Only persist online tracks actually referenced (liked / in a
+        // playlist) so the registry doesn't grow unboundedly.
+        let mut referenced: std::collections::HashSet<&String> = liked_keys
+            .iter()
+            .collect();
+        for pl in &self.library.playlists {
+            for key in &pl.track_keys {
+                if key.starts_with("yt:") {
+                    referenced.insert(key);
+                }
+            }
+        }
+        let online_tracks = self
+            .online_tracks
+            .iter()
+            .filter(|(key, _)| referenced.contains(key))
+            .map(|(_, t)| crate::persist::PersistedOnlineTrack {
+                video_id: t.id.clone(),
+                title: t.title.clone(),
+                artist: t.channel.clone(),
+                duration_secs: t.duration_secs,
+            })
             .collect();
         let lyrics = self
             .online_lyrics
@@ -213,10 +352,41 @@ impl PlayerApp {
             folders,
             playlists: self.library.playlists.clone(),
             liked_keys,
+            online_tracks,
             volume: self.player.volume,
             muted: self.player.muted,
             lyrics,
         }
+    }
+
+    /// Toggle like state for a track, unified for local and online tracks.
+    /// `id` is the local library id (if any), `video_id` the YouTube id
+    /// (if online), and `track` provides the metadata to remember for
+    /// online likes. Persists immediately.
+    fn toggle_like_track(
+        &mut self,
+        id: Option<u32>,
+        video_id: Option<String>,
+        track: Option<&crate::youtube::OnlineTrack>,
+    ) {
+        if let Some(video_id) = video_id {
+            // Online track: like keyed by "yt:<id>".
+            if self.online_liked.contains(&video_id) {
+                self.online_liked.remove(&video_id);
+            } else if let Some(t) = track {
+                self.online_tracks
+                    .insert(format!("yt:{}", video_id), t.clone());
+                self.online_liked.insert(video_id);
+            }
+        } else if let Some(id) = id {
+            // Local library track: like keyed by library id.
+            if self.favorites.contains(&id) {
+                self.favorites.remove(&id);
+            } else {
+                self.favorites.insert(id);
+            }
+        }
+        self.save_state();
     }
 
     /// Write the current state to disk (called after every relevant change).
@@ -252,11 +422,125 @@ impl PlayerApp {
                 self.add_or_rescan_folder(path);
             }
         }
+        // Online track registry + likes.
+        for saved_track in saved.online_tracks {
+            let key = format!("yt:{}", saved_track.video_id);
+            self.online_tracks.insert(
+                key,
+                crate::youtube::OnlineTrack {
+                    raw_channel: saved_track.artist.clone(),
+                    id: saved_track.video_id,
+                    title: saved_track.title,
+                    channel: saved_track.artist,
+                    duration_secs: saved_track.duration_secs,
+                },
+            );
+        }
         for key in &saved.liked_keys {
-            if let Some(track) = self.library.track_by_key(key) {
+            if key.starts_with("yt:") {
+                let id = key.trim_start_matches("yt:").to_owned();
+                if self.online_tracks.contains_key(key) {
+                    self.online_liked.insert(id);
+                }
+            } else if let Some(track) = self.library.track_by_key(key) {
                 self.favorites.insert(track.id);
             }
         }
+    }
+
+    /// Explicit user navigation to a page: push a history entry (truncating
+    /// forward history) and switch the view. The ONLY place page-level
+    /// history is pushed — never called from the render loop or from
+    /// go_back/go_forward.
+    fn navigate_to(&mut self, page: Page) {
+        if self.nav_restoring {
+            return;
+        }
+        // Leaving a search clears its query.
+        if self.page == Page::Search {
+            self.search_text.clear();
+            self.last_dispatched_query.clear();
+        }
+        self.page = page;
+        let state = NavState::Page(page);
+        if self.nav_history.last() == Some(&state) && self.nav_index == self.nav_history.len() - 1
+        {
+            return;
+        }
+        self.nav_history.truncate(self.nav_index + 1);
+        self.nav_history.push(state);
+        self.nav_index = self.nav_history.len() - 1;
+    }
+
+    /// Explicit user navigation to a search view with the given query.
+    fn navigate_to_search(&mut self, query: String) {
+        if self.nav_restoring {
+            return;
+        }
+        self.page = Page::Search;
+        self.search_text = query.clone();
+        let state = NavState::Search(query);
+        if self.nav_history.last() == Some(&state)
+            && self.nav_index == self.nav_history.len() - 1
+        {
+            return;
+        }
+        self.nav_history.truncate(self.nav_index + 1);
+        self.nav_history.push(state);
+        self.nav_index = self.nav_history.len() - 1;
+    }
+
+    /// Step back in history; returns true when the view changed.
+    fn nav_back(&mut self) -> bool {
+        if self.nav_index == 0 {
+            return false;
+        }
+        self.nav_index -= 1;
+        self.apply_nav_state();
+        true
+    }
+
+    /// Step forward in history; returns true when the view changed.
+    fn nav_forward(&mut self) -> bool {
+        if self.nav_index + 1 >= self.nav_history.len() {
+            return false;
+        }
+        self.nav_index += 1;
+        self.apply_nav_state();
+        true
+    }
+
+    /// Restore the view from the history entry at `nav_index`.
+    fn apply_nav_state(&mut self) {
+        let Some(state) = self.nav_history.get(self.nav_index).cloned() else {
+            return;
+        };
+        self.nav_restoring = true;
+        match state {
+            NavState::Page(page) => {
+                // Leaving a search clears its query (results stay cached in
+                // online_results keyed by query, so returning restores them).
+                if self.page == Page::Search {
+                    self.search_text.clear();
+                    self.last_dispatched_query.clear();
+                }
+                self.page = page;
+            }
+            NavState::Search(query) => {
+                // Restore the query; online_results for this exact query are
+                // still held in memory (results are only invalidated when the
+                // query text changes), so they re-render immediately — no
+                // re-dispatch unless the query genuinely differs.
+                let was_different = self.search_text.trim() != query;
+                self.search_text = query;
+                self.page = Page::Search;
+                if was_different {
+                    self.last_dispatched_query.clear();
+                    self.force_search_now = true;
+                }
+            }
+        }
+        self.nav_restoring = false;
     }
 
     fn current_track(&self) -> Option<&Track> {
@@ -267,6 +551,11 @@ impl PlayerApp {
         if let Some(track) = self.library.track(id).cloned() {
             let duration = std::time::Duration::from_secs(u64::from(track.duration_secs));
             let path = track.path.clone();
+            // Switching to a local track retires the online lyrics key so
+            // the next online play starts a fresh lookup.
+            self.active_track_key = Some(track.stable_key());
+            self.lyrics_fetch_key = None;
+            self.online_now_playing = None;
             // Load synced lyrics (sibling .lrc or embedded tags) for real
             // files, falling back to the online cache.
             self.current_lyrics = match &path {
@@ -331,16 +620,22 @@ impl PlayerApp {
     fn poll_online_lyrics(&mut self) {
         let mut changed = false;
         while let Ok((track_id, outcome)) = self.lyrics_rx.try_recv() {
-            let is_current = self.current_track_id == Some(track_id);
+            // u32::MAX marks fetches for online (YouTube) tracks, which have
+            // no library entry; apply them whenever an online track plays.
+            let is_online_fetch = track_id == u32::MAX;
+            let is_current = self.current_track_id == Some(track_id)
+                || (is_online_fetch && self.online_now_playing.is_some());
             match outcome {
                 crate::lyrics::LyricsFetch::Found(lines) => {
                     let lyrics = crate::lyrics::Lyrics::Synced(lines);
                     if is_current {
                         self.current_lyrics = lyrics.clone();
                     }
-                    self.online_lyrics.insert(track_id, lyrics.clone());
-                    if let Some(key) = self.library.track(track_id).map(|t| t.stable_key()) {
-                        self.online_lyrics.insert_key(key, lyrics);
+                    if !is_online_fetch {
+                        self.online_lyrics.insert(track_id, lyrics.clone());
+                        if let Some(key) = self.library.track(track_id).map(|t| t.stable_key()) {
+                            self.online_lyrics.insert_key(key, lyrics);
+                        }
                     }
                     changed = true;
                 }
@@ -361,6 +656,278 @@ impl PlayerApp {
         }
         if changed {
             self.save_state();
+        }
+    }
+
+    // --- Online (yt-dlp) search & streaming ---
+
+    /// Dispatch an online search for `query` on a background thread, unless
+    /// one is already in flight for exactly this query.
+    fn dispatch_online_search(&mut self, query: String) {
+        if query.is_empty() || self.last_dispatched_query == query {
+            return;
+        }
+        self.last_dispatched_query = query.clone();
+        // Searching navigates: record it explicitly in history.
+        self.navigate_to_search(query.clone());
+        let Some((cmd, _)) = &self.ytdlp else {
+            return;
+        };
+        let cmd = cmd.clone();
+        let tx = self.yt_search_tx.clone();
+        let q = query.clone();
+        self.yt_search_in_flight = true;
+        std::thread::spawn(move || {
+            let result = crate::youtube::search(&cmd, &q, 10);
+            let _ = tx.send((q, result));
+        });
+    }
+
+    /// Drain finished yt-dlp searches; if the result belongs to the live
+    /// query, refresh the Online Results list.
+    fn poll_yt_search(&mut self) {
+        let query = self.search_text.trim().to_lowercase();
+        let mut completed = false;
+        while let Ok((q, result)) = self.yt_search_rx.try_recv() {
+            completed = true;
+            if q != query {
+                continue;
+            }
+            match result {
+                Ok(tracks) => {
+                    self.online_results = tracks;
+                    self.online_error = None;
+                }
+                Err(err) => {
+                    self.online_results.clear();
+                    self.online_error = Some(err);
+                }
+            }
+            self.online_results_for = q;
+        }
+        if completed {
+            self.yt_search_in_flight = false;
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Start playing an online track: a background thread pipes yt-dlp's
+    /// stdout (bestaudio m4a) into memory, decodes with rodio, and kicks off
+    /// an LRCLIB lyrics search with the video title/channel. The lyrics
+    /// lookup runs exactly once per "yt:<id>" key — restarting playback of
+    /// the same track never resets a loading/loaded lyrics panel.
+    fn play_online_track(&mut self, video_id: String, title: String, channel: String, duration_secs: u32) {
+        if self.yt_loading.contains(&video_id) {
+            return;
+        }
+        let Some((cmd, _)) = &self.ytdlp else {
+            self.online_error = Some("yt-dlp.exe not found".to_owned());
+            return;
+        };
+        self.yt_loading.insert(video_id.clone());
+        // A new stream clears any stale red error from a previous attempt.
+        self.online_error = None;
+        // Assign the stable active key immediately, before buffering starts.
+        let track_key = format!("yt:{video_id}");
+        self.active_track_key = Some(track_key.clone());
+        // Optimistic now-playing entry so the bottom bar shows intent.
+        self.online_now_playing = Some(crate::youtube::OnlineTrack {
+            id: video_id.clone(),
+            title: title.clone(),
+            channel: channel.clone(),
+            raw_channel: channel.clone(),
+            duration_secs,
+        });
+        // Lyrics: fetch exactly once per key. If this track's lyrics are
+        // already loading or loaded, leave the panel untouched.
+        if self.lyrics_fetch_key.as_deref() != Some(track_key.as_str()) {
+            self.lyrics_fetch_key = Some(track_key);
+            self.current_lyrics = crate::lyrics::Lyrics::Searching;
+            self.spawn_direct_lyrics_fetch(&title, &channel, duration_secs);
+        }
+
+        let cmd = cmd.clone();
+        let bytes_tx = self.yt_bytes_tx();
+        let stream_tx = self.yt_stream_tx.clone();
+        std::thread::spawn(move || {
+            match crate::youtube::stream_audio_bytes(&cmd, &video_id) {
+                Ok(bytes) => {
+                    let _ = bytes_tx.send((video_id, title, duration_secs, bytes));
+                }
+                Err(err) => {
+                    let _ = stream_tx.send((video_id, Err(err)));
+                }
+            }
+        });
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Fire an LRCLIB fetch for an arbitrary title/channel pair (online
+    /// tracks have no library entry, so no caching by stable key).
+    fn spawn_direct_lyrics_fetch(&self, title: &str, artist: &str, duration_secs: u32) {
+        let tx = self.lyrics_tx.clone();
+        let ctx = self
+            .egui_ctx
+            .clone()
+            .expect("egui_ctx captured on first update");
+        // u32::MAX is reserved for online playback: the poll handler applies
+        // these results whenever an online track is active.
+        let id = u32::MAX;
+        // YouTube titles often embed the real artist ("*NSYNC - Bye Bye Bye
+        // (Lyrics)..."): when a hyphen split exists, use the embedded pair;
+        // otherwise fall back to the channel name as the artist.
+        let (clean_title, clean_artist) =
+            match crate::lyrics::split_artist_song_public(title) {
+                Some((embedded_artist, song)) => (song, embedded_artist),
+                None => (title.to_owned(), artist.to_owned()),
+            };
+        let duration = std::time::Duration::from_secs(u64::from(duration_secs));
+        std::thread::spawn(move || {
+            let outcome = crate::lyrics::fetch_online(&clean_title, &clean_artist, duration);
+            let _ = tx.send((id, outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Drain failed online streams (success arrives through `poll_yt_bytes`).
+    fn poll_yt_stream(&mut self) {
+        while let Ok((video_id, result)) = self.yt_stream_rx.try_recv() {
+            self.yt_loading.remove(&video_id);
+            if self
+                .online_now_playing
+                .as_ref()
+                .map(|t| t.id == video_id)
+                .unwrap_or(false)
+            {
+                if let Err(err) = result {
+                    self.online_error = Some(err);
+                }
+            }
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn yt_bytes_tx(
+        &self,
+    ) -> std::sync::mpsc::Sender<(String, String, u32, Vec<u8>)> {
+        self.yt_bytes_tx.clone()
+    }
+
+    /// Drain buffered online audio and start playback.
+    fn poll_yt_bytes(&mut self) {
+        while let Ok((video_id, _title, duration_secs, bytes)) = self.yt_bytes_rx.try_recv() {
+            self.yt_loading.remove(&video_id);
+            let Some(online) = self
+                .online_now_playing
+                .clone()
+                .filter(|t| t.id == video_id)
+            else {
+                continue;
+            };
+            let duration = std::time::Duration::from_secs(u64::from(duration_secs));
+            if self.player.play_audio_bytes(bytes, duration) {
+                self.current_track_id = None;
+                self.queue.clear();
+                self.online_now_playing = Some(online);
+                // Deliberately no lyrics reset here: the LRCLIB fetch keyed
+                // to "yt:<id>" is already Searching/loaded and must survive
+                // the buffer-to-play transition.
+            } else {
+                self.online_error =
+                    Some("Could not decode the audio stream (unsupported format?)".to_owned());
+                self.online_now_playing = None;
+            }
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Download an online track into the first local folder source.
+    fn download_online_track(
+        &mut self,
+        video_id: String,
+        title: String,
+        artist: String,
+        folder: std::path::PathBuf,
+    ) {
+        if self.yt_downloading.contains(&video_id) {
+            return;
+        }
+        let Some((cmd, _)) = &self.ytdlp else {
+            self.online_error = Some("yt-dlp.exe not found".to_owned());
+            return;
+        };
+        self.yt_downloading.insert(video_id.clone());
+        self.online_error = None;
+        let cmd = cmd.clone();
+        let tx = self.yt_download_tx.clone();
+        std::thread::spawn(move || {
+            // Resolve the real artist/title when the search metadata had
+            // none, so the file lands as "Artist - Title.ext" and local
+            // scanning picks up both immediately.
+            let (final_artist, final_title) = if artist == "Unknown artist" || artist.is_empty() {
+                match crate::youtube::resolve_metadata(&cmd, &video_id) {
+                    Ok(pair) => pair,
+                    Err(_) => (artist, title.clone()),
+                }
+            } else {
+                (artist, title.clone())
+            };
+            let outcome =
+                crate::youtube::download_audio(&cmd, &video_id, &folder, &final_artist, &final_title);
+            let _ = tx.send((video_id, format!("{final_artist} - {final_title}"), folder, outcome));
+        });
+    }
+
+    /// True when this video id was already saved this session, or a local
+    /// track matching the title already exists in the library.
+    fn online_track_saved(&self, video_id: &str, title: &str) -> bool {
+        if self.yt_saved.contains(video_id) {
+            return true;
+        }
+        // Match a local track by cleaned title — approximate, but prevents
+        // the obvious duplicate (YouTube title == library title).
+        let clean = crate::lyrics::clean_search_title_public(title).to_lowercase();
+        !clean.is_empty()
+            && self
+                .library
+                .tracks
+                .iter()
+                .any(|t| t.title.to_lowercase() == clean)
+    }
+
+    /// Drain finished downloads; rescan the target folder so the saved
+    /// .m4a/.webm file appears in Tracks and Sources immediately.
+    fn poll_yt_downloads(&mut self) {
+        while let Ok((video_id, title, folder, outcome)) = self.yt_download_rx.try_recv() {
+            self.yt_downloading.remove(&video_id);
+            match outcome {
+                crate::youtube::DownloadOutcome::Saved => {
+                    // Add the chosen folder to Sources if new (rescans too).
+                    self.add_or_rescan_folder(folder.clone());
+                    self.yt_saved.insert(video_id);
+                    // Success clears any stale save error banner...
+                    self.online_error = None;
+                    // ...and shows a confirmation toast.
+                    self.toast = Some((
+                        format!("Saved '{}' to {}", title, folder.display()),
+                        std::time::Instant::now(),
+                    ));
+                }
+                crate::youtube::DownloadOutcome::Failed(err) => {
+                    self.online_error = Some(format!("Save failed: {err}"));
+                }
+            }
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -738,11 +1305,12 @@ fn bar_fraction_from_response(ui: &Ui, response: &Response, rect: Rect) -> Optio
     None
 }
 
-/// Rounded navigation chevron button (`‹` / `›`).
-fn nav_button(ui: &mut Ui, dir: &str) -> bool {
+/// Rounded navigation chevron button (`‹` / `›`); `enabled=false` dims it
+/// at the start/end of the navigation history.
+fn nav_button(ui: &mut Ui, dir: &str, enabled: bool) -> bool {
     let size = 34.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hovered = response.hovered();
+    let hovered = response.hovered() && enabled;
     ui.painter().add(Shape::rect_filled(
         rect,
         egui::CornerRadius::same((size / 2.0) as u8),
@@ -753,9 +1321,13 @@ fn nav_button(ui: &mut Ui, dir: &str) -> bool {
         Align2::CENTER_CENTER,
         dir,
         FontId::proportional(19.0),
-        if hovered { TEXT } else { TEXT_MUTED },
+        if enabled {
+            if hovered { TEXT } else { TEXT_MUTED }
+        } else {
+            Color32::from_rgb(70, 70, 70)
+        },
     );
-    response.clicked()
+    enabled && response.clicked()
 }
 
 /// Sidebar nav row with a green active indicator bar.
@@ -797,11 +1369,18 @@ fn sidebar_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> bool {
 
 /// Search pill with magnifier icon, a real `egui::TextEdit` (so the blinking
 /// white caret works), click-anywhere focus, focus highlight + border, and a
-/// clear `×` button on the right whenever the query is non-empty.
-fn search_pill(ui: &mut Ui, search_text: &mut String) {
-    let width = 360.0_f32.min(ui.available_width() * 0.75);
-    let height = 38.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+/// clear `×` button pinned inside the right edge. The whole pill is one
+/// fixed-size layout child (320x34) so the next widget in the parent's
+/// `ui.horizontal` flows cleanly to its right. Returns true when the query
+/// text changed this frame (debounce timer).
+fn search_pill(ui: &mut Ui, search_text: &mut String) -> bool {
+    let mut edit_changed = false;
+    // Fixed-size container: one 280x34 layout child, guaranteed geometry
+    // inside — the × never leaves the pill, and the next widget flows
+    // strictly after it.
+    let (pill_rect, _) =
+        ui.allocate_exact_size(egui::vec2(280.0, 34.0), egui::Sense::hover());
+    let height = pill_rect.height();
     let edit_id = Id::new("top-search");
     let focused = ui.memory(|m| m.has_focus(edit_id));
     // Focused pills lighten (#2A2A2A) and gain a subtle border; typed queries
@@ -817,43 +1396,47 @@ fn search_pill(ui: &mut Ui, search_text: &mut String) {
         (Color32::from_rgb(26, 26, 26), Stroke::NONE) // #1A1A1A
     };
     ui.painter().add(Shape::rect_filled(
-        rect,
+        pill_rect,
         egui::CornerRadius::same((height / 2.0) as u8),
         bg,
     ));
     if border != Stroke::NONE {
         ui.painter().add(Shape::rect_stroke(
-            rect,
+            pill_rect,
             egui::CornerRadius::same((height / 2.0) as u8),
             border,
             egui::StrokeKind::Inside,
         ));
     }
+    // Magnifier icon at the left edge (12px in).
     ui.painter().text(
-        Pos2::new(rect.left() + 16.0, rect.center().y),
+        Pos2::new(pill_rect.left() + 12.0, pill_rect.center().y),
         Align2::LEFT_CENTER,
         "🔍",
-        FontId::proportional(15.0),
+        FontId::proportional(14.0),
         if focused { TEXT } else { TEXT_MUTED },
     );
 
-    // The inner TextEdit occupies the pill body; clicking anywhere in the
-    // pill (padding included) requests focus on it immediately.
+    // TextEdit body: from just past the icon to just before the × zone.
     let edit_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 40.0, rect.top() + 5.0),
-        Pos2::new(rect.right() - 36.0, rect.bottom() - 5.0),
+        Pos2::new(pill_rect.left() + 32.0, pill_rect.top() + 4.0),
+        Pos2::new(pill_rect.right() - 28.0, pill_rect.bottom() - 4.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+        let before = search_text.clone();
         let edit = egui::TextEdit::singleline(search_text)
             .id(edit_id)
             .frame(false)
             .hint_text("What do you want to play?")
-            .desired_width(edit_rect.width())
-            .font(FontId::proportional(14.0));
+            .desired_width(215.0)
+            .font(FontId::proportional(13.5));
         ui.add(edit);
+        if ui.memory(|m| m.has_focus(edit_id)) && *search_text != before {
+            edit_changed = true;
+        }
     });
     let pill_resp = ui
-        .interact(rect, Id::new("search-pill-hit"), Sense::click())
+        .interact(pill_rect, Id::new("search-pill-hit"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::Text);
     if pill_resp.clicked() {
         ui.memory_mut(|m| m.request_focus(edit_id));
@@ -863,9 +1446,9 @@ fn search_pill(ui: &mut Ui, search_text: &mut String) {
         ui.memory_mut(|m| m.surrender_focus(edit_id));
     }
 
-    // Clear button inside the right edge of the pill (only with a query).
+    // Clear button pinned inside the pill's right edge (query only).
     if !search_text.is_empty() {
-        let clear_center = Pos2::new(rect.right() - 18.0, rect.center().y);
+        let clear_center = Pos2::new(pill_rect.right() - 22.0, pill_rect.center().y);
         let clear_rect = Rect::from_center_size(clear_center, Vec2::splat(24.0));
         let clear_resp = ui
             .interact(clear_rect, Id::new("search-clear"), Sense::click())
@@ -881,6 +1464,34 @@ fn search_pill(ui: &mut Ui, search_text: &mut String) {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
         }
     }
+    edit_changed
+}
+
+/// Rounded "Search Online" pill next to the top search bar: an explicit
+/// zero-debounce trigger for the yt-dlp YouTube search.
+fn search_online_button(ui: &mut Ui) -> bool {
+    let label = "🌐 Search Online";
+    let font = FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        font,
+        Color32::BLACK,
+    );
+    let pad = Vec2::new(14.0, 7.0);
+    let size = galley.size() + pad * 2.0;
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if response.is_pointer_button_down_on() || response.hovered() {
+        ACCENT_HOVER_BTN
+    } else {
+        ACCENT
+    };
+    ui.painter().add(Shape::rect_filled(
+        rect,
+        egui::CornerRadius::same((size.y / 2.0) as u8),
+        bg,
+    ));
+    ui.painter().galley(rect.min + pad, galley, Color32::BLACK);
+    response.clicked()
 }
 
 /// Horizontal divider in the sidebar/border color.
@@ -940,10 +1551,26 @@ impl eframe::App for PlayerApp {
         if self.player.transport == Transport::Playing {
             ctx.request_repaint();
         }
+        // Repaint while yt-dlp work is in flight so results appear promptly.
+        if !self.yt_loading.is_empty() || !self.yt_downloading.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        // Repaint while the debounce is counting down so it fires on time
+        // even when the user stops typing and never moves the mouse.
+        if self.last_search_edit.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // Repaint while a yt-dlp search is running so its completion shows.
+        if self.yt_search_in_flight {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         // Live search: a non-empty query forces the Search Results view
         // (unless a modal is open on top). Clearing it returns to the page.
-        if self.add_tracks_playlist.is_none() && self.confirm_delete_playlist.is_none() {
+        if self.add_tracks_playlist.is_none()
+            && self.confirm_delete_playlist.is_none()
+            && self.online_add_menu.is_none()
+        {
             if self.search_text.trim().is_empty() {
                 if self.page == Page::Search {
                     self.page = Page::Home;
@@ -953,13 +1580,46 @@ impl eframe::App for PlayerApp {
             }
         }
 
+        // --- Online search dispatch (Enter / button, or 600ms debounce) ---
+        let query = self.search_text.trim().to_owned();
+        let enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter));
+        let force_search = enter_pressed || self.force_search_now;
+        self.force_search_now = false;
+        if !query.is_empty() && self.ytdlp.is_some() {
+            let debounced = self
+                .last_search_edit
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(600))
+                .unwrap_or(false);
+            if force_search || debounced {
+                self.last_search_edit = None;
+                self.dispatch_online_search(query);
+            }
+        }
+
+        // Auto-dismiss the toast after 4 seconds.
+        if let Some((_, shown_at)) = &self.toast {
+            if shown_at.elapsed() >= std::time::Duration::from_secs(4) {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        // Drain yt-dlp background results.
+        self.poll_yt_search();
+        self.poll_yt_stream();
+        self.poll_yt_bytes();
+        self.poll_yt_downloads();
+
         self.draw_bottom_bar(ctx);
         if self.show_lyrics {
             self.draw_lyrics_panel(ctx);
         }
         self.draw_sidebar(ctx);
         self.draw_main(ctx);
+        self.draw_toast(ctx);
         self.draw_playlist_delete_modal(ctx);
+        self.draw_track_delete_modal(ctx);
+        self.draw_online_add_menu(ctx);
         self.draw_add_tracks_modal(ctx);
     }
 }
@@ -969,6 +1629,35 @@ impl eframe::App for PlayerApp {
 // ---------------------------------------------------------------------------
 
 impl PlayerApp {
+    /// Top-center confirmation toast with a 4-second auto-dismiss.
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some((message, _)) = self.toast.clone() else {
+            return;
+        };
+        egui::Area::new(Id::new("toast"))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(Color32::from_rgb(24, 42, 30))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(18, 10))
+                    .stroke(Stroke::new(1.0_f32, ACCENT))
+                    .shadow(egui::Shadow {
+                        blur: 18,
+                        offset: [0, 6],
+                        color: Color32::from_black_alpha(140),
+                        ..Default::default()
+                    });
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("✓").color(ACCENT).size(15.0));
+                        ui.label(RichText::new(message).color(TEXT).size(13.5));
+                    });
+                });
+            });
+    }
+
     const BAR_HEIGHT: f32 = 104.0;
 
     fn draw_main(&mut self, ctx: &egui::Context) {
@@ -981,11 +1670,32 @@ impl PlayerApp {
             .show(ctx, |ui| {
                 // --- Top header bar ---
                 ui.horizontal(|ui| {
-                    nav_button(ui, "‹");
+                    // Back/forward navigation with history-aware dimming.
+                    let can_back = self.nav_index > 0;
+                    let can_forward = self.nav_index + 1 < self.nav_history.len();
+                    if nav_button(ui, "‹", can_back) && can_back {
+                        self.nav_back();
+                    }
                     ui.add_space(4.0);
-                    nav_button(ui, "›");
+                    if nav_button(ui, "›", can_forward) && can_forward {
+                        self.nav_forward();
+                    }
                     ui.add_space(12.0);
-                    search_pill(ui, &mut self.search_text);
+                    // Search pill first (fixed 280x34 layout child, × kept
+                    // strictly inside), then a guaranteed 12px gap before
+                    // the Search Online button — zero overlap by layout.
+                    let search_changed = search_pill(ui, &mut self.search_text);
+                    if search_changed {
+                        self.last_search_edit = Some(std::time::Instant::now());
+                        // New query invalidates the old online result set.
+                        self.last_dispatched_query.clear();
+                    }
+                    if !self.search_text.trim().is_empty() && self.ytdlp.is_some() {
+                        ui.add_space(12.0);
+                        if search_online_button(ui) {
+                            self.force_search_now = true;
+                        }
+                    }
                 });
                 ui.add_space(16.0);
 
@@ -1027,15 +1737,13 @@ impl PlayerApp {
                     (Page::Sources, "💽", "Sources"),
                 ] {
                     if sidebar_item(ui, icon, label, self.page == page) {
-                        self.search_text.clear();
-                        self.page = page;
+                        self.navigate_to(page);
                     }
                 }
                 // Liked Songs pinned collection, styled like a nav row but
                 // kept above "Your Library" per the Spotify layout.
                 if sidebar_item(ui, "♥", "Liked Songs", self.page == Page::Liked) {
-                    self.search_text.clear();
-                    self.page = Page::Liked;
+                    self.navigate_to(Page::Liked);
                 }
                 ui.add_space(16.0);
                 hline(ui);
@@ -1063,8 +1771,7 @@ impl PlayerApp {
                     let playlist = self.library.playlists[i].clone();
                     let mut delete_requested = false;
                     if sidebar_playlist_card(ui, &playlist, &mut delete_requested) {
-                        self.search_text.clear();
-                        self.page = Page::Playlists;
+                        self.navigate_to(Page::Playlists);
                     }
                     if delete_requested {
                         self.confirm_delete_playlist = Some(playlist.name.clone());
@@ -1076,6 +1783,136 @@ impl PlayerApp {
 
     /// Centered modal asking the user to confirm a playlist deletion.
     /// Returns `true` while open (blocks input behind it).
+    /// Centered modal confirming deletion of a local track — including its
+    /// file on disk. Styled identically to the playlist delete dialog.
+    fn draw_track_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(track) = self.confirm_delete_track.clone() else {
+            return;
+        };
+        egui::Area::new(Id::new("track-delete-modal"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(CARD_BG)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(24, 20))
+                    .shadow(egui::Shadow {
+                        blur: 24,
+                        offset: [0, 8],
+                        color: Color32::from_black_alpha(160),
+                        ..Default::default()
+                    });
+                frame.show(ui, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.label(
+                        RichText::new("Delete track")
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Delete '{}' permanently from disk?",
+                            truncate(&track.title, 36.0)
+                        ))
+                        .color(TEXT_MUTED),
+                    );
+                    if let Some(path) = &track.path {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(truncate(&path.display().to_string(), 52.0))
+                                .small()
+                                .color(TEXT_FAINT),
+                        );
+                    }
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        let yes_w = 96.0;
+                        let (yes_rect, yes_resp) =
+                            ui.allocate_exact_size(Vec2::new(yes_w, 34.0), Sense::click());
+                        let yes_hover = yes_resp.hovered();
+                        ui.painter().add(Shape::rect_filled(
+                            yes_rect,
+                            egui::CornerRadius::same(17),
+                            if yes_hover { CARD_HOVER } else { CARD_BG },
+                        ));
+                        ui.painter().text(
+                            yes_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Cancel",
+                            FontId::proportional(14.0),
+                            if yes_hover { TEXT } else { TEXT_MUTED },
+                        );
+                        if yes_resp.clicked() {
+                            self.confirm_delete_track = None;
+                        }
+                        ui.add_space(10.0);
+                        // Prominent red Delete button (destructive action).
+                        let (del_rect, del_resp) =
+                            ui.allocate_exact_size(Vec2::new(96.0, 34.0), Sense::click());
+                        ui.painter().add(Shape::rect_filled(
+                            del_rect,
+                            egui::CornerRadius::same(17),
+                            if del_resp.hovered() {
+                                Color32::from_rgb(240, 80, 76)
+                            } else {
+                                Color32::from_rgb(229, 57, 53)
+                            },
+                        ));
+                        ui.painter().text(
+                            del_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Delete",
+                            FontId::proportional(14.0),
+                            Color32::WHITE,
+                        );
+                        if del_resp.clicked() {
+                            self.delete_local_track(&track);
+                            self.confirm_delete_track = None;
+                        }
+                    });
+                });
+            });
+        ctx.request_repaint();
+    }
+
+    /// Permanently delete a local track: remove the file from disk, drop it
+    /// from playlists and Liked Songs, stop playback if current, then rescan.
+    /// Demo tracks (no file) are just removed from the library.
+    fn delete_local_track(&mut self, track: &Track) {
+        if let Some(path) = &track.path {
+            if let Err(err) = std::fs::remove_file(path) {
+                self.online_error = Some(format!("Could not delete file: {err}"));
+                return;
+            }
+        }
+        let key = track.stable_key();
+        // Playlist membership: keys stay for library removals, but an
+        // explicit delete-from-disk means the user wants it gone everywhere.
+        for pl in &mut self.library.playlists {
+            pl.remove_key(&key);
+        }
+        self.favorites.remove(&track.id);
+        self.remove_track(track.id);
+        self.save_state();
+        // Rescan the owning folder so the library matches the disk.
+        let folders: Vec<std::path::PathBuf> = self
+            .sources
+            .iter()
+            .filter_map(|s| s.folder.clone())
+            .collect();
+        for folder in folders {
+            self.add_or_rescan_folder(folder);
+        }
+        self.toast = Some((
+            format!("Deleted '{}'", track.title),
+            std::time::Instant::now(),
+        ));
+    }
+
     fn draw_playlist_delete_modal(&mut self, ctx: &egui::Context) {
         let Some(name) = self.confirm_delete_playlist.clone() else {
             return;
@@ -1341,7 +2178,13 @@ impl PlayerApp {
     }
 
     fn draw_lyrics_panel(&mut self, ctx: &egui::Context) {
-        let track_title = self.current_track().map(|t| t.title.clone());
+        // Active track: a local library track, or the online (YouTube)
+        // stream — both count; the panel must not fall back to the idle
+        // placeholder while an online song plays.
+        let track_title = self
+            .current_track()
+            .map(|t| t.title.clone())
+            .or_else(|| self.online_now_playing.as_ref().map(|t| t.title.clone()));
         let pos = self.player.position();
         let lyrics = self.current_lyrics.clone();
         egui::SidePanel::right("lyrics_panel")
@@ -1446,7 +2289,16 @@ impl PlayerApp {
 
     // --- Bottom transport bar: three zones (30% / 40% / 30%) ---
     fn draw_bottom_bar(&mut self, ctx: &egui::Context) {
-        let now_playing = self.current_track().cloned();
+        // Local track if one plays; otherwise the online (YouTube) track.
+        let now_playing = self
+            .current_track()
+            .cloned()
+            .or_else(|| self.online_now_playing.as_ref().map(|t| track_from_online(t)));
+        let online_buffering = self
+            .online_now_playing
+            .as_ref()
+            .map(|t| self.yt_loading.contains(&t.id))
+            .unwrap_or(false);
         let is_fav = self
             .current_track_id
             .map(|id| self.favorites.contains(&id))
@@ -1484,7 +2336,13 @@ impl PlayerApp {
                         );
                         album_badge(ui.painter(), badge, &track.title);
                         let text_x = badge.right() + 14.0;
-                        let title_w = (lrect.right() - text_x - 40.0).max(60.0);
+                        // The heart occupies the rightmost 40px of the left
+                        // panel (32x32 + 8px gap); the text column is
+                        // capped to the remaining width so it never runs
+                        // under the heart.
+                        let heart_center = Pos2::new(lrect.right() - 36.0, lrect.center().y);
+                        let text_w = (heart_center.x - 16.0 - 8.0 - text_x).max(60.0);
+                        let title_w = text_w;
                         let title_galley = ui.painter().layout(
                             truncate(&track.title, title_w / 8.0),
                             FontId::proportional(16.0),
@@ -1496,19 +2354,31 @@ impl PlayerApp {
                             title_galley.clone(),
                             TEXT,
                         );
+                        let subtitle = if online_buffering {
+                            "Buffering audio..."
+                        } else {
+                            &track.artist
+                        };
                         ui.painter().text(
                             Pos2::new(text_x, lrect.center().y + 12.0),
                             Align2::LEFT_CENTER,
-                            truncate(&track.artist, title_w / 6.8),
+                            truncate(subtitle, title_w / 6.8),
                             FontId::proportional(13.5),
-                            TEXT_MUTED,
+                            if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
                         );
-                        // Heart toggle right next to the text stack (16px gap).
-                        let text_end = text_x + title_galley.size().x;
-                        let heart_center = Pos2::new(text_end + 16.0 + 10.0, lrect.center().y);
-                        let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(32.0));
+                        // Heart toggle: 32x32 hitbox vertically centered,
+                        // anchored at the panel's right edge (reserved above).
+                        let heart_rect =
+                            Rect::from_center_size(heart_center, Vec2::splat(32.0));
                         let heart_resp =
                             ui.interact(heart_rect, Id::new("heart-nowplaying"), Sense::click());
+                        if heart_resp.hovered() {
+                            ui.painter().add(Shape::circle_filled(
+                                heart_center,
+                                16.0,
+                                Color32::from_rgb(58, 58, 58),
+                            ));
+                        }
                         ui.painter().text(
                             heart_center,
                             Align2::CENTER_CENTER,
@@ -1517,7 +2387,22 @@ impl PlayerApp {
                             if is_fav { ACCENT } else { TEXT_MUTED },
                         );
                         if heart_resp.clicked() {
-                            if let Some(id) = self.current_track_id {
+                            if let Some(online) = self.online_now_playing.clone() {
+                                // Online (streamed) track: toggle like by
+                                // video id, remembering the track so Liked
+                                // Songs can re-stream it later.
+                                if self.online_liked.contains(&online.id) {
+                                    self.online_liked.remove(&online.id);
+                                } else {
+                                    self.online_tracks.insert(
+                                        format!("yt:{}", online.id),
+                                        online.clone(),
+                                    );
+                                    self.online_liked.insert(online.id.clone());
+                                }
+                                self.save_state();
+                            } else if let Some(id) = self.current_track_id {
+                                // Local library track: toggle by id.
                                 if self.favorites.contains(&id) {
                                     self.favorites.remove(&id);
                                 } else {
@@ -1766,6 +2651,21 @@ impl PlayerApp {
     }
 }
 
+/// Map an online (YouTube) track onto the `Track` shape the bottom bar and
+/// pages already render. Source id 0 (demo) keeps it out of per-folder stats.
+fn track_from_online(online: &crate::youtube::OnlineTrack) -> Track {
+    Track {
+        // Negative-id space: never collides with stable local/demo ids.
+        id: u32::MAX,
+        title: online.title.clone(),
+        artist: online.channel.clone(),
+        album: "YouTube".to_owned(),
+        duration_secs: online.duration_secs,
+        path: None,
+        source_id: 0,
+    }
+}
+
 /// Truncate a string to roughly `max_chars` with an ellipsis.
 fn truncate(s: &str, max_chars: f32) -> String {
     let max = max_chars.max(4.0) as usize;
@@ -1789,16 +2689,38 @@ impl PlayerApp {
         ui.add_space(14.0);
 
         let tracks = self.filtered_tracks();
-        let card_w = (ui.available_width() - 12.0) / 2.0;
-        for chunk in tracks.chunks(2) {
-            ui.horizontal(|ui| {
-                for track in chunk {
-                    if let Some(id) = home_card(ui, track, card_w, self.current_track_id == Some(track.id)) {
-                        self.play_track(id);
+        let favorites = self.favorites.clone();
+        // Single-column vertical list: one card per row (numbered 1..n),
+        // 8px between cards. The old 2-column grid overlapped column 2 on
+        // top of column 1 (doubled hearts / odd numbering).
+        for (i, track) in tracks.iter().enumerate() {
+            let favs = favorites.clone();
+            if let Some(code) = home_card(
+                ui,
+                i + 1,
+                track,
+                ui.available_width(),
+                self.current_track_id == Some(track.id),
+                &favs,
+            ) {
+                // Sentinel codes: u32::MAX delete, MAX-1 unlike,
+                // MAX-2 add-to-playlist; anything else is a play.
+                match code {
+                    u32::MAX => {
+                        self.confirm_delete_track = Some(track.clone());
                     }
+                    x if x == u32::MAX - 1 => {
+                        // Same toggle path as All Tracks / Sources.
+                        self.toggle_like_track(Some(track.id), None, None);
+                    }
+                    x if x == u32::MAX - 2 => {
+                        self.add_menu_track =
+                            Some((track.stable_key(), track.title.clone()));
+                    }
+                    id => self.play_track(id),
                 }
-            });
-            ui.add_space(12.0);
+            }
+            ui.add_space(8.0);
         }
     }
 
@@ -1807,12 +2729,14 @@ impl PlayerApp {
         ui.add_space(4.0);
         let count = self.filtered_tracks().len();
         ui.label(RichText::new(format!("{count} tracks")).color(TEXT_MUTED));
-        ui.add_space(12.0);
+        ui.add_space(4.0);
+        track_table_header(ui, true);
+        ui.add_space(4.0);
 
         let tracks = self.filtered_tracks();
         let favorites = self.favorites.clone();
-        for track in &tracks {
-            match track_row(ui, track, self.current_track_id == Some(track.id), &favorites) {
+        for (i, track) in tracks.iter().enumerate() {
+            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, true) {
                 RowAction::Play(id) => self.play_track(id),
                 RowAction::ToggleFavorite(id) => {
                     if self.favorites.contains(&id) {
@@ -1822,7 +2746,18 @@ impl PlayerApp {
                     }
                     self.save_state();
                 }
-                RowAction::Remove(id) => self.remove_track(id),
+                RowAction::AddToPlaylist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
+                    }
+                }
+                RowAction::Remove(id) => {
+                    // Open the delete confirmation (with the full track) —
+                    // removal only happens after the user confirms.
+                    if let Some(track) = self.library.track(id).cloned() {
+                        self.confirm_delete_track = Some(track);
+                    }
+                }
                 RowAction::None => {}
             }
             ui.add_space(2.0);
@@ -1833,10 +2768,55 @@ impl PlayerApp {
         ui.label(RichText::new("Playlists").size(26.0).strong().color(TEXT));
         ui.add_space(12.0);
 
+        // --- Inline rename editor for the playlist being renamed ---
+        if let Some((original, buffer)) = self.renaming_playlist.clone() {
+            let mut commit = false;
+            ui.horizontal(|ui| {
+                let edit_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.renaming_playlist.as_mut().unwrap().1)
+                        .hint_text("Playlist name")
+                        .desired_width(240.0)
+                        .font(FontId::proportional(15.0)),
+                );
+                // Enter or losing focus confirms; empty names are ignored.
+                if edit_resp.lost_focus()
+                    && (ui.input(|i| i.key_pressed(Key::Enter)) || !edit_resp.has_focus())
+                {
+                    commit = true;
+                }
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    // Cancel: discard the edit.
+                    self.renaming_playlist = None;
+                }
+                if ui.button("Save").clicked() {
+                    commit = true;
+                }
+            });
+            if commit {
+                let new_name = buffer.trim().to_owned();
+                if !new_name.is_empty() && new_name != original {
+                    if let Some(pl) = self
+                        .library
+                        .playlists
+                        .iter_mut()
+                        .find(|p| p.name == original)
+                    {
+                        pl.name = new_name;
+                    }
+                    self.save_state();
+                }
+                self.renaming_playlist = None;
+            }
+            ui.add_space(8.0);
+        }
+
         let card_w = (ui.available_width() - 12.0) / 2.0;
         for i in 0..self.library.playlists.len() {
             let playlist = self.library.playlists[i].clone();
-            let tracks: Vec<Track> = playlist.resolve(&self.library).into_iter().cloned().collect();
+            // Resolve every frame from state.playlists — local tracks via
+            // stable key, online tracks via the yt:<id> registry — so
+            // newly added tracks appear immediately.
+            let tracks = playlist.resolve_full(&self.library, &self.online_tracks);
             let mut card_action = PlaylistCardAction::None;
             playlist_grid_card(
                 ui,
@@ -1867,12 +2847,12 @@ impl PlayerApp {
                         self.play_from_queue(queue, first.id);
                     }
                 }
-                PlaylistCardAction::RemoveTrack(track) => {
-                    // Remove the stable key — membership stays gone even if
-                    // the same track appears elsewhere or is rescanned.
+                PlaylistCardAction::RemoveTrack(key) => {
+                    // Remove the exact playlist key (local or yt:<id>) —
+                    // membership is updated in state and persisted.
                     for pl in &mut self.library.playlists {
                         if pl.name == playlist.name {
-                            pl.remove_key(&track.stable_key());
+                            pl.remove_key(&key);
                         }
                     }
                     self.save_state();
@@ -1884,6 +2864,11 @@ impl PlayerApp {
                     // Open the searchable Add Tracks picker for this playlist.
                     self.add_tracks_playlist = Some(playlist.name.clone());
                     self.add_tracks_search.clear();
+                }
+                PlaylistCardAction::Rename => {
+                    // Inline editor pre-filled with the current name.
+                    self.renaming_playlist =
+                        Some((playlist.name.clone(), playlist.name.clone()));
                 }
             }
             ui.add_space(6.0);
@@ -1914,8 +2899,8 @@ impl PlayerApp {
             ui.add_space(6.0);
             let card_w = (ui.available_width() - 12.0).min(360.0).max(220.0);
             for playlist in &matching_playlists {
-                let resolved: Vec<Track> =
-                    playlist.resolve(&self.library).into_iter().cloned().collect();
+                let resolved =
+                    playlist.resolve_full(&self.library, &self.online_tracks);
                 let mut action = PlaylistCardAction::None;
                 playlist_grid_card(ui, playlist, &resolved, self.current_track_id, card_w, &mut action);
                 match action {
@@ -1935,10 +2920,10 @@ impl PlayerApp {
                             self.play_from_queue(queue, first.id);
                         }
                     }
-                    PlaylistCardAction::RemoveTrack(track) => {
+                    PlaylistCardAction::RemoveTrack(key) => {
                         for pl in &mut self.library.playlists {
                             if pl.name == playlist.name {
-                                pl.remove_key(&track.stable_key());
+                                pl.remove_key(&key);
                             }
                         }
                         self.save_state();
@@ -1949,6 +2934,10 @@ impl PlayerApp {
                     PlaylistCardAction::AddTrack => {
                         self.add_tracks_playlist = Some(playlist.name.clone());
                         self.add_tracks_search.clear();
+                    }
+                    PlaylistCardAction::Rename => {
+                        self.renaming_playlist =
+                            Some((playlist.name.clone(), playlist.name.clone()));
                     }
                 }
                 ui.add_space(6.0);
@@ -1962,14 +2951,20 @@ impl PlayerApp {
         let tracks = self.filtered_tracks();
         if tracks.is_empty() && matching_playlists.is_empty() {
             ui.label(
-                RichText::new("No tracks or playlists match your search")
+                RichText::new("No local tracks or playlists match your search")
                     .color(TEXT_FAINT),
             );
-            return;
+            // No early return: the Online Results section always renders.
+        }
+        // Header only when there are local matches — the Online Results
+        // section below has its own self-contained row layout.
+        if !tracks.is_empty() || !matching_playlists.is_empty() {
+            track_table_header(ui, true);
+            ui.add_space(4.0);
         }
         let favorites = self.favorites.clone();
-        for track in &tracks {
-            match track_row(ui, track, self.current_track_id == Some(track.id), &favorites) {
+        for (i, track) in tracks.iter().enumerate() {
+            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, true) {
                 RowAction::Play(id) => self.play_track(id),
                 RowAction::ToggleFavorite(id) => {
                     if self.favorites.contains(&id) {
@@ -1979,8 +2974,161 @@ impl PlayerApp {
                     }
                     self.save_state();
                 }
-                RowAction::Remove(id) => self.remove_track(id),
+                RowAction::AddToPlaylist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
+                    }
+                }
+                RowAction::Remove(id) => {
+                    // Open the delete confirmation (with the full track) —
+                    // removal only happens after the user confirms.
+                    if let Some(track) = self.library.track(id).cloned() {
+                        self.confirm_delete_track = Some(track);
+                    }
+                }
                 RowAction::None => {}
+            }
+            ui.add_space(2.0);
+        }
+
+        // --- Online Results (yt-dlp / YouTube) ---
+        self.draw_online_results(ui);
+    }
+
+    /// "Online Results" section under the local matches: title, channel,
+    /// duration, Play (stream) and Save MP3/M4A (download) buttons.
+    fn draw_online_results(&mut self, ui: &mut Ui) {
+        ui.add_space(14.0);
+        match &self.ytdlp {
+            None => {
+                ui.label(
+                    RichText::new(
+                        "Online search unavailable: place yt-dlp.exe next to the app (or on PATH) to stream any song",
+                    )
+                    .small()
+                    .color(TEXT_FAINT),
+                );
+                return;
+            }
+            Some((_, source)) => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Online Results").strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!("• yt-dlp ({})", source.label()))
+                            .small()
+                            .color(TEXT_FAINT),
+                    );
+                });
+            }
+        }
+        ui.add_space(6.0);
+
+        if let Some(err) = &self.online_error {
+            ui.label(RichText::new(err).small().color(Color32::from_rgb(235, 90, 120)));
+            ui.add_space(6.0);
+        }
+
+        let query = self.search_text.trim().to_lowercase();
+        let results = if self.online_results_for == query {
+            self.online_results.clone()
+        } else {
+            Vec::new()
+        };
+        // Always-visible status line: searching spinner, results, or the
+        // exact yt-dlp error.
+        if self.yt_search_in_flight {
+            ui.label(
+                RichText::new("Searching YouTube via yt-dlp...")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            return;
+        }
+        if !self.yt_loading.is_empty() {
+            ui.label(
+                RichText::new("Buffering audio...")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+            return;
+        }
+        if results.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No online results yet — press Enter or click \"Search Online\" to search YouTube",
+                )
+                .small()
+                .color(TEXT_FAINT),
+            );
+            return;
+        }
+        for result in &results {
+            let loading = self.yt_loading.contains(&result.id);
+            let downloading = self.yt_downloading.contains(&result.id);
+            let saved = self.online_track_saved(&result.id, &result.title);
+            let liked = self.online_liked.contains(&result.id);
+            let is_current = self
+                .online_now_playing
+                .as_ref()
+                .map(|t| t.id == result.id)
+                .unwrap_or(false);
+            let result = result.clone();
+            match online_result_row(
+                ui,
+                &result,
+                is_current,
+                loading,
+                downloading,
+                saved,
+                liked,
+            ) {
+                OnlineRowAction::Play => {
+                    self.play_online_track(
+                        result.id.clone(),
+                        result.title.clone(),
+                        result.channel.clone(),
+                        result.duration_secs,
+                    );
+                }
+                OnlineRowAction::ToggleLike => {
+                    if self.online_liked.contains(&result.id) {
+                        self.online_liked.remove(&result.id);
+                    } else {
+                        // Remember the track so the like resolves later.
+                        self.online_tracks
+                            .insert(format!("yt:{}", result.id), result.clone());
+                        self.online_liked.insert(result.id.clone());
+                    }
+                    self.save_state();
+                }
+                OnlineRowAction::AddToPlaylist => {
+                    let key = format!("yt:{}", result.id);
+                    self.online_tracks.insert(key.clone(), result.clone());
+                    self.online_add_menu = Some(result.id.clone());
+                    self.add_menu_track = Some((key, result.title.clone()));
+                }
+                OnlineRowAction::Save => {
+                    // Open the native folder picker (defaulting to the first
+                    // configured Sources folder); cancel = do nothing.
+                    let default_dir = self
+                        .sources
+                        .iter()
+                        .find_map(|s| s.folder.clone());
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title("Choose folder to save audio");
+                    if let Some(dir) = &default_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(folder) = dialog.pick_folder() {
+                        self.download_online_track(
+                            result.id.clone(),
+                            result.title.clone(),
+                            result.channel.clone(),
+                            folder,
+                        );
+                    }
+                }
+                OnlineRowAction::None => {}
             }
             ui.add_space(2.0);
         }
@@ -1988,6 +3136,118 @@ impl PlayerApp {
 
     /// Liked Songs collection: every track with a filled heart, click to
     /// play, heart toggles persist via the shared favorites path.
+    /// Popup listing playlists for adding an online track ("yt:<id>" key).
+    fn draw_online_add_menu(&mut self, ctx: &egui::Context) {
+        // Online results set (key, title) via online_add_menu; local rows
+        // set it directly. One generic menu for both.
+        if self.add_menu_track.is_none() {
+            if let Some(video_id) = self.online_add_menu.clone() {
+                let key = format!("yt:{video_id}");
+                if let Some(t) = self.online_tracks.get(&key) {
+                    self.add_menu_track = Some((key, t.title.clone()));
+                } else {
+                    self.online_add_menu = None;
+                }
+            }
+        }
+        let Some((key, track_title)) = self.add_menu_track.clone() else {
+            return;
+        };
+        let playlists: Vec<String> = self
+            .library
+            .playlists
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        egui::Area::new(Id::new("online-add-menu"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(CARD_BG)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(24, 20))
+                    .shadow(egui::Shadow {
+                        blur: 24,
+                        offset: [0, 8],
+                        color: Color32::from_black_alpha(160),
+                        ..Default::default()
+                    });
+                frame.show(ui, |ui| {
+                    ui.set_min_width(300.0);
+                    ui.label(
+                        RichText::new("Add to playlist")
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(truncate(&track_title, 40.0))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    if playlists.is_empty() {
+                        ui.label(
+                            RichText::new("No playlists yet — create one in the sidebar first")
+                                .small()
+                                .color(TEXT_FAINT),
+                        );
+                    }
+                    let mut added = false;
+                    let mut close = false;
+                    for name in &playlists {
+                        let already = self
+                            .library
+                            .playlists
+                            .iter()
+                            .find(|p| &p.name == name)
+                            .map(|p| p.contains_key(&key))
+                            .unwrap_or(false);
+                        let label = if already {
+                            format!("✓  {name}")
+                        } else {
+                            format!("＋  {name}")
+                        };
+                        if ui
+                            .button(RichText::new(label).color(if already {
+                                ACCENT
+                            } else {
+                                TEXT
+                            }))
+                            .clicked()
+                        {
+                            if let Some(pl) =
+                                self.library.playlists.iter_mut().find(|p| &p.name == name)
+                            {
+                                pl.push_key(key.clone());
+                            }
+                            added = true;
+                        }
+                    }
+                    ui.add_space(10.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if added {
+                        self.save_state();
+                        self.toast = Some((
+                            format!("Added '{}' to playlist", truncate(&track_title, 30.0)),
+                            std::time::Instant::now(),
+                        ));
+                        close = true;
+                    }
+                    if close || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.online_add_menu = None;
+                        self.add_menu_track = None;
+                    }
+                });
+            });
+        ctx.request_repaint();
+    }
+
     fn liked_page(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("Liked Songs").size(26.0).strong().color(TEXT));
         ui.add_space(4.0);
@@ -1998,7 +3258,13 @@ impl PlayerApp {
             .filter(|t| self.favorites.contains(&t.id))
             .cloned()
             .collect();
-        let count = liked.len();
+        // Liked online tracks: rendered as rows that re-stream on click.
+        let liked_online: Vec<crate::youtube::OnlineTrack> = self
+            .online_liked
+            .iter()
+            .filter_map(|id| self.online_tracks.get(&format!("yt:{id}")).cloned())
+            .collect();
+        let count = liked.len() + liked_online.len();
         ui.label(
             RichText::new(format!(
                 "{count} liked track{}",
@@ -2008,16 +3274,58 @@ impl PlayerApp {
         );
         ui.add_space(12.0);
 
-        if liked.is_empty() {
+        if liked.is_empty() && liked_online.is_empty() {
             ui.label(
                 RichText::new("Songs you like with the ♡ button will show up here")
                     .color(TEXT_FAINT),
             );
             return;
         }
+        // Online liked rows first (click to stream).
+        for online in &liked_online {
+            let is_current = self
+                .online_now_playing
+                .as_ref()
+                .map(|t| t.id == online.id)
+                .unwrap_or(false);
+            let loading = self.yt_loading.contains(&online.id);
+            match online_result_row(
+                ui,
+                online,
+                is_current,
+                loading,
+                false,
+                self.online_track_saved(&online.id, &online.title),
+                true,
+            ) {
+                OnlineRowAction::Play => {
+                    self.play_online_track(
+                        online.id.clone(),
+                        online.title.clone(),
+                        online.channel.clone(),
+                        online.duration_secs,
+                    );
+                }
+                OnlineRowAction::ToggleLike => {
+                    self.online_liked.remove(&online.id);
+                    self.save_state();
+                }
+                OnlineRowAction::AddToPlaylist => {
+                    let key = format!("yt:{}", online.id);
+                    self.add_menu_track = Some((key, online.title.clone()));
+                }
+                _ => {}
+            }
+            ui.add_space(2.0);
+        }
+        // Liked Songs uses the EXACT same header columns as All Tracks /
+        // Sources — FORMAT included — so DURATION sits above 3:50.
+        track_table_header(ui, true);
+        ui.add_space(4.0);
         let favorites = self.favorites.clone();
-        for track in &liked {
-            match track_row(ui, track, self.current_track_id == Some(track.id), &favorites) {
+        for (i, track) in liked.iter().enumerate() {
+            // Liked Songs: no Delete — unliking is done via the heart.
+            match track_row(ui, i + 1, track, self.current_track_id == Some(track.id), &favorites, false) {
                 RowAction::Play(id) => self.play_track(id),
                 RowAction::ToggleFavorite(id) => {
                     if self.favorites.contains(&id) {
@@ -2027,7 +3335,18 @@ impl PlayerApp {
                     }
                     self.save_state();
                 }
-                RowAction::Remove(id) => self.remove_track(id),
+                RowAction::AddToPlaylist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        self.add_menu_track = Some((t.stable_key(), t.title.clone()));
+                    }
+                }
+                RowAction::Remove(id) => {
+                    // Open the delete confirmation (with the full track) —
+                    // removal only happens after the user confirms.
+                    if let Some(track) = self.library.track(id).cloned() {
+                        self.confirm_delete_track = Some(track);
+                    }
+                }
                 RowAction::None => {}
             }
             ui.add_space(2.0);
@@ -2092,6 +3411,19 @@ impl PlayerApp {
                         }
                         self.save_state();
                     }
+                    SourceTrackAction::Delete(id) => {
+                        // Open the delete confirmation (file removed only
+                        // after the user confirms).
+                        if let Some(track) = self.library.track(id).cloned() {
+                            self.confirm_delete_track = Some(track);
+                        }
+                    }
+                    SourceTrackAction::AddToPlaylist(id) => {
+                        if let Some(t) = self.library.track(id) {
+                            self.add_menu_track =
+                                Some((t.stable_key(), t.title.clone()));
+                        }
+                    }
                 }
             }
             match action {
@@ -2114,10 +3446,15 @@ enum SourceRowAction {
 }
 
 /// Outcome of clicking inside a source's expanded track list.
+#[derive(PartialEq)]
 enum SourceTrackAction {
     None,
     Play(u32),
     ToggleFavorite(u32),
+    /// Open the delete confirmation for this track.
+    Delete(u32),
+    /// Open the add-to-playlist menu for this track.
+    AddToPlaylist(u32),
 }
 
 /// Indented list of a source's tracks; clicking a track plays it and the
@@ -2136,84 +3473,214 @@ fn source_track_list(
         );
         return SourceTrackAction::None;
     }
+    track_table_header(ui, true);
     let mut action = SourceTrackAction::None;
-    for track in tracks {
-        let height = 34.0;
-        let indent = 70.0;
-        let width = ui.available_width() - indent;
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-        let hovered = response.hovered();
-        if hovered {
-            ui.painter().add(Shape::rect_filled(
-                rect,
-                egui::CornerRadius::same(4),
-                CARD_HOVER,
-            ));
-        }
+    for (i, track) in tracks.iter().enumerate() {
+        let height = 40.0;
+        let total_w = ui.available_width() - RIGHT_PAD;
+        let col_title = col_title_w(total_w);
         let is_current = current_track_id == Some(track.id);
-        let name_x = rect.left() + 8.0;
-        // Disjoint right-side columns: duration pinned to the far edge
-        // (~44px), heart 24px wide to its left with a 12px gap, and the
-        // artist column truncated short of the heart so nothing overlaps.
-        let duration_center_x = rect.right() - 16.0;
-        let heart_center_x = rect.right() - 72.0;
-        let artist_right_x = rect.right() - 96.0;
-        ui.painter().text(
-            Pos2::new(name_x, rect.center().y),
-            Align2::LEFT_CENTER,
-            truncate(
-                &track.title,
-                (artist_right_x - name_x - 120.0).max(40.0) / 7.0,
-            ),
-            FontId::proportional(13.5),
-            if is_current { ACCENT } else { TEXT },
-        );
-        ui.painter().text(
-            Pos2::new(artist_right_x, rect.center().y),
-            Align2::RIGHT_CENTER,
-            truncate(&track.artist, 120.0 / 6.0),
-            FontId::proportional(12.0),
-            TEXT_MUTED,
-        );
-        // Heart toggle: Spotify green when liked, gray otherwise.
         let is_fav = favorites.contains(&track.id);
-        let heart_center = Pos2::new(heart_center_x, rect.center().y);
-        let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(24.0));
-        let heart_resp = ui
-            .interact(heart_rect, Id::new("src-heart").with(track.id), Sense::click())
-            .on_hover_text(if is_fav { "Remove from Liked Songs" } else { "Add to Liked Songs" });
-        ui.painter().text(
-            heart_center,
-            Align2::CENTER_CENTER,
-            if is_fav { "♥" } else { "♡" },
-            FontId::proportional(15.0),
-            if is_fav {
-                ACCENT
-            } else if heart_resp.hovered() || hovered {
-                Color32::from_rgb(136, 136, 136) // #888888
-            } else {
-                TEXT_FAINT
+        let mut out = SourceTrackAction::None;
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(total_w, height),
+            Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                // # (indented under the parent source row)
+                fixed_cell(ui, COL_NUM, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(COL_NUM);
+                    ui.label(
+                        RichText::new(format!("{}", i + 1))
+                            .monospace()
+                            .color(if is_current { ACCENT } else { TEXT_FAINT }),
+                    );
+                });
+
+                // TITLE + artist, clickable to play.
+                fixed_cell(ui, col_title, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title_rect = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2((col_title - 8.0).max(40.0), height),
+                            Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_max_width((col_title - 8.0).max(40.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.title)
+                                            .size(13.5)
+                                            .color(if is_current { ACCENT } else { TEXT }),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&track.artist)
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.response().rect
+                            },
+                        )
+                        .inner;
+                    let play_resp = ui
+                        .interact(
+                            title_rect,
+                            Id::new("src-track-play").with(track.id),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if play_resp.clicked() {
+                        out = SourceTrackAction::Play(track.id);
+                    }
+                });
+
+                // FORMAT
+                fixed_cell(ui, COL_FORMAT, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                    let fmt = track
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("DEMO")
+                        .to_uppercase();
+                    ui.label(RichText::new(fmt).small().color(TEXT_FAINT));
+                });
+
+                // ACTIONS: heart | Delete.
+                fixed_cell(ui, COL_ACTIONS, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    let (heart_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+                    let heart_center = heart_rect.center();
+                    let heart_resp = ui
+                        .interact(
+                            heart_rect,
+                            Id::new("src-heart").with(track.id),
+                            Sense::click(),
+                        )
+                        .on_hover_text(if is_fav {
+                            "Remove from Liked Songs"
+                        } else {
+                            "Add to Liked Songs"
+                        });
+                    if heart_resp.hovered() {
+                        ui.painter().add(Shape::circle_filled(
+                            heart_center,
+                            16.0,
+                            Color32::from_rgb(58, 58, 58),
+                        ));
+                    }
+                    ui.painter().text(
+                        heart_center,
+                        Align2::CENTER_CENTER,
+                        if is_fav { "♥" } else { "♡" },
+                        FontId::proportional(18.0),
+                        if is_fav {
+                            ACCENT
+                        } else if heart_resp.hovered() || rect_contains_pointer(ui, ui.min_rect()) {
+                            Color32::from_rgb(136, 136, 136)
+                        } else {
+                            TEXT_FAINT
+                        },
+                    );
+                    if heart_resp.clicked() {
+                        out = SourceTrackAction::ToggleFavorite(track.id);
+                    }
+
+                    // + add-to-playlist (32x28)
+                    let (plus_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+                    let plus_center = plus_rect.center();
+                    let plus_resp = ui
+                        .interact(
+                            plus_rect,
+                            Id::new("src-add").with(track.id),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Add to playlist");
+                    if plus_resp.hovered() {
+                        ui.painter().add(Shape::circle_filled(
+                            plus_center,
+                            16.0,
+                            Color32::from_rgb(58, 58, 58),
+                        ));
+                    }
+                    let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
+                    let arm = 6.0;
+                    ui.painter().add(Shape::rect_filled(
+                        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+                        egui::CornerRadius::same(1),
+                        plus_color,
+                    ));
+                    ui.painter().add(Shape::rect_filled(
+                        Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+                        egui::CornerRadius::same(1),
+                        plus_color,
+                    ));
+                    if plus_resp.clicked() {
+                        out = SourceTrackAction::AddToPlaylist(track.id);
+                    }
+
+                    let (del_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(56.0, 24.0), Sense::click());
+                    let del_resp = ui
+                        .interact(
+                            del_rect,
+                            Id::new("src-delete").with(track.id),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Delete track (removes file from disk)");
+                    let del_bg = if del_resp.hovered() {
+                        Color32::from_rgb(120, 40, 42)
+                    } else {
+                        Color32::from_rgb(64, 34, 36)
+                    };
+                    ui.painter().add(Shape::rect_filled(
+                        del_rect,
+                        egui::CornerRadius::same(12),
+                        del_bg,
+                    ));
+                    ui.painter().text(
+                        del_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Delete",
+                        FontId::proportional(11.5),
+                        if del_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(230, 130, 130)
+                        },
+                    );
+                    if del_resp.clicked() {
+                        out = SourceTrackAction::Delete(track.id);
+                    }
+                });
+
+                // DURATION right-aligned (exact right edge, matches header).
+                fixed_cell(ui, COL_DURATION, height, Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.painter().text(
+                        Pos2::new(ui.max_rect().right(), ui.max_rect().center().y),
+                        Align2::RIGHT_CENTER,
+                        track.duration_label(),
+                        FontId::proportional(12.0),
+                        TEXT_MUTED,
+                    );
+                });
             },
         );
-        if heart_resp.clicked() {
-            action = SourceTrackAction::ToggleFavorite(track.id);
-            continue;
-        }
-        ui.painter().text(
-            Pos2::new(duration_center_x, rect.center().y),
-            Align2::RIGHT_CENTER,
-            track.duration_label(),
-            FontId::proportional(12.0),
-            TEXT_FAINT,
-        );
-        if response.clicked() {
-            action = SourceTrackAction::Play(track.id);
+        if out != SourceTrackAction::None {
+            action = out;
         }
     }
     action
 }
 
-/// Rounded "+ Add Music Folder" pill button.
 fn add_folder_button(ui: &mut Ui) -> bool {
     let label = "＋  Add Music Folder";
     let font = FontId::proportional(14.0);
@@ -2243,6 +3710,82 @@ fn add_folder_button(ui: &mut Ui) -> bool {
 
 const ACCENT_HOVER_BTN: Color32 = Color32::from_rgb(30, 215, 96); // #1ED760
 
+// --- Track-table column widths (shared by header + every row so columns
+// align to the exact pixel across All Tracks / Liked Songs / Search /
+// Sources) ---
+pub const COL_NUM: f32 = 36.0;
+pub const COL_FORMAT: f32 = 68.0;
+pub const COL_ACTIONS: f32 = 160.0;
+pub const COL_DURATION: f32 = 64.0;
+
+/// Right padding between the DURATION column and the window edge/scrollbar.
+pub const RIGHT_PAD: f32 = 24.0;
+
+/// Title column width for a given total row width.
+fn col_title_w(total_w: f32) -> f32 {
+    (total_w - COL_NUM - COL_FORMAT - COL_ACTIONS - COL_DURATION - RIGHT_PAD).max(140.0)
+}
+
+/// A fixed-size cell: the inner closure gets exactly `width` x `height` of
+/// space (no shrink-to-fit) laid out with `layout`. This is the backbone of
+/// the aligned track tables — without the explicit min/max size the cell
+/// would collapse to its text width and stagger every following column.
+fn fixed_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    layout: egui::Layout,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    // Allocate the exact rect first, then render inside it: the cell can
+    // never shrink horizontally (under-filled columns stay put) or stretch
+    // vertically (rows keep their intended height).
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    child_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add_contents(&mut child_ui);
+}
+
+/// Track-table header row: `#  TITLE  FORMAT  [actions]  DURATION`.
+fn track_table_header(ui: &mut Ui, show_format: bool) {
+    let total_w = ui.available_width() - RIGHT_PAD;
+    let col_title = col_title_w(total_w);
+    let header_h = 24.0;
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, header_h),
+        Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            // Zero outer spacing: column x-positions match rows exactly.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            fixed_cell(ui, COL_NUM, header_h, Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("#").small().strong().color(TEXT_FAINT));
+            });
+            fixed_cell(ui, col_title, header_h, Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("TITLE").small().strong().color(TEXT_FAINT));
+            });
+            if show_format {
+                fixed_cell(ui, COL_FORMAT, header_h, Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("FORMAT").small().strong().color(TEXT_FAINT));
+                });
+            }
+            // Empty spacer over the actions column.
+            fixed_cell(ui, COL_ACTIONS, header_h, Layout::left_to_right(egui::Align::Center), |_| {});
+            fixed_cell(ui, COL_DURATION, header_h, Layout::right_to_left(egui::Align::Center), |ui| {
+                // Paint at the cell's exact right edge so header and value
+                // align to the pixel regardless of label padding quirks.
+                ui.painter().text(
+                    Pos2::new(ui.max_rect().right(), ui.max_rect().center().y),
+                    Align2::RIGHT_CENTER,
+                    "DURATION",
+                    FontId::proportional(12.0),
+                    TEXT_FAINT,
+                );
+            });
+        },
+    );
+    ui.add_space(2.0);
+}
+
 // ---------------------------------------------------------------------------
 // Cards & rows
 // ---------------------------------------------------------------------------
@@ -2252,150 +3795,646 @@ enum RowAction {
     Play(u32),
     ToggleFavorite(u32),
     Remove(u32),
+    /// Open the add-to-playlist menu for this track.
+    AddToPlaylist(u32),
 }
 
 /// 2-column quick-pick card with a 56x56 badge and hover play button.
-fn home_card(ui: &mut Ui, track: &Track, width: f32, is_current: bool) -> Option<u32> {
-    let height = 64.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+fn home_card(
+    ui: &mut Ui,
+    index: usize,
+    track: &Track,
+    _width: f32,
+    is_current: bool,
+    favorites: &std::collections::HashSet<u32>,
+) -> Option<u32> {
+    let row_h = 44.0;
+    let inner_w = ui.available_width();
+    let actions_w = 176.0;
+    let right_pad = 8.0;
+    // One exact row rect for the full card width, split mathematically:
+    // left info area + right action area (anchored to the right edge).
+    let (full_rect, response) = ui.allocate_exact_size(
+        egui::vec2(inner_w, row_h),
+        egui::Sense::hover(),
+    );
     let hovered = response.hovered();
+    // Card background painted first (behind the widgets).
     ui.painter().add(Shape::rect_filled(
-        rect,
+        full_rect,
         egui::CornerRadius::same(6),
         if hovered { CARD_HOVER } else { CARD_BG },
     ));
-    let badge = Rect::from_min_size(rect.left_top() + Vec2::new(4.0, 4.0), Vec2::splat(56.0));
-    album_badge(ui.painter(), badge, &track.title);
-    let text_x = badge.right() + 12.0;
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y - 10.0),
-        Align2::LEFT_CENTER,
-        truncate(&track.title, (rect.right() - text_x - 60.0) / 7.5),
-        FontId::proportional(15.0),
-        if is_current { ACCENT } else { TEXT },
-    );
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y + 10.0),
-        Align2::LEFT_CENTER,
-        truncate(&track.artist, (rect.right() - text_x - 60.0) / 6.5),
-        FontId::proportional(12.5),
-        TEXT_MUTED,
-    );
-    // Hover-only circular green play button.
-    if hovered {
-        let btn_center = Pos2::new(rect.right() - 26.0, rect.bottom() - 26.0);
-        ui.painter()
-            .add(Shape::circle_filled(btn_center, 18.0, ACCENT));
-        ui.painter().text(
-            Pos2::new(btn_center.x + 2.0, btn_center.y),
-            Align2::CENTER_CENTER,
-            "▶",
-            FontId::proportional(15.0),
-            Color32::from_rgb(8, 12, 8),
-        );
-    }
-    response.clicked().then(|| track.id)
-}
 
-/// Full-width track list row with a 48x48 badge, heart, and duration.
-fn track_row(
-    ui: &mut Ui,
-    track: &Track,
-    is_current: bool,
-    favorites: &std::collections::HashSet<u32>,
-) -> RowAction {
-    let height = 56.0;
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let hovered = response.hovered();
-    if hovered {
-        ui.painter()
-            .add(Shape::rect_filled(rect, egui::CornerRadius::same(6), CARD_HOVER));
-    }
-    let badge = Rect::from_min_size(
-        Pos2::new(rect.left() + 8.0, rect.center().y - 24.0),
-        Vec2::splat(48.0),
+    let right_w = actions_w + right_pad;
+    let left_rect = Rect::from_min_max(
+        full_rect.min,
+        Pos2::new(full_rect.right() - right_w, full_rect.bottom()),
     );
-    album_badge(ui.painter(), badge, &track.title);
-
-    let text_x = badge.right() + 14.0;
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y - 10.0),
-        Align2::LEFT_CENTER,
-        truncate(&track.title, (rect.right() - text_x - 170.0).max(40.0) / 7.5),
-        FontId::proportional(15.0),
-        if is_current { ACCENT } else { TEXT },
-    );
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y + 10.0),
-        Align2::LEFT_CENTER,
-        truncate(
-            &format!("{} • {}", track.artist, track.album),
-            (rect.right() - text_x - 170.0).max(40.0) / 6.0,
-        ),
-        FontId::proportional(12.5),
-        TEXT_MUTED,
+    let right_rect = Rect::from_min_max(
+        Pos2::new(full_rect.right() - right_w, full_rect.top()),
+        Pos2::new(full_rect.right() - right_pad / 2.0, full_rect.bottom()),
     );
 
-    // Duration.
-    ui.painter().text(
-        Pos2::new(rect.right() - 16.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        track.duration_label(),
-        FontId::proportional(13.0),
-        TEXT_MUTED,
-    );
-    // Heart toggle.
+    let mut result: Option<u32> = None;
     let is_fav = favorites.contains(&track.id);
-    let heart_center = Pos2::new(rect.right() - 64.0, rect.center().y);
-    let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(28.0));
-    let heart_resp = ui.interact(
-        heart_rect,
-        Id::new("heart").with(track.id),
-        Sense::click(),
+
+    // --- Left rect: # + badge + truncated title/artist, clickable. ---
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(egui::Align::Center)),
     );
-    ui.painter().text(
+    child.spacing_mut().item_spacing.x = 8.0;
+    // Info text layout (its rect no longer drives the play hitbox).
+    {
+        child.label(
+            RichText::new(format!("{index}"))
+                .monospace()
+                .color(if is_current { ACCENT } else { TEXT_FAINT }),
+        );
+        // 32x32 badge allocated explicitly (advances the cursor), then a
+        // 10px gap before the text so nothing overlaps.
+        let (badge_rect, _) =
+            child.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+        album_badge(child.painter(), badge_rect, &track.title);
+        child.add_space(10.0);
+        child
+            .allocate_ui_with_layout(
+                egui::vec2((left_rect.width() - COL_NUM - 54.0).max(40.0), row_h),
+                Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_max_width((left_rect.width() - COL_NUM - 54.0).max(40.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&track.title)
+                                .size(14.0)
+                                .color(if is_current { ACCENT } else { TEXT }),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&track.artist)
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                    ui.response().rect
+                },
+            )
+            .inner
+    };
+    // Play click strictly on left_rect — never reaches the ♥/+ /Delete
+    // column in right_rect.
+    let play_resp = child
+        .interact(left_rect, Id::new("home-body").with(track.id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if play_resp.clicked() {
+        result = Some(track.id);
+    }
+
+    // --- Right rect: ♥ | + | Delete (LTR order, 8px gaps). ---
+    let mut actions = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    actions.spacing_mut().item_spacing.x = 8.0;
+
+    // ♥ (32x28)
+    let (heart_rect, _) = actions.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+    let heart_center = heart_rect.center();
+    let heart_resp = actions
+        .interact(heart_rect, Id::new("home-heart").with(track.id), Sense::click())
+        .on_hover_text(if is_fav {
+            "Remove from Liked Songs"
+        } else {
+            "Add to Liked Songs"
+        });
+    if heart_resp.hovered() {
+        actions.painter().add(Shape::circle_filled(
+            heart_center,
+            16.0,
+            Color32::from_rgb(58, 58, 58),
+        ));
+    }
+    actions.painter().text(
         heart_center,
         Align2::CENTER_CENTER,
         if is_fav { "♥" } else { "♡" },
-        FontId::proportional(17.0),
+        FontId::proportional(19.0),
         if is_fav { ACCENT } else { TEXT_MUTED },
     );
     if heart_resp.clicked() {
-        return RowAction::ToggleFavorite(track.id);
+        result = Some(u32::MAX - 1); // unlike sentinel
     }
-    // Subtle remove button, visible only on row hover.
-    if hovered {
-        let rm_center = Pos2::new(rect.right() - 104.0, rect.center().y);
-        let rm_rect = Rect::from_center_size(rm_center, Vec2::splat(26.0));
-        let rm_resp = ui
-            .interact(
-                rm_rect,
-                Id::new("track-remove").with(track.id),
-                Sense::click(),
-            )
-            .on_hover_text("Remove from library");
-        ui.painter().text(
-            rm_center,
-            Align2::CENTER_CENTER,
-            "✕",
-            FontId::proportional(14.0),
-            if rm_resp.hovered() {
-                Color32::from_rgb(235, 90, 120)
-            } else {
-                TEXT_FAINT
-            },
-        );
-        if rm_resp.clicked() {
-            return RowAction::Remove(track.id);
-        }
+
+    // + (32x28)
+    let (plus_rect, _) = actions.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+    let plus_center = plus_rect.center();
+    let plus_resp = actions
+        .interact(plus_rect, Id::new("home-add").with(track.id), Sense::click())
+        .on_hover_text("Add to playlist");
+    if plus_resp.hovered() {
+        actions.painter().add(Shape::circle_filled(
+            plus_center,
+            16.0,
+            Color32::from_rgb(58, 58, 58),
+        ));
     }
-    if response.clicked() {
-        return RowAction::Play(track.id);
+    let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
+    let arm = 6.0;
+    actions.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    actions.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    if plus_resp.clicked() {
+        result = Some(u32::MAX - 2); // add-to-playlist sentinel
     }
-    RowAction::None
+
+    // Red Delete pill (68x28 so the label never clips)
+    let (del_rect, _) = actions.allocate_exact_size(egui::vec2(68.0, 28.0), Sense::click());
+    let del_resp = actions
+        .interact(del_rect, Id::new("home-delete").with(track.id), Sense::click())
+        .on_hover_text("Delete track (removes file from disk)");
+    let del_bg = if del_resp.hovered() {
+        Color32::from_rgb(120, 40, 42)
+    } else {
+        Color32::from_rgb(64, 34, 36)
+    };
+    actions.painter().add(Shape::rect_filled(
+        del_rect,
+        egui::CornerRadius::same(14),
+        del_bg,
+    ));
+    actions.painter().text(
+        del_rect.center(),
+        Align2::CENTER_CENTER,
+        "Delete",
+        FontId::proportional(11.5),
+        if del_resp.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(230, 130, 130)
+        },
+    );
+    if del_resp.clicked() {
+        result = Some(u32::MAX); // delete sentinel
+    }
+    result
+}
+fn track_row(
+    ui: &mut Ui,
+    index: usize,
+    track: &Track,
+    is_current: bool,
+    favorites: &std::collections::HashSet<u32>,
+    show_delete: bool,
+) -> RowAction {
+    let height = 46.0;
+    let total_w = ui.available_width() - RIGHT_PAD;
+    let col_title = col_title_w(total_w);
+    let mut out = RowAction::None;
+    let is_fav = favorites.contains(&track.id);
+
+    // Hover highlight behind the whole row: computed from the cursor
+    // before the columns are laid out, painted inside the first cell.
+    let row_top = ui.cursor().min;
+    let row_rect = Rect::from_min_size(row_top, egui::vec2(total_w, height));
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, height),
+        Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            // Zero outer spacing: column x-positions match the header.
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            // # (row number)
+            fixed_cell(ui, COL_NUM, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                if hovered(row_rect, ui) {
+                    ui.painter().add(Shape::rect_filled(
+                        row_rect,
+                        egui::CornerRadius::same(4),
+                        CARD_HOVER,
+                    ));
+                }
+                ui.label(
+                    RichText::new(format!("{index}"))
+                        .monospace()
+                        .color(if is_current { ACCENT } else { TEXT_FAINT }),
+                );
+            });
+
+            // TITLE + artist, clickable to play, truncated.
+            fixed_cell(ui, col_title, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                let title_rect = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2((col_title - 8.0).max(40.0), height),
+                        Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_max_width((col_title - 8.0).max(40.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&track.title)
+                                        .size(14.0)
+                                        .color(if is_current { ACCENT } else { TEXT }),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} - {}", track.artist, track.album))
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                            ui.response().rect
+                        },
+                    )
+                    .inner;
+                let play_resp = ui
+                    .interact(title_rect, Id::new("track-body").with(track.id), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if play_resp.clicked() {
+                    out = RowAction::Play(track.id);
+                }
+            });
+
+            // FORMAT (file extension badge).
+            fixed_cell(ui, COL_FORMAT, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                let fmt = track
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("DEMO")
+                    .to_uppercase();
+                ui.label(RichText::new(fmt).small().color(TEXT_FAINT));
+            });
+
+            // ACTIONS: heart | + | Delete (left-to-right, 8px gaps).
+            fixed_cell(ui, COL_ACTIONS, height, Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // ♥ (32x28)
+                let (heart_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+                let heart_center = heart_rect.center();
+                let heart_resp = ui
+                    .interact(heart_rect, Id::new("heart").with(track.id), Sense::click())
+                    .on_hover_text(if is_fav {
+                        "Remove from Liked Songs"
+                    } else {
+                        "Add to Liked Songs"
+                    });
+                if heart_resp.hovered() {
+                    ui.painter().add(Shape::circle_filled(
+                        heart_center,
+                        16.0,
+                        Color32::from_rgb(58, 58, 58),
+                    ));
+                }
+                ui.painter().text(
+                    heart_center,
+                    Align2::CENTER_CENTER,
+                    if is_fav { "♥" } else { "♡" },
+                    FontId::proportional(19.0),
+                    if is_fav { ACCENT } else { TEXT_MUTED },
+                );
+                if heart_resp.clicked() {
+                    out = RowAction::ToggleFavorite(track.id);
+                }
+
+                // + add-to-playlist (32x28)
+                let (plus_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+                let plus_center = plus_rect.center();
+                let plus_resp = ui
+                    .interact(plus_rect, Id::new("track-add").with(track.id), Sense::click())
+                    .on_hover_text("Add to playlist");
+                if plus_resp.hovered() {
+                    ui.painter().add(Shape::circle_filled(
+                        plus_center,
+                        16.0,
+                        Color32::from_rgb(58, 58, 58),
+                    ));
+                }
+                let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
+                let arm = 6.0;
+                ui.painter().add(Shape::rect_filled(
+                    Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+                    egui::CornerRadius::same(1),
+                    plus_color,
+                ));
+                ui.painter().add(Shape::rect_filled(
+                    Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+                    egui::CornerRadius::same(1),
+                    plus_color,
+                ));
+                if plus_resp.clicked() {
+                    out = RowAction::AddToPlaylist(track.id);
+                }
+
+                // Red Delete pill (hidden on Liked Songs).
+                if show_delete && hovered(row_rect, ui) {
+                    let (del_rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 24.0), Sense::click());
+                    let del_resp = ui
+                        .interact(
+                            del_rect,
+                            Id::new("track-delete").with(track.id),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Delete track (removes file from disk)");
+                    let del_bg = if del_resp.hovered() {
+                        Color32::from_rgb(120, 40, 42)
+                    } else {
+                        Color32::from_rgb(64, 34, 36)
+                    };
+                    ui.painter().add(Shape::rect_filled(
+                        del_rect,
+                        egui::CornerRadius::same(12),
+                        del_bg,
+                    ));
+                    ui.painter().text(
+                        del_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Delete",
+                        FontId::proportional(11.5),
+                        if del_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(230, 130, 130)
+                        },
+                    );
+                    if del_resp.clicked() {
+                        out = RowAction::Remove(track.id);
+                    }
+                }
+            });
+
+            // DURATION — painted at the exact right edge, aligned with the
+            // header above.
+            fixed_cell(ui, COL_DURATION, height, Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.painter().text(
+                    Pos2::new(ui.max_rect().right(), ui.max_rect().center().y),
+                    Align2::RIGHT_CENTER,
+                    track.duration_label(),
+                    FontId::proportional(12.0),
+                    TEXT_MUTED,
+                );
+            });
+        },
+    );
+    out
+}
+/// Outcome of clicking an online result row's buttons.
+#[derive(PartialEq)]
+enum OnlineRowAction {
+    None,
+    Play,
+    Save,
+    /// Toggle the like state of this online track.
+    ToggleLike,
+    /// Open the add-to-playlist menu for this online track.
+    AddToPlaylist,
 }
 
+/// Full-width online result row: badge, title, channel, duration, and
+/// Like / Add / Save / Play buttons on the right.
+fn online_result_row(
+    ui: &mut Ui,
+    track: &crate::youtube::OnlineTrack,
+    is_current: bool,
+    loading: bool,
+    downloading: bool,
+    saved: bool,
+    liked: bool,
+) -> OnlineRowAction {
+    let row_h = 48.0;
+    let inner_w = ui.available_width();
+    let actions_w = 295.0;
+    let right_pad = 4.0;
+    // One exact row rect for the full row width, split mathematically:
+    // left info area + right action area (anchored to the right edge).
+    let (full_rect, response) = ui.allocate_exact_size(
+        egui::vec2(inner_w, row_h),
+        egui::Sense::hover(),
+    );
+    let hovered = response.hovered();
+    ui.painter().add(Shape::rect_filled(
+        full_rect,
+        egui::CornerRadius::same(6),
+        if hovered { CARD_HOVER } else { CARD_BG },
+    ));
+
+    let right_w = actions_w + right_pad;
+    let left_rect = Rect::from_min_max(
+        full_rect.min,
+        Pos2::new(full_rect.right() - right_w, full_rect.bottom()),
+    );
+    let right_rect = Rect::from_min_max(
+        Pos2::new(full_rect.right() - right_w, full_rect.top()),
+        Pos2::new(full_rect.right() - right_pad / 2.0, full_rect.bottom()),
+    );
+
+    let mut action = OnlineRowAction::None;
+
+    // --- Left rect: YT + badge + truncated title/artist, clickable. ---
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 8.0;
+    let inner_rect = {
+        // 32x32 badge allocated explicitly (advances the cursor), then a
+        // 10px gap, then the text column — strictly right of the badge.
+        let (badge_rect, _) =
+            child.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+        album_badge(child.painter(), badge_rect, &track.title);
+        child.add_space(10.0);
+        child
+            .allocate_ui_with_layout(
+                egui::vec2((left_rect.width() - 42.0).max(40.0), row_h),
+                Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_max_width((left_rect.width() - 42.0).max(40.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&track.title)
+                                .size(14.0)
+                                .color(if is_current { ACCENT } else { TEXT }),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} • {}",
+                                track.channel,
+                                crate::youtube::format_online_duration(track.duration_secs)
+                            ))
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                    ui.response().rect
+                },
+            )
+            .inner
+    };
+    let body_resp = child
+        .interact(inner_rect, Id::new("yt-row-body").with(&track.id), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if body_resp.clicked() && !loading {
+        action = OnlineRowAction::Play;
+    }
+
+    // --- Right rect: ♥ | + | Play | Save (LTR order, 8px gaps). ---
+    let mut actions = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    actions.spacing_mut().item_spacing.x = 8.0;
+
+    // ♥ (32x28)
+    let (heart_rect, _) = actions.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+    let heart_center = heart_rect.center();
+    let heart_resp = actions
+        .interact(heart_rect, Id::new("yt-like").with(&track.id), Sense::click())
+        .on_hover_text(if liked {
+            "Remove from Liked Songs"
+        } else {
+            "Add to Liked Songs"
+        });
+    if heart_resp.hovered() {
+        actions.painter().add(Shape::circle_filled(
+            heart_center,
+            16.0,
+            Color32::from_rgb(58, 58, 58),
+        ));
+    }
+    actions.painter().text(
+        heart_center,
+        Align2::CENTER_CENTER,
+        if liked { "♥" } else { "♡" },
+        FontId::proportional(19.0),
+        if liked { ACCENT } else { TEXT_MUTED },
+    );
+    if heart_resp.clicked() {
+        action = OnlineRowAction::ToggleLike;
+    }
+
+    // + (32x28)
+    let (plus_rect, _) = actions.allocate_exact_size(egui::vec2(32.0, 28.0), Sense::click());
+    let plus_center = plus_rect.center();
+    let plus_resp = actions
+        .interact(plus_rect, Id::new("yt-add").with(&track.id), Sense::click())
+        .on_hover_text("Add to playlist");
+    if plus_resp.hovered() {
+        actions.painter().add(Shape::circle_filled(
+            plus_center,
+            16.0,
+            Color32::from_rgb(58, 58, 58),
+        ));
+    }
+    let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
+    let arm = 6.0;
+    actions.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    actions.painter().add(Shape::rect_filled(
+        Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+        egui::CornerRadius::same(1),
+        plus_color,
+    ));
+    if plus_resp.clicked() {
+        action = OnlineRowAction::AddToPlaylist;
+    }
+
+    // Green Play pill (56x28)
+    let (play_rect, _) = actions.allocate_exact_size(egui::vec2(56.0, 28.0), Sense::click());
+    let play_resp = actions
+        .interact(play_rect, Id::new("yt-play").with(&track.id), Sense::click())
+        .on_hover_text("Stream this track now");
+    let (play_bg, play_fg) = if loading {
+        (CARD_BG, TEXT_FAINT)
+    } else if play_resp.hovered() {
+        (ACCENT_HOVER_BTN, Color32::BLACK)
+    } else {
+        (ACCENT, Color32::BLACK)
+    };
+    actions.painter().add(Shape::rect_filled(
+        play_rect,
+        egui::CornerRadius::same(14),
+        play_bg,
+    ));
+    actions.painter().text(
+        play_rect.center(),
+        Align2::CENTER_CENTER,
+        if loading { "…" } else { "▶  Play" },
+        FontId::proportional(12.5),
+        play_fg,
+    );
+    if play_resp.clicked() && !loading {
+        action = OnlineRowAction::Play;
+    }
+
+    // Save (64x28) or Saved badge
+    let (save_rect, _) = actions.allocate_exact_size(egui::vec2(64.0, 28.0), Sense::click());
+    if saved {
+        actions.painter().add(Shape::rect_filled(
+            save_rect,
+            egui::CornerRadius::same(14),
+            Color32::from_rgb(30, 42, 34),
+        ));
+        actions.painter().text(
+            save_rect.center(),
+            Align2::CENTER_CENTER,
+            "Saved",
+            FontId::proportional(12.5),
+            ACCENT,
+        );
+    } else {
+        let save_resp = actions
+            .interact(save_rect, Id::new("yt-save").with(&track.id), Sense::click())
+            .on_hover_text("Save MP3/M4A locally");
+        let (save_bg, save_fg) = if downloading {
+            (CARD_BG, TEXT_FAINT)
+        } else if save_resp.hovered() {
+            (Color32::from_rgb(44, 44, 44), TEXT)
+        } else {
+            (Color32::from_rgb(30, 30, 30), TEXT_MUTED)
+        };
+        actions.painter().add(Shape::rect_filled(
+            save_rect,
+            egui::CornerRadius::same(14),
+            save_bg,
+        ));
+        actions.painter().text(
+            save_rect.center(),
+            Align2::CENTER_CENTER,
+            if downloading { "Saving…" } else { "⬇  Save" },
+            FontId::proportional(12.5),
+            save_fg,
+        );
+        if save_resp.clicked() && !downloading {
+            action = OnlineRowAction::Save;
+        }
+    }
+    action
+}
 /// Sidebar library card with a pixel-exact inline delete button. Returns
 /// `true` when the row itself is clicked; sets `delete_requested` when the
 /// × is clicked.
@@ -2512,9 +4551,12 @@ fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist, delete_requested: &mu
 enum PlaylistCardAction {
     None,
     PlayTrack(Track),
-    RemoveTrack(Track),
+    /// Remove this playlist key (works for local and online tracks).
+    RemoveTrack(String),
     DeletePlaylist,
     AddTrack,
+    /// Start inline renaming of this playlist.
+    Rename,
     /// Play the whole playlist from its first track.
     PlayPlaylist,
 }
@@ -2525,7 +4567,7 @@ enum PlaylistCardAction {
 fn playlist_grid_card(
     ui: &mut Ui,
     playlist: &Playlist,
-    tracks: &[Track],
+    tracks: &[(String, Track)],
     current_track_id: Option<u32>,
     width: f32,
     action: &mut PlaylistCardAction,
@@ -2543,15 +4585,64 @@ fn playlist_grid_card(
     album_badge(ui.painter(), badge, &playlist.name);
     // Title/count column stops short of the corner delete button.
     let del_btn_center = Pos2::new(rect.right() - 26.0, rect.top() + 26.0);
-    ui.painter().text(
-        Pos2::new(badge.right() + 12.0, badge.center().y - 12.0),
-        Align2::LEFT_CENTER,
-        truncate(&playlist.name, (del_btn_center.x - 18.0 - badge.right() - 12.0) / 8.0),
+    // Clickable title: click (or the ✎ icon) starts inline renaming.
+    let title_galley = ui.painter().layout(
+        truncate(&playlist.name, (del_btn_center.x - 18.0 - badge.right() - 12.0 - 24.0) / 8.0),
         FontId::proportional(16.0),
         TEXT,
+        f32::INFINITY,
     );
+    let title_pos = Pos2::new(badge.right() + 12.0, badge.center().y - 12.0);
+    let title_rect = Rect::from_min_size(
+        title_pos,
+        Vec2::new(title_galley.size().x + 8.0, title_galley.size().y),
+    );
+    ui.painter().galley(title_pos, title_galley, TEXT);
+    let title_resp = ui
+        .interact(title_rect, Id::new("pl-title").with(&playlist.name), Sense::click())
+        .on_hover_text("Rename playlist");
+    if title_resp.hovered() {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+        ui.painter().add(Shape::rect_filled(
+            title_rect,
+            egui::CornerRadius::same(3),
+            Color32::from_rgb(60, 60, 60),
+        ));
+    }
+    // Compact dark "Rename" pill to the right of the title (egui's default
+    // font has no ✎ glyph — it renders as a missing-glyph box).
+    let rename_rect = Rect::from_min_size(
+        Pos2::new(title_rect.right() + 10.0, badge.center().y - 14.0),
+        egui::vec2(64.0, 24.0),
+    );
+    let rename_resp = ui
+        .interact(rename_rect, Id::new("pl-rename").with(&playlist.name), Sense::click())
+        .on_hover_text("Rename playlist");
+    let rename_bg = if rename_resp.hovered() {
+        Color32::from_rgb(51, 51, 51)
+    } else {
+        Color32::from_rgb(36, 36, 36)
+    };
+    ui.painter().add(Shape::rect_filled(
+        rename_rect,
+        egui::CornerRadius::same(12),
+        rename_bg,
+    ));
     ui.painter().text(
-        Pos2::new(badge.right() + 12.0, badge.center().y + 12.0),
+        rename_rect.center(),
+        Align2::CENTER_CENTER,
+        "Rename",
+        FontId::proportional(11.5),
+        if rename_resp.hovered() { TEXT } else { TEXT_MUTED },
+    );
+    if title_resp.clicked() || rename_resp.clicked() {
+        *action = PlaylistCardAction::Rename;
+        return;
+    }
+    // Subtitle sits 8px clear below the title/Rename line so the button
+    // never crowds or overlaps it.
+    ui.painter().text(
+        Pos2::new(badge.right() + 12.0, badge.center().y + 18.0),
         Align2::LEFT_CENTER,
         format!("Playlist • {} tracks", playlist.track_keys.len()),
         FontId::proportional(12.5),
@@ -2580,11 +4671,17 @@ fn playlist_grid_card(
     let mut y = badge.bottom() + 12.0;
     let row_x = rect.left() + 14.0;
     let row_w = rect.right() - 14.0 - row_x;
-    for track in tracks {
+    for (track_key, track) in tracks {
         let track_rect = Rect::from_min_size(Pos2::new(row_x, y), Vec2::new(row_w, track_row_h));
+        // Non-overlapping split: left region plays, rightmost 36px is
+        // exclusively the × remove button's hitbox.
+        let left_rect = Rect::from_min_size(
+            Pos2::new(row_x, y),
+            Vec2::new(row_w - 40.0, track_row_h),
+        );
         let row_resp = ui
             .interact(
-                Rect::from_min_size(Pos2::new(row_x, y), Vec2::new(row_w - 26.0, track_row_h)),
+                left_rect,
                 Id::new("pl-track-row").with(&playlist.name).with(track.id),
                 Sense::click(),
             )
@@ -2618,27 +4715,28 @@ fn playlist_grid_card(
         if row_resp.clicked() {
             *action = PlaylistCardAction::PlayTrack(track.clone());
         }
-        // Subtle per-track remove ×, visible on row hover.
-        if row_resp.hovered() {
-            let rm_center = Pos2::new(track_rect.right() - 14.0, track_rect.center().y);
-            let rm_rect = Rect::from_center_size(rm_center, Vec2::splat(22.0));
-            let rm_resp = ui
-                .interact(
-                    rm_rect,
-                    Id::new("pl-track-remove").with(&playlist.name).with(track.id),
-                    Sense::click(),
-                )
-                .on_hover_text("Remove from playlist");
-            let rm_color = if rm_resp.hovered() {
-                Color32::from_rgb(235, 90, 120)
-            } else {
-                TEXT_FAINT
-            };
-            paint_x(ui, rm_center, 4.5, rm_color);
-            if rm_resp.clicked() {
-                *action = PlaylistCardAction::RemoveTrack(track.clone());
-                return;
-            }
+        // Per-track remove × in the rightmost 36px — a separate click
+        // region completely outside the play hitbox.
+        let rm_center = Pos2::new(track_rect.right() - 18.0, track_rect.center().y);
+        let rm_rect = Rect::from_center_size(rm_center, Vec2::new(36.0, track_row_h));
+        let rm_resp = ui
+            .interact(
+                rm_rect,
+                Id::new("pl-track-remove").with(&playlist.name).with(track.id),
+                Sense::click(),
+            )
+            .on_hover_text("Remove from playlist");
+        let rm_color = if rm_resp.hovered() {
+            Color32::from_rgb(235, 90, 120)
+        } else if row_resp.hovered() {
+            TEXT
+        } else {
+            TEXT_FAINT
+        };
+        paint_x(ui, rm_center, 4.5, rm_color);
+        if rm_resp.clicked() {
+            *action = PlaylistCardAction::RemoveTrack(track_key.clone());
+            return;
         }
         y += track_row_h;
     }
@@ -2932,6 +5030,12 @@ fn paint_x(ui: &Ui, center: Pos2, arm: f32, color: Color32) {
         ],
         Stroke::new(2.0_f32, color),
     );
+}
+
+/// Whether the pointer currently sits inside `rect` — closure-friendly
+/// shorthand for row hover highlights.
+fn hovered(rect: Rect, ui: &Ui) -> bool {
+    ui.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)))
 }
 
 /// Whether the pointer currently sits inside `rect` (for hand-painted cards
