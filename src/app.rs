@@ -983,8 +983,8 @@ impl PlayerApp {
             self.online_results_for = cache_key;
             self.online_error = None;
             self.yt_search_in_flight = false;
-            // Cached results arrive too: keep the top 3 matches' URLs warm.
-            for track in pages[0].iter().take(3) {
+            // Cached results arrive too: keep the top match's URL warm.
+            for track in pages[0].iter().take(1) {
                 self.spawn_stream_url_prefetch(track.id.clone());
             }
             return;
@@ -1032,9 +1032,11 @@ impl PlayerApp {
                             std::time::Instant::now(),
                         ),
                     );
-                    // Top-3 prefetch: works for stale queries too (the
-                    // results land in the shared URL cache either way).
-                    for track in tracks.iter().take(3) {
+                    // Top-hit prefetch: works for stale queries too (the
+                    // result lands in the shared URL cache either way).
+                    // Only 1 concurrent prefetch: cuts CPU/disk contention
+                    // and gets result #1 playable sooner.
+                    for track in tracks.iter().take(1) {
                         self.spawn_stream_url_prefetch(track.id.clone());
                     }
                     if q != query {
@@ -3240,8 +3242,17 @@ impl eframe::App for PlayerApp {
         }
 
         // Keep the UI repainting while audio plays so the seek bar moves.
+        // Throttled instead of every-frame: 1 FPS when the window is
+        // minimized (still wakes track-end auto-advance), 4 FPS otherwise
+        // for the seek bar and elapsed-time label. Input events repaint
+        // immediately regardless.
         if self.player.transport == Transport::Playing {
-            ctx.request_repaint();
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            if minimized {
+                ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
         }
         // Repaint while yt-dlp work is in flight so results appear promptly.
         if !self.yt_loading.is_empty() || !self.yt_downloading.is_empty() {
