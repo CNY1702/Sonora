@@ -982,28 +982,370 @@ pub fn innertube_radio(video_id: &str) -> Result<Vec<OnlineTrack>, String> {
 /// resolves the direct stream URL; the download itself is parallel ranged
 /// HTTP into the %TEMP% cache. A previously-learned URL is tried first so
 /// replays skip yt-dlp entirely. Returns (audio bytes, effective URL).
-pub fn fetch_stream_audio(
-    cmd: &CommandTemplate,
+/// A resolved direct stream URL together with the User-Agent header
+/// `yt-dlp` signed/selected for it (falling back to `DESKTOP_STREAM_UA`
+/// when `yt-dlp` does not report a per-format User-Agent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub user_agent: String,
+}
+
+/// One video's stream ready for rodio: decoder over the shared growable
+/// buffer plus the abort handle that unblocks its pending reads on track
+/// switch. Built from `PrefetchCache::resolve` + `open_stream_url_pub`.
+pub struct PreparedStream {
+    /// Decoder over the shared growable buffer (format already probed).
+    pub decoder: rodio::Decoder<crate::audio::StreamCursor>,
+    /// Handle that unblocks the decoder's pending reads on track switch.
+    pub abort: crate::audio::StreamAbortHandle,
+    /// The stream URL that actually worked (cache it for replays).
+    pub url: String,
+    /// The User-Agent header that matched the resolved stream.
+    pub user_agent: String,
+}
+
+/// Public wrapper for the streaming-GET opener used by the play path:
+/// resolve via `PrefetchCache`, then call this. Blocks until the initial
+/// bytes are buffered; the rest of the track keeps streaming in the
+/// background on the same open HTTP response.
+pub fn open_stream_url_pub(
     video_id: &str,
-    cached_url: Option<String>,
-) -> Result<(Vec<u8>, Option<String>), String> {
-    // yt-dlp signs URLs for a desktop web client; a browser UA matches.
-    const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
-    // Attempt 1: a cached URL that worked before (replay path).
-    if let Some(url) = &cached_url {
-        match download_url_to_cache_ua(video_id, url, DESKTOP_UA) {
-            Ok(bytes) => return Ok((bytes, Some(url.clone()))),
-            Err(err) => {
-                // URL expired/403: invalidate by falling through to a
-                // fresh yt-dlp resolution.
-                eprintln!("stream: cached URL failed ({err}); re-resolving via yt-dlp");
-            }
+    url: &str,
+    user_agent: &str,
+) -> Result<OpenedStream, String> {
+    let ua = if user_agent.trim().is_empty() {
+        DESKTOP_STREAM_UA
+    } else {
+        user_agent
+    };
+    open_stream_url(video_id, url, ua)
+}
+
+/// User-Agent for direct googlevideo fetches: yt-dlp signs URLs for a
+/// desktop web client, so a browser UA matches.
+/// User-Agent for direct googlevideo fetches: a full Chrome UA matching
+/// yt-dlp's web extractor — the CDN validates the UA family against the
+/// client that signed the URL, and a bare UA can draw 403s.
+const DESKTOP_STREAM_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+/// One video's stream ready for rodio: decoder built over the shared
+/// buffer plus its abort handle.
+pub struct OpenedStream {
+    pub decoder: rodio::Decoder<crate::audio::StreamCursor>,
+    pub abort: crate::audio::StreamAbortHandle,
+}
+
+/// Open `url` for progressive playback. googlevideo URLs fetch in 1 MB
+/// `&range=`-chunked GETs (the CDN throttles open-ended GETs to ~27 KB/s
+/// while the query-param form runs at ~2.4 MB/s); other hosts use ONE
+/// streaming GET pumped into the shared buffer in 64 KB chunks. Either way
+/// `open_stream_url` waits only for the first `STREAM_INITIAL_BYTES`
+/// (32 KB) so symphonia can probe the format and rodio can start, while
+/// the background thread keeps filling the buffer. A fully-cached file
+/// short-circuits with no network at all.
+fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<OpenedStream, String> {
+    use std::io::Read as _;
+
+    let buffer = std::sync::Arc::new(crate::audio::StreamBuffer::new());
+
+    // Replay from the complete on-disk cache when we already have the full
+    // file: push it all, finish, and hand the decoder an ordinary cursor.
+    let cache_path = cached_audio_path(video_id, url);
+    if let Ok(meta) = std::fs::metadata(&cache_path) {
+        if meta.len() > 0 {
+            let bytes = std::fs::read(&cache_path)
+                .map_err(|e| format!("cache read failed: {e}"))?;
+            buffer.push(bytes);
+            buffer.finish();
+            let total = buffer.final_len().unwrap_or(0) as u64;
+            let decoder = decoder_over(buffer.clone(), Some(total))?;
+            return Ok(OpenedStream {
+                decoder,
+                abort: crate::audio::StreamAbortHandle::new(buffer),
+            });
         }
     }
-    // Attempt 2: yt-dlp resolves a fresh signed URL, then ranged HTTP.
-    let url = resolve_stream_url(cmd, video_id)?;
-    let bytes = download_url_to_cache_ua(video_id, &url, DESKTOP_UA)?;
-    Ok((bytes, Some(url)))
+
+    // googlevideo URLs are fetched in 1 MB `&range=` chunks (open-ended
+    // GETs on the CDN are throttled to ~27 KB/s; the query-param form runs
+    // at ~2.4 MB/s). Other hosts use ONE open-ended GET with the body
+    // pumped straight into the buffer.
+    let agent = stream_agent(user_agent);
+    if is_googlevideo_url(url) {
+        return open_stream_url_chunked(video_id, url, &agent, buffer, cache_path);
+    }
+
+    let response = call_get_with_403_backoff(&agent, url)?;
+    let total = response.body().content_length();
+    let (_, body) = response.into_parts();
+    let mut reader = body.into_reader();
+
+    // Initial chunk: the first 32 KB off the open connection — enough for
+    // the format probe plus a few seconds of audio.
+    let mut initial = Vec::with_capacity(crate::audio::STREAM_INITIAL_BYTES);
+    // 64 KB reads: lets Decoder::new parse past a progressive MP4's `moov`
+    // atom (and its video frames) in fewer read wakeups.
+    let mut chunk = vec![0u8; 64 * 1024];
+    while initial.len() < crate::audio::STREAM_INITIAL_BYTES {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("stream read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        initial.extend_from_slice(&chunk[..n]);
+    }
+    if initial.is_empty() {
+        return Err("stream was empty".to_owned());
+    }
+    let received = initial.len() as u64;
+    buffer.push(initial);
+
+    // Pump the rest from the same open response: 64 KB reads into the
+    // shared buffer (each push notifies the condvar, waking the decoder).
+    // A per-read timeout bounds a stalled connection, and an abort (track
+    // switch) stops the pump and drops the connection early.
+    let buffer_for_pump = buffer.clone();
+    let cache_path_for_pump = cache_path.clone();
+    std::thread::spawn(move || {
+        let mut received = received;
+        let mut complete = false;
+        loop {
+            if buffer_for_pump.is_aborted() {
+                break;
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    complete = true;
+                    break;
+                }
+                Ok(n) => {
+                    received += n as u64;
+                    buffer_for_pump.push(chunk[..n].to_vec());
+                    if total.is_some_and(|t| received >= t) {
+                        complete = true;
+                        break;
+                    }
+                }
+                Err(_) => break, // stall/transport error: decoder stalls too
+            }
+        }
+        buffer_for_pump.finish();
+        // Persist only a fully-received, non-aborted stream.
+        if complete && !buffer_for_pump.is_aborted() {
+            if let Err(e) = std::fs::write(&cache_path_for_pump, buffer_for_pump.snapshot()) {
+                eprintln!("stream: cache write failed: {e}");
+            }
+        }
+    });
+
+    let decoder = decoder_over(buffer.clone(), total)?;
+    Ok(OpenedStream {
+        decoder,
+        abort: crate::audio::StreamAbortHandle::new(buffer),
+    })
+}
+
+/// googlevideo-specific open: fetch the initial probe bytes, then pump the
+/// rest in 1 MB `&range=`-chunked GETs on a background thread. `clen` in
+/// the URL query caps the final chunk and gives exact EOF; a short chunk
+/// (0 bytes or fewer than requested) also ends the stream cleanly.
+fn open_stream_url_chunked(
+    _video_id: &str,
+    url: &str,
+    agent: &ureq::Agent,
+    buffer: std::sync::Arc<crate::audio::StreamBuffer>,
+    cache_path: std::path::PathBuf,
+) -> Result<OpenedStream, String> {
+    use std::io::Read as _;
+
+    let total = url_clen(url);
+
+    // Initial fetch: first 1 MB chunk for the format probe plus enough
+    // audio that M4A headers and `moov` metadata buffer cleanly.
+    let first_end = GOOGLEVIDEO_CHUNK.min(total.unwrap_or(GOOGLEVIDEO_CHUNK)).saturating_sub(1);
+    let mut initial = Vec::new();
+    let first_url = url_with_range(url, 0, first_end);
+    call_get_with_403_backoff(agent, &first_url)?
+        .body_mut()
+        .as_reader()
+        .read_to_end(&mut initial)
+        .map_err(|e| format!("stream read failed: {e}"))?;
+    if initial.is_empty() {
+        return Err("stream was empty".to_owned());
+    }
+    let received = initial.len() as u64;
+    buffer.push(initial);
+
+    // Pump the rest: one bounded GET per 1 MB chunk, pushing into the
+    // shared buffer as data arrives (each push wakes the decoder).
+    let buffer_for_pump = buffer.clone();
+    let url = url.to_owned();
+    let agent = agent.clone();
+    std::thread::spawn(move || {
+        let mut offset = received;
+        let mut complete = false;
+        loop {
+            if buffer_for_pump.is_aborted() {
+                break;
+            }
+            // If clen is known, stop when it's all received.
+            if let Some(t) = total {
+                if offset >= t {
+                    complete = true;
+                    break;
+                }
+            }
+            let end = offset + GOOGLEVIDEO_CHUNK - 1;
+            let end = total.map(|t| end.min(t - 1)).unwrap_or(end);
+            let chunk_url = url_with_range(&url, offset, end);
+            let want = (end - offset + 1) as usize;
+            let mut chunk_ok = None;
+            for attempt in 0..3 {
+                if buffer_for_pump.is_aborted() {
+                    break;
+                }
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                if let Ok(mut res) = agent.get(&chunk_url).call() {
+                    let mut body = Vec::with_capacity(want);
+                    if let Ok(n) = res.body_mut().as_reader().read_to_end(&mut body) {
+                        chunk_ok = Some((n, body));
+                        break;
+                    }
+                }
+            }
+            match chunk_ok {
+                // EOF only when clen is known (we've hit `t`); with
+                // unknown clen, a short/empty chunk is the end.
+                Some((0, _)) => {
+                    if total.is_some() {
+                        complete = offset >= total.unwrap();
+                    }
+                    break;
+                }
+                Some((n, body)) => {
+                    buffer_for_pump.push(body);
+                    offset += n as u64;
+                    if total.is_some_and(|t| offset >= t) {
+                        complete = true;
+                        break;
+                    }
+                    if n < want {
+                        // Short chunk: treat as end-of-stream.
+                        complete = true;
+                        break;
+                    }
+                }
+                None => break, // retries exhausted: decoder stalls too
+            }
+        }
+        buffer_for_pump.finish();
+        // Persist only a fully-received, non-aborted stream.
+        if complete
+            && !buffer_for_pump.is_aborted()
+            && total.is_none_or(|t| offset >= t)
+        {
+            if let Err(e) = std::fs::write(&cache_path, buffer_for_pump.snapshot()) {
+                eprintln!("stream: cache write failed: {e}");
+            }
+        }
+    });
+
+    let decoder = decoder_over(buffer.clone(), total)?;
+    Ok(OpenedStream {
+        decoder,
+        abort: crate::audio::StreamAbortHandle::new(buffer),
+    })
+}
+
+/// Perform an initial stream GET, retrying briefly on HTTP 403 because
+/// YouTube's CDN occasionally rejects freshly-signed URLs for a moment.
+fn call_get_with_403_backoff(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let delays_ms = [400u64, 800];
+    for (attempt, delay) in std::iter::once(0).chain(delays_ms.iter().copied()).enumerate() {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        match agent.get(url).call() {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::StatusCode(403)) if attempt < delays_ms.len() => continue,
+            Err(ureq::Error::StatusCode(code)) => {
+                return Err(format!("stream fetch failed: HTTP {code}"));
+            }
+            Err(e) => return Err(format!("stream fetch failed: {e}")),
+        }
+    }
+    unreachable!()
+}
+
+/// Size of each `&range=`-chunked GET for googlevideo streams: plain
+/// open-ended GETs on YouTube's CDN are throttled to ~27 KB/s, whereas a
+/// bounded `&range=` query URL downloads at ~2.4 MB/s.
+const GOOGLEVIDEO_CHUNK: u64 = 1_048_576;
+
+/// Append `range={start}-{end}` to a googlevideo URL as a query parameter
+/// (NOT the HTTP `Range:` header — YouTube's CDN honors the query form at
+/// full speed and throttles header-form requests). Uses `&range=` when the
+/// URL already has a query string, `?range=` when it doesn't.
+fn url_with_range(url: &str, start: u64, end: u64) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}range={start}-{end}")
+}
+
+/// Extract the total stream size from a googlevideo URL's `clen=<bytes>`
+/// query parameter, if present. Caps chunked fetches and marks exact EOF.
+fn url_clen(url: &str) -> Option<u64> {
+    let query = url.split('?').nth(1)?;
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        if parts.next() == Some("clen") {
+            return parts.next()?.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// True when this URL points at YouTube's CDN and should use the chunked
+/// `&range=` fetch strategy.
+fn is_googlevideo_url(url: &str) -> bool {
+    url.contains("googlevideo.com")
+}
+
+/// Build the rodio decoder over a shared stream buffer. With a known total
+/// length symphonia sees a normal seekable file; without one it still
+/// plays (just no seek/duration). On success the buffer's probe guard is
+/// disarmed — `Decoder::new` was able to identify and set up the format.
+fn decoder_over(
+    buffer: std::sync::Arc<crate::audio::StreamBuffer>,
+    total: Option<u64>,
+) -> Result<rodio::Decoder<crate::audio::StreamCursor>, String> {
+    let len = total.unwrap_or(u64::MAX);
+    let cursor = crate::audio::StreamCursor::new(buffer.clone(), len);
+    let mut builder = rodio::Decoder::builder().with_data(cursor);
+    match total {
+        // Known length: a fully seekable file.
+        Some(total) => builder = builder.with_byte_len(total),
+        // Unknown length: mark non-seekable so symphonia never attempts an
+        // end-of-stream seek (which would hit the u64::MAX sentinel).
+        None => builder = builder.with_seekable(false),
+    }
+    let decoder = match builder.build() {
+        Ok(d) => d,
+        Err(e) => {
+            buffer.abort();
+            return Err(format!("cannot decode online stream: {e}"));
+        }
+    };
+    // Format identified: reads during playback are normal consumption, not
+    // probing, so the probe-size limit no longer applies.
+    buffer.finish_probe();
+    Ok(decoder)
 }
 
 /// yt-dlp fallback for when the InnerTube HTTP request fails: prefer the
@@ -1091,50 +1433,74 @@ fn convert_print_lines(text: &str) -> String {
 
 /// Extra yt-dlp flags that steer YouTube to non-web player clients so the
 /// "Sign in to confirm you're not a bot" gate doesn't trigger on plain
-/// stream extraction. Applied to every stream/download call.
-/// Primary yt-dlp player-client args: cookie-free clients that don't
-/// trigger the web "Sign in to confirm you're not a bot" gate.
-const CLIENT_ARGS_PRIMARY: &str = "youtube:player_client=android_vr,web";
-/// Second fallback: the plain android client — verified to bypass the bot
-/// gate when the newer client sets are gated.
+/// stream extraction. Applied to download calls.
+/// Download-path fallback: the plain android player client.
 const CLIENT_ARGS_ANDROID: &str = "youtube:player_client=android";
+/// Download-path fallback: cookie-free clients that don't trigger the web
+/// "Sign in to confirm you're not a bot" gate.
+const CLIENT_ARGS_PRIMARY: &str = "youtube:player_client=android_vr,web";
 /// Broadest format chain: prefer m4a audio, then any best-audio, then any
 /// best stream — yt-dlp always resolves something available instead of
 /// failing with "Requested format is not available".
 const FORMAT_BESTAUDIO_M4A: &str = "bestaudio[ext=m4a]/bestaudio/best";
+/// Audio-only, non-HLS chain (no `/best`, which matches muxed/HLS rows):
+/// used for the mweb fast path, whose muxed matches are HLS manifests the
+/// progressive pipeline cannot decode.
+const FORMAT_AUDIO_ONLY_NON_HLS: &str =
+    "bestaudio[ext=m4a][protocol!=m3u8_native][protocol!=m3u8]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]";
+
+/// True when a resolved URL is an HLS manifest (unplayable by the
+/// progressive pipeline): `.m3u8` files or YouTube's manifest host.
+fn is_hls_stream_url(url: &str) -> bool {
+    url.contains(".m3u8") || url.contains("manifest.googlevideo.com")
+}
 /// Fallback format: pure bestaudio/best (some clients expose no formats
 /// the strict chain can match).
 const FORMAT_BESTAUDIO: &str = "bestaudio/best";
 
-/// Locate the bundled QuickJS-NG runtime (`qjs.exe`): next to the running
-/// executable first, then the current working directory. yt-dlp uses it
-/// via `--js-runtimes` to solve YouTube's JavaScript challenges without a
-/// browser. None = not bundled (yt-dlp falls back to its JS handling).
-pub fn find_qjs_runtime() -> Option<std::path::PathBuf> {
+/// Locate the bundled Deno runtime (`deno.exe`): next to the running
+/// executable first, then the current working directory. yt-dlp uses it via
+/// `--js-runtimes` to solve YouTube's JavaScript challenges without a
+/// browser (Deno replaces the old QuickJS helper). None = not bundled.
+pub fn find_deno_runtime() -> Option<std::path::PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let candidate = dir.join("qjs.exe");
+            let candidate = dir.join("deno.exe");
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-    let cwd_candidate = std::path::PathBuf::from("qjs.exe");
-    if cwd_candidate.is_file() {
-        return Some(cwd_candidate);
+    for candidate in [
+        std::path::PathBuf::from("deno.exe"),
+        std::path::PathBuf::from("dist/Sonora/deno.exe"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deno.exe"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/Sonora/deno.exe"),
+    ] {
+        if candidate.is_file() {
+            return Some(resolve_absolute(candidate));
+        }
     }
     None
 }
 
 /// Common yt-dlp argument prefix applied to EVERY invocation: force IPv4
-/// (`-4`), and the bundled QuickJS runtime when available.
+/// (`-4`), and the bundled Deno runtime when available.
 fn common_ytdlp_args() -> Vec<String> {
     let mut args = vec!["-4".to_owned()];
-    if let Some(qjs) = find_qjs_runtime() {
+    if let Some(deno) = find_deno_runtime() {
         args.push("--js-runtimes".to_owned());
-        args.push(format!("quickjs:{}", qjs.display()));
+        args.push(format!("deno:{}", deno.display()));
     }
     args
+}
+
+/// Warm up the yt-dlp binary: run `--version` once so Windows' loader and
+/// Defender's scan cache see the (multi-MB) executable before the user's
+/// first real extraction, cutting the cold-start seconds off that first
+/// Play click. Cheap one-off call; call from a background thread.
+pub fn warm_up(cmd: &CommandTemplate) {
+    let _ = cmd.command().arg("--version").output();
 }
 
 /// Locate a `cookies.txt` file: next to the running executable, or in the
@@ -1173,33 +1539,314 @@ fn clean_stream_error(stderr_first_line: &str) -> String {
 }
 
 
-pub fn resolve_stream_url(cmd: &CommandTemplate, video_id: &str) -> Result<String, String> {
-    let url = format!("https://www.youtube.com/watch?v={video_id}");
+/// Shared registry of stream-URL prefetches keyed by video id. Every
+/// consumer (search top-hit prefetch, queue next-track prefetch, the play
+/// path itself) goes through the same map, so a URL that is currently being
+/// resolved is awaited on the condvar instead of spawning a duplicate
+/// yt-dlp.exe process.
+#[derive(Clone)]
+pub struct PrefetchCache {
+    inner: std::sync::Arc<PrefetchShared>,
+}
 
-    // Attempt list (zero browser locking):
-    // 1. NO --extractor-args: let yt-dlp's updated defaults pick their own
-    //    working client; broad format chain so a format is always available.
-    // 2. android_vr,web extractor-args with bestaudio/best (bot check or
-    //    format error fallback).
-    // 3. cookies.txt from disk, if present.
+struct PrefetchShared {
+    states: std::sync::Mutex<std::collections::HashMap<String, PrefetchState>>,
+    signal: std::sync::Condvar,
+}
+
+/// Lifecycle of one prefetch entry.
+pub enum PrefetchState {
+    /// A resolve is running; waiters block on the condvar.
+    InFlight,
+    /// Finished: the resolve outcome and the moment it landed.
+    Ready(Result<ResolvedStream, String>, std::time::Instant),
+}
+
+/// How long a Ready URL is reused before being re-resolved (YouTube signed
+/// URLs expire after ~6h; refresh at 4h to stay safe).
+const PREFETCH_FRESH: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+/// Entry cap: evict the oldest Ready entries beyond this.
+const MAX_PREFETCH_ENTRIES: usize = 128;
+
+impl PrefetchCache {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(PrefetchShared {
+                states: std::sync::Mutex::new(std::collections::HashMap::new()),
+                signal: std::sync::Condvar::new(),
+            }),
+        }
+    }
+
+    /// Spawn a background `resolve_stream_url` for `video_id` unless a
+    /// fresh Ready result is already cached or a resolve is in flight.
+    /// Repeated calls (search prefetch, queue prefetch) are free.
+    pub fn start(&self, cmd: &CommandTemplate, video_id: &str) {
+        let mut states = self.inner.states.lock().unwrap();
+        let skip = match states.get(video_id) {
+            Some(PrefetchState::Ready(Ok(_), at)) => at.elapsed() < PREFETCH_FRESH,
+            Some(PrefetchState::InFlight) => true,
+            _ => false,
+        };
+        if skip {
+            return;
+        }
+        if states.len() >= MAX_PREFETCH_ENTRIES {
+            if let Some(oldest) = states
+                .iter()
+                .min_by_key(|(_, s)| match s {
+                    PrefetchState::Ready(_, at) => *at,
+                    PrefetchState::InFlight => std::time::Instant::now(),
+                })
+                .map(|(k, _)| k.clone())
+            {
+                states.remove(&oldest);
+            }
+        }
+        self.spawn_worker(states, cmd, video_id);
+    }
+
+    /// Mark an entry InFlight and launch its worker thread. Caller holds
+    /// the states lock. `fallback` selects the resolve flavor: `false` is
+    /// the normal attempt list (mweb first), `true` skips the fast client
+    /// (used after an mweb URL failed at open/decode time).
+    fn spawn_worker_ex(
+        &self,
+        mut states: std::sync::MutexGuard<'_, std::collections::HashMap<String, PrefetchState>>,
+        cmd: &CommandTemplate,
+        video_id: &str,
+        fallback: bool,
+    ) {
+        states.insert(video_id.to_owned(), PrefetchState::InFlight);
+        let shared = self.inner.clone();
+        let cmd = cmd.clone();
+        let id = video_id.to_owned();
+        std::thread::spawn(move || {
+            let result = if fallback {
+                resolve_fallback(&cmd, &id)
+            } else {
+                resolve_stream_url(&cmd, &id)
+            };
+            let mut states = shared.states.lock().unwrap();
+            states.insert(id, PrefetchState::Ready(result, std::time::Instant::now()));
+            shared.signal.notify_all();
+        });
+    }
+
+    /// Mark an entry InFlight and launch its worker thread. Caller holds
+    /// the states lock.
+    fn spawn_worker(
+        &self,
+        states: std::sync::MutexGuard<'_, std::collections::HashMap<String, PrefetchState>>,
+        cmd: &CommandTemplate,
+        video_id: &str,
+    ) {
+        self.spawn_worker_ex(states, cmd, video_id, false);
+    }
+
+    /// Resolve `video_id`'s stream URL, reusing any in-flight prefetch:
+    /// blocks on the condvar until that worker lands its result (or
+    /// `timeout` elapses). Spawns a fresh worker when nothing is registered.
+    pub fn resolve(
+        &self,
+        cmd: &CommandTemplate,
+        video_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<ResolvedStream, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut states = self.inner.states.lock().unwrap();
+        loop {
+            enum Step {
+                Return(Result<ResolvedStream, String>),
+                Wait,
+                Spawn,
+            }
+            let step = match states.get(video_id) {
+                Some(PrefetchState::Ready(result, _)) => Step::Return(result.clone()),
+                Some(PrefetchState::InFlight) => Step::Wait,
+                None => Step::Spawn,
+            };
+            match step {
+                Step::Return(result) => return result,
+                // Hand the guard to the spawner; it re-locks nothing (the
+                // worker re-locks on its own) and we re-lock after waiting.
+                Step::Spawn => {
+                    self.spawn_worker(states, cmd, video_id);
+                    states = self.inner.states.lock().unwrap();
+                }
+                Step::Wait => {}
+            }
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now());
+            let (next, wait) = self
+                .inner
+                .signal
+                .wait_timeout(states, remaining)
+                .unwrap();
+            states = next;
+            if wait.timed_out() {
+                return Err("stream URL resolution timed out".to_owned());
+            }
+        }
+    }
+
+    /// Fresh, already-resolved stream without blocking: `None` when nothing
+    /// (or nothing fresh) is cached. Used by the play path for instant
+    /// replay before falling back to `resolve`.
+    pub fn peek_fresh(&self, video_id: &str) -> Option<ResolvedStream> {
+        let states = self.inner.states.lock().unwrap();
+        match states.get(video_id) {
+            Some(PrefetchState::Ready(Ok(stream), at)) if at.elapsed() < PREFETCH_FRESH => {
+                Some(stream.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Force a brand-new resolve for `video_id`: used when a cached/resolved
+    /// stream failed to open or decode. Waits on the condvar like `resolve`;
+    /// `timeout` bounds the wait.
+    pub fn resolve_fallback(
+        &self,
+        cmd: &CommandTemplate,
+        video_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<ResolvedStream, String> {
+        self.invalidate(video_id);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut states = self.inner.states.lock().unwrap();
+        loop {
+            enum Step {
+                Return(Result<ResolvedStream, String>),
+                Wait,
+                Spawn,
+            }
+            let step = match states.get(video_id) {
+                Some(PrefetchState::Ready(result, _)) => Step::Return(result.clone()),
+                Some(PrefetchState::InFlight) => Step::Wait,
+                None => Step::Spawn,
+            };
+            match step {
+                Step::Return(result) => return result,
+                Step::Spawn => {
+                    self.spawn_worker_ex(states, cmd, video_id, true);
+                    states = self.inner.states.lock().unwrap();
+                }
+                Step::Wait => {}
+            }
+            let remaining =
+                deadline.saturating_duration_since(std::time::Instant::now());
+            let (next, wait) = self
+                .inner
+                .signal
+                .wait_timeout(states, remaining)
+                .unwrap();
+            states = next;
+            if wait.timed_out() {
+                return Err("stream URL resolution timed out".to_owned());
+            }
+        }
+    }
+
+    /// Record a stream that just worked at play time, refreshing its
+    /// timestamp so replays take the instant path.
+    pub fn refresh(&self, video_id: &str, stream: ResolvedStream) {
+        let mut states = self.inner.states.lock().unwrap();
+        states.insert(
+            video_id.to_owned(),
+            PrefetchState::Ready(Ok(stream), std::time::Instant::now()),
+        );
+    }
+
+    /// Drop the cached entry (its URL failed at open time, so the next
+    /// resolve spawns a fresh worker).
+    pub fn invalidate(&self, video_id: &str) {
+        let mut states = self.inner.states.lock().unwrap();
+        states.remove(video_id);
+        self.inner.signal.notify_all();
+    }
+}
+
+impl Default for PrefetchCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn resolve_stream_url(cmd: &CommandTemplate, video_id: &str) -> Result<ResolvedStream, String> {
+    resolve_stream_url_ex(cmd, video_id, false)
+}
+
+/// Like `resolve_stream_url`, used for a fresh retry when an opened
+/// stream fails at open/decode time.
+pub fn resolve_fallback(cmd: &CommandTemplate, video_id: &str) -> Result<ResolvedStream, String> {
+    resolve_stream_url_ex(cmd, video_id, true)
+}
+
+/// Parse one `--print "%(http_headers.User-Agent)s\t%(url)s"` output line.
+/// Falls back to `DESKTOP_STREAM_UA` when yt-dlp prints `NA` or empty UA.
+fn parse_resolved_stream_line(line: &str) -> Option<ResolvedStream> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (user_agent, url) = match trimmed.split_once('\t') {
+        Some((raw_ua, raw_url)) => {
+            let ua = raw_ua.trim();
+            let resolved_ua = if ua.is_empty() || ua.eq_ignore_ascii_case("NA") {
+                DESKTOP_STREAM_UA.to_owned()
+            } else {
+                ua.to_owned()
+            };
+            (resolved_ua, raw_url.trim().to_owned())
+        }
+        None => (DESKTOP_STREAM_UA.to_owned(), trimmed.to_owned()),
+    };
+    if url.is_empty() {
+        return None;
+    }
+    Some(ResolvedStream { url, user_agent })
+}
+
+/// Resolve a video's direct stream URL via yt-dlp using Deno
+/// (`--js-runtimes deno:<path>`). Never uses `player_client=mweb`
+/// (which returns HTTP 403 without a PO token).
+/// Attempt list:
+/// 1. `player_client=visionos` + Deno + `FORMAT_AUDIO_ONLY_NON_HLS`
+///    (bypasses the `tv_samsung` ad-lock HTTP 403).
+/// 2. Default clients + Deno + `FORMAT_AUDIO_ONLY_NON_HLS` (runs only
+///    when attempt 1 fails or resolves an HLS manifest).
+/// 3. Same as 2 with `cookies.txt` from disk, if present.
+/// 4. Fallback `FORMAT_BESTAUDIO_M4A` (still rejecting HLS manifests).
+fn resolve_stream_url_ex(
+    cmd: &CommandTemplate,
+    video_id: &str,
+    _skip_fast_client: bool,
+) -> Result<ResolvedStream, String> {
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
     let mut attempts: Vec<Vec<String>> = Vec::new();
-    let build_attempt = |fmt: &str,
-                         extractor: Option<&str>,
-                         cookies: Option<&std::path::PathBuf>|
+    let build_attempt = |cookies: Option<&std::path::PathBuf>,
+                          fmt: &str,
+                          extractor_args: Option<&str>|
      -> Vec<String> {
-        let mut args = common_ytdlp_args();
+        let mut args = vec!["-4".to_owned()];
+        if let Some(deno) = find_deno_runtime() {
+            args.push("--js-runtimes".to_owned());
+            args.push(format!("deno:{}", deno.display()));
+        }
+        if let Some(args_str) = extractor_args {
+            args.push("--extractor-args".to_owned());
+            args.push(args_str.to_owned());
+        }
         args.extend([
             "-f".to_owned(),
             fmt.to_owned(),
             "--no-playlist".to_owned(),
             "--no-warnings".to_owned(),
             "--quiet".to_owned(),
-            "-g".to_owned(),
+            "--print".to_owned(),
+            "%(http_headers.User-Agent)s\t%(url)s".to_owned(),
         ]);
-        if let Some(extractor) = extractor {
-            args.push("--extractor-args".to_owned());
-            args.push(extractor.to_owned());
-        }
         if let Some(path) = cookies {
             args.push("--cookies".to_owned());
             args.push(path.display().to_string());
@@ -1207,16 +1854,19 @@ pub fn resolve_stream_url(cmd: &CommandTemplate, video_id: &str) -> Result<Strin
         args.push(url.clone());
         args
     };
-    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, None, None));
-    attempts.push(build_attempt(FORMAT_BESTAUDIO, Some(CLIENT_ARGS_PRIMARY), None));
-    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, Some(CLIENT_ARGS_ANDROID), None));
-    if let Some(cookies_path) = find_cookies_file() {
-        attempts.push(build_attempt(
-            FORMAT_BESTAUDIO_M4A,
-            Some(CLIENT_ARGS_ANDROID),
-            Some(&cookies_path),
-        ));
+    // Primary: visionos client — direct progressive audio URLs, no ad-lock
+    // 403. Its per-format User-Agent is propagated to the ureq fetcher.
+    attempts.push(build_attempt(
+        None,
+        FORMAT_AUDIO_ONLY_NON_HLS,
+        Some("youtube:player_client=visionos"),
+    ));
+    attempts.push(build_attempt(None, FORMAT_AUDIO_ONLY_NON_HLS, None));
+    let cookies_path = find_cookies_file();
+    if let Some(ref cookies) = cookies_path {
+        attempts.push(build_attempt(Some(cookies), FORMAT_AUDIO_ONLY_NON_HLS, None));
     }
+    attempts.push(build_attempt(cookies_path.as_ref(), FORMAT_BESTAUDIO_M4A, None));
 
     let mut last_err = String::from("unknown yt-dlp error");
     for args in &attempts {
@@ -1231,26 +1881,31 @@ pub fn resolve_stream_url(cmd: &CommandTemplate, video_id: &str) -> Result<Strin
             let stderr = String::from_utf8_lossy(&output.stderr);
             let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
             last_err = clean_stream_error(first_line);
-            // Bot gate or transient failure: automatically try the next
-            // attempt (alternate client / cookies file) instead of
-            // surfacing the error to the UI.
             continue;
         }
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if stdout.is_empty() {
+        let Some(resolved) = stdout.lines().last().and_then(parse_resolved_stream_line) else {
             last_err = "yt-dlp returned no stream URL".to_owned();
             continue;
+        };
+        // HLS manifests can't be played by the progressive pipeline: reject
+        // them here so the next attempt runs instead of failing at open time.
+        if is_hls_stream_url(&resolved.url) {
+            last_err = "resolved stream is an HLS manifest".to_owned();
+            continue;
         }
-        // `-g` may print multiple URLs (video+audio); the audio stream is
-        // the last line for `bestaudio` fallback chains.
-        return Ok(stdout.lines().last().unwrap_or("").to_owned());
+        return Ok(resolved);
     }
     Err(last_err)
 }
 
-/// HTTP agent for direct googlevideo downloads: NativeTls, no global
-/// timeout (a full song can take minutes on slow links; range requests
-/// keep individual reads bounded instead).
+/// HTTP agent for direct googlevideo downloads. IPv4-only, matching
+/// `yt-dlp -4`: the resolver filters every hostname (initial host AND any
+/// 302 CDN redirect hop) to V4 addresses before `TcpStream::connect`,
+/// so the socket's IP family always matches the IP YouTube signed the URL
+/// for and a 403 can't come from a v6/v4 mismatch. NativeTls plus a bounded
+/// per-read timeout (a stalled connection errors out instead of hanging
+/// forever; a slow-but-flowing stream is unaffected).
 fn stream_agent(user_agent: &str) -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(
@@ -1259,7 +1914,9 @@ fn stream_agent(user_agent: &str) -> ureq::Agent {
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
+        .ip_family(ureq::config::IpFamily::Ipv4Only)
         .user_agent(user_agent)
+        .timeout_per_read(Some(std::time::Duration::from_secs(15)))
         .build()
         .into()
 }
@@ -1280,94 +1937,6 @@ fn cached_audio_path(video_id: &str, url: &str) -> std::path::PathBuf {
         "m4a"
     };
     stream_cache_dir().join(format!("{video_id}.{ext}"))
-}
-
-/// Download a video's audio into the on-disk stream cache via ranged HTTP
-/// requests and return the complete byte buffer for rodio decoding.
-/// Blocking read — background thread only.
-/// `download_url_to_cache` with an explicit User-Agent: InnerTube stream
-/// URLs 403 unless fetched with the User-Agent of the client that produced
-/// them. Cached files short-circuit before the UA matters.
-pub fn download_url_to_cache_ua(
-    video_id: &str,
-    url: &str,
-    user_agent: &str,
-) -> Result<Vec<u8>, String> {
-    let path = cached_audio_path(video_id, url);
-    // Reuse a fully cached file (kept across restarts in %TEMP%).
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 0 {
-            return std::fs::read(&path).map_err(|e| format!("cache read failed: {e}"));
-        }
-    }
-    let bytes = parallel_range_download(url, user_agent)?;
-    std::fs::write(&path, &bytes).map_err(|e| format!("cache write failed: {e}"))?;
-    Ok(bytes)
-}
-
-/// Parallel ranged HTTP download: probe the total size, split it into
-/// `CONNECTIONS` chunks, fetch them concurrently, stitch the pieces in
-/// order. googlevideo throttles each connection to roughly realtime, so
-/// 4 concurrent ranges finish a song in ~0.5s where one stream takes 40s+.
-/// Any failing chunk fails the whole download (no partial cache pollution).
-fn parallel_range_download(url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    const CONNECTIONS: u64 = 4;
-    let agent = stream_agent(user_agent);
-    // Probe: total size from `content-range: bytes 0-0/NNN`.
-    let probe = agent
-        .get(url)
-        .header("Range", "bytes=0-0")
-        .call()
-        .map_err(|e| {
-            // Surface HTTP status codes (ureq wraps them in its error type)
-            // so callers can detect 403-expired URLs and re-resolve.
-            match e {
-                ureq::Error::StatusCode(code) => {
-                    format!("stream probe failed: HTTP {code}")
-                }
-                _ => format!("stream probe failed: {e}"),
-            }
-        })?;
-    let total: u64 = probe
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit('/').next())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .ok_or("stream probe: no content-range")?;
-    if total == 0 {
-        return Err("stream was empty".to_owned());
-    }
-    let chunk = total.div_ceil(CONNECTIONS);
-    let mut handles = Vec::new();
-    for i in 0..CONNECTIONS {
-        let start = i * chunk;
-        let end = ((i + 1) * chunk).saturating_sub(1).min(total - 1);
-        if start > end {
-            break;
-        }
-        let agent = agent.clone();
-        let url = url.to_owned();
-        handles.push(std::thread::spawn(move || -> Result<Vec<u8>, String> {
-            let mut body = Vec::with_capacity((end - start + 1) as usize);
-            agent
-                .get(&url)
-                .header("Range", &format!("bytes={start}-{end}"))
-                .call()
-                .map_err(|e| format!("range fetch failed: {e}"))?
-                .body_mut()
-                .as_reader()
-                .read_to_end(&mut body)
-                .map_err(|e| format!("range read failed: {e}"))?;
-            Ok(body)
-        }));
-    }
-    let mut bytes = Vec::with_capacity(total as usize);
-    for handle in handles {
-        bytes.extend_from_slice(&handle.join().map_err(|_| "range worker panicked")??);
-    }
-    Ok(bytes)
 }
 
 /// Format seconds as `m:ss` (or `h:mm:ss` for long videos).
@@ -1473,6 +2042,119 @@ not json
         assert_eq!(format_online_duration(0), "0:00");
         assert_eq!(format_online_duration(213), "3:33");
         assert_eq!(format_online_duration(3725), "1:02:05");
+    }
+
+    #[test]
+    fn range_url_builder_uses_correct_separator() {
+        // googlevideo URLs always carry a query string: &range= appends.
+        let base = "https://rr3---sn-abc.googlevideo.com/videoplayback?ip=1.2.3.4&clen=5242880";
+        assert_eq!(
+            url_with_range(base, 0, 1_048_575),
+            format!("{base}&range=0-1048575")
+        );
+        // A hypothetical query-less URL gets ?range= instead of &range=.
+        let bare = "https://example.com/audio.m4a";
+        assert_eq!(url_with_range(bare, 4096, 8191), format!("{bare}?range=4096-8191"));
+    }
+
+    #[test]
+    fn clen_parses_and_caps_chunks() {
+        let url = "https://rr3---sn-abc.googlevideo.com/videoplayback?ip=1.2.3.4&clen=5242880&mime=audio%2Fmp4";
+        assert_eq!(url_clen(url), Some(5_242_880));
+        assert_eq!(url_clen("https://example.com/audio.m4a"), None);
+        assert_eq!(url_clen("https://example.com/audio?rate=120"), None);
+        // Malformed clen is ignored rather than poisoning the stream.
+        assert_eq!(url_clen("https://example.com/audio?clen=abc"), None);
+        // Chunk ends never pass the clen cap.
+        let total = url_clen(url).unwrap();
+        let end = (1_048_576 + GOOGLEVIDEO_CHUNK - 1).min(total - 1);
+        assert_eq!(end, GOOGLEVIDEO_CHUNK * 2 - 1);
+        let last_end = (4 * GOOGLEVIDEO_CHUNK + GOOGLEVIDEO_CHUNK - 1).min(total - 1);
+        assert_eq!(last_end, total - 1, "final chunk is clen-truncated");
+    }
+
+    #[test]
+    fn googlevideo_detection() {
+        assert!(is_googlevideo_url(
+            "https://rr3---sn-abc.googlevideo.com/videoplayback?clen=1"
+        ));
+        assert!(!is_googlevideo_url("https://example.com/audio.m4a"));
+        assert_eq!(GOOGLEVIDEO_CHUNK, 1_048_576);
+    }
+
+    #[test]
+    fn hls_manifest_urls_are_rejected() {
+        assert!(is_hls_stream_url(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/playlist.m3u8"
+        ));
+        assert!(is_hls_stream_url(
+            "https://rr3---sn-abc.googlevideo.com/videoplayback/id/abc/itag/91.m3u8?clen=1"
+        ));
+        // Progressive audio URLs pass.
+        assert!(!is_hls_stream_url(
+            "https://rr3---sn-abc.googlevideo.com/videoplayback?id=abc&itag=140&clen=5242880"
+        ));
+        // The mweb format chain must exclude /best (no muxed matches):
+        // its last alternative is a filtered bestaudio, not bare best.
+        assert!(
+            !FORMAT_AUDIO_ONLY_NON_HLS.ends_with("/best"),
+            "no bare /best alternative"
+        );
+        assert!(FORMAT_AUDIO_ONLY_NON_HLS.contains("protocol!=m3u8"));
+    }
+
+    #[test]
+    fn parses_resolved_stream_line_with_and_without_ua() {
+        let with_ua = parse_resolved_stream_line(
+            "CustomUA/1.0\thttps://rr1---sn-abc.googlevideo.com/videoplayback?itag=140",
+        )
+        .unwrap();
+        assert_eq!(with_ua.user_agent, "CustomUA/1.0");
+        assert_eq!(
+            with_ua.url,
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140"
+        );
+
+        let na_ua = parse_resolved_stream_line(
+            "NA\thttps://rr1---sn-abc.googlevideo.com/videoplayback?itag=140",
+        )
+        .unwrap();
+        assert_eq!(na_ua.user_agent, DESKTOP_STREAM_UA);
+    }
+
+    #[test]
+    #[ignore = "requires live YouTube network access"]
+    fn verify_real_youtube_stream_decode() {
+        let (cmd, _) = locate_ytdlp().expect("yt-dlp.exe must be present");
+        for video_id in ["dQw4w9WgXcQ", "Y1xs_xPb46M"] {
+            let _ = std::fs::remove_file(stream_cache_dir().join(format!("{video_id}.m4a")));
+            let _ = std::fs::remove_file(stream_cache_dir().join(format!("{video_id}.webm")));
+            let resolved = resolve_stream_url(&cmd, video_id)
+                .unwrap_or_else(|e| panic!("resolve_stream_url({video_id}) failed: {e}"));
+            assert!(
+                !is_hls_stream_url(&resolved.url),
+                "resolved URL must not be HLS: {}",
+                resolved.url
+            );
+            let opened = open_stream_url_pub(video_id, &resolved.url, &resolved.user_agent)
+                .unwrap_or_else(|e| panic!("open_stream_url_pub({video_id}) failed: {e}"));
+            use rodio::Source as _;
+            let decoder = opened.decoder;
+            let ch = decoder.channels();
+            let sr = decoder.sample_rate();
+            let dur = decoder.total_duration();
+            let samples: Vec<f32> = decoder.take(1024).collect();
+            eprintln!(
+                "{video_id}: decoded stream: channels={ch}, sample_rate={sr}, dur={dur:?}, samples={}",
+                samples.len()
+            );
+            opened.abort.abort();
+            assert!(ch.get() > 0 && sr.get() > 0, "valid audio format for {video_id}");
+            assert!(
+                !samples.is_empty(),
+                "Symphonia decoder should yield audio samples for {video_id}"
+            );
+        }
     }
 }
 

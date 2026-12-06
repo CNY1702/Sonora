@@ -2,10 +2,268 @@
 //! graceful simulation fallback for demo tracks that have no file on disk.
 
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+
+/// Bytes handed to rodio before playback may begin: 32 KB is ~2 seconds of
+/// M4A audio — enough for symphonia's format probe (container header plus a
+/// first packet) to succeed, so playback starts on the very first network
+/// packets while the background pump keeps streaming the rest.
+pub const STREAM_INITIAL_BYTES: usize = 32 * 1024;
+
+/// How many bytes the format probe may consume before we conclude the
+/// stream is not progressively decodable (e.g. a non-streamable MP4 whose
+/// `Decoder::new` would otherwise read/hang forever). Exceeding this while
+/// still probing fails the open immediately so callers can fall back.
+/// 2 MB gives valid itag=18 muxed MP4s headroom for symphonia to reach the
+/// first AAC audio frame past the moov atom and video frames.
+pub const STREAM_PROBE_LIMIT: u64 = 16 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Growable shared stream buffer
+// ---------------------------------------------------------------------------
+
+/// State shared between the downloader thread and any reader cursors.
+#[derive(Default)]
+struct StreamBufferState {
+    /// Received bytes, in stream order.
+    data: Vec<u8>,
+    /// Set when the download finished (data is now complete) or failed.
+    finished: bool,
+}
+
+/// A growable, thread-shared byte buffer for progressive playback: the
+/// download thread appends while rodio's decode thread reads. Blocked
+/// readers wait on the condvar until more data arrives (or the buffer is
+/// aborted), so the decoder can start as soon as the first
+/// `STREAM_INITIAL_BYTES` are present.
+pub struct StreamBuffer {
+    state: Mutex<StreamBufferState>,
+    data_available: Condvar,
+    /// Set when any reader is aborted (track switch): wakes blocked readers
+    /// and makes subsequent blocking reads return EOF immediately.
+    aborted: Mutex<bool>,
+    /// True while `Decoder::new` is still probing the format (before the
+    /// first successful decode setup). The cursor tracks bytes consumed
+    /// during this window and errors once they exceed `STREAM_PROBE_LIMIT`,
+    /// so a non-streamable MP4 fails the open instead of hanging forever.
+    initial_probe_mode: AtomicBool,
+}
+
+impl StreamBuffer {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(StreamBufferState::default()),
+            data_available: Condvar::new(),
+            aborted: Mutex::new(false),
+            initial_probe_mode: AtomicBool::new(true),
+        }
+    }
+
+    /// Called once `Decoder::new` succeeded: the format is decodable, so
+    /// the probe-size guard no longer applies.
+    pub fn finish_probe(&self) {
+        self.initial_probe_mode.store(false, Ordering::SeqCst);
+    }
+
+    /// True while the format probe is still in flight.
+    fn is_probing(&self) -> bool {
+        self.initial_probe_mode.load(Ordering::SeqCst)
+    }
+
+    /// Downloader side: append the next chunk of stream data.
+    pub fn push(&self, chunk: Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        state.data.extend_from_slice(&chunk);
+        self.data_available.notify_all();
+    }
+
+    /// Downloader side: mark the buffer complete.
+    pub fn finish(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.finished = true;
+        self.data_available.notify_all();
+    }
+
+    /// Wake all blocked readers and make future reads return EOF. Called
+    /// when playback moves on so a stalled network read cannot keep a
+    /// decode chain (and its thread) blocked forever.
+    pub fn abort(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.finished = true;
+            self.data_available.notify_all();
+        }
+        *self.aborted.lock().unwrap() = true;
+    }
+
+    /// True once this buffer was aborted (track switched away).
+    pub fn is_aborted(&self) -> bool {
+        *self.aborted.lock().unwrap()
+    }
+
+    /// Wait until at least `target` bytes are available (or the buffer is
+    /// finished/aborted). Returns the currently available length; 0 when
+    /// aborted.
+    fn wait_for(&self, target: usize) -> usize {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if *self.aborted.lock().unwrap() {
+                return 0;
+            }
+            if state.data.len() >= target || state.finished {
+                return state.data.len();
+            }
+            state = self.data_available.wait(state).unwrap();
+        }
+    }
+
+    /// Total length if the download already completed.
+    pub fn final_len(&self) -> Option<usize> {
+        let state = self.state.lock().unwrap();
+        if state.finished {
+            Some(state.data.len())
+        } else {
+            None
+        }
+    }
+
+    /// Snapshot of everything received so far (used to persist a completed
+    /// stream into the on-disk cache).
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.state.lock().unwrap().data.clone()
+    }
+
+    /// Read `up_to` bytes starting at `offset`, blocking until data arrives.
+    /// Returns fewer bytes only when the stream ended. Zero means EOF.
+    fn read_at(&self, offset: usize, up_to: usize) -> Vec<u8> {
+        let available = self.wait_for(offset + 1);
+        if available == 0 || offset >= available {
+            return Vec::new();
+        }
+        let end = (offset + up_to).min(available);
+        let state = self.state.lock().unwrap();
+        state.data[offset..end].to_vec()
+    }
+}
+
+impl Default for StreamBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A `Read + Seek` view over a `StreamBuffer`, sized by the (probed) total
+/// stream length so symphonia sees a normal seekable file. Reads ahead of
+/// the buffered prefix block until the downloader catches up.
+pub struct StreamCursor {
+    buffer: Arc<StreamBuffer>,
+    /// Position of the next read.
+    pos: usize,
+    /// Total stream size in bytes.
+    len: u64,
+    /// Bytes requested from the cursor while the format probe is still
+    /// running (reset conceptually when `finish_probe` flips the flag).
+    probe_consumed: u64,
+}
+
+impl StreamCursor {
+    pub fn new(buffer: Arc<StreamBuffer>, len: u64) -> Self {
+        Self {
+            buffer,
+            pos: 0,
+            len,
+            probe_consumed: 0,
+        }
+    }
+}
+
+impl Read for StreamCursor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos as u64 >= self.len {
+            eprintln!("StreamCursor::read EOF pos={} len={}", self.pos, self.len);
+            return Ok(0);
+        }
+        // Read in bounded slices: a large decode-side buffer request still
+        // returns as soon as any byte is available.
+        let want = buf.len().min(64 * 1024);
+        let chunk = self.buffer.read_at(self.pos, want);
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        buf[..chunk.len()].copy_from_slice(&chunk);
+        self.pos += chunk.len();
+        // While the format probe is still running, cap how many bytes the
+        // decoder actually consumes: a non-streamable MP4 keeps scanning
+        // forward (and would hang "Loading stream..." forever). Only real
+        // delivered bytes count — a large request that returned little must
+        // not eat the budget. Past the limit, error out so the open fails
+        // and callers fall back immediately.
+        if self.buffer.is_probing() {
+            self.probe_consumed += chunk.len() as u64;
+            if self.probe_consumed > crate::audio::STREAM_PROBE_LIMIT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream not progressively decodable (probe exceeded limit)",
+                ));
+            }
+        }
+        Ok(chunk.len())
+    }
+}
+
+impl Seek for StreamCursor {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        // Unknown-length streams can't seek from the end: `u64::MAX as i64`
+        // wraps to -1 and silently produces a bogus target.
+        if matches!(pos, SeekFrom::End(_)) && self.len == u64::MAX {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "cannot seek from end of unknown-length stream",
+            ));
+        }
+        let base = self.pos as i64;
+        let target = match pos {
+            SeekFrom::Start(offset) => offset as i64,
+            SeekFrom::Current(delta) => base + delta,
+            SeekFrom::End(delta) => self.len as i64 + delta,
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot seek before start",
+            ));
+        }
+        self.pos = target as usize;
+        if matches!(pos, SeekFrom::Start(0)) {
+            self.probe_consumed = 0;
+        }
+        Ok(self.pos as u64)
+    }
+}
+
+/// Clonable handle to abort a `StreamBuffer` (wakes blocked readers, makes
+/// further reads return EOF). Held by the app so a track switch can always
+/// unblock a network-stalled decode thread.
+#[derive(Clone)]
+pub struct StreamAbortHandle {
+    buffer: Arc<StreamBuffer>,
+}
+
+impl StreamAbortHandle {
+    pub fn new(buffer: Arc<StreamBuffer>) -> Self {
+        Self { buffer }
+    }
+
+    pub fn abort(&self) {
+        self.buffer.abort();
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Transport {
@@ -61,6 +319,8 @@ pub struct AudioPlayer {
     pub current_path: Option<PathBuf>,
     /// True while the current track came from an online (YouTube) stream.
     pub streaming: bool,
+    /// Abort handle for the active progressive online stream.
+    stream_abort: Option<StreamAbortHandle>,
     last_tick: Option<Instant>,
 }
 
@@ -95,6 +355,7 @@ impl AudioPlayer {
             source: PlaybackSource::Demo,
             current_path: None,
             streaming: false,
+            stream_abort: None,
             last_tick: None,
         }
     }
@@ -121,8 +382,10 @@ impl AudioPlayer {
     /// Load and immediately play a file. Falls back to simulation timing if
     /// the file cannot be decoded (or no device is available).
     pub fn play_file(&mut self, path: &Path, duration: Duration) -> bool {
-        match &self.backend {
-            Backend::Live { player, .. } => {
+        // Build the decoder first so the backend borrow ends before the
+        // &mut self abort call below.
+        let live_decoder = match &self.backend {
+            Backend::Live { .. } => {
                 let file = match std::fs::File::open(path) {
                     Ok(f) => f,
                     Err(err) => {
@@ -130,38 +393,43 @@ impl AudioPlayer {
                         return false;
                     }
                 };
-                let decoder = match Decoder::new(file) {
-                    Ok(d) => d,
+                match Decoder::new(file) {
+                    Ok(d) => Some(d),
                     Err(err) => {
                         eprintln!("audio: cannot decode {}: {err}", path.display());
                         return false;
                     }
-                };
+                }
+            }
+            Backend::Simulated => None,
+        };
+        if let Some(decoder) = live_decoder {
+            self.abort_current_stream();
+            if let Some(player) = self.live_player() {
                 player.stop();
                 player.append(decoder);
                 player.set_volume(self.effective_volume());
                 player.play();
-                self.transport = Transport::Playing;
-                self.source = PlaybackSource::File(path.to_path_buf());
-                self.current_path = Some(path.to_path_buf());
-                self.streaming = false;
-                self.duration = if duration.is_zero() {
-                    Duration::from_secs(0)
-                } else {
-                    duration
-                };
-                true
             }
-            Backend::Simulated => {
-                self.sim_position = Duration::ZERO;
-                self.duration = duration;
-                self.transport = Transport::Playing;
-                self.source = PlaybackSource::File(path.to_path_buf());
-                self.current_path = Some(path.to_path_buf());
-                self.streaming = false;
-                self.last_tick = Some(Instant::now());
-                true
-            }
+            self.transport = Transport::Playing;
+            self.source = PlaybackSource::File(path.to_path_buf());
+            self.current_path = Some(path.to_path_buf());
+            self.streaming = false;
+            self.duration = if duration.is_zero() {
+                Duration::from_secs(0)
+            } else {
+                duration
+            };
+            true
+        } else {
+            self.sim_position = Duration::ZERO;
+            self.duration = duration;
+            self.transport = Transport::Playing;
+            self.source = PlaybackSource::File(path.to_path_buf());
+            self.current_path = Some(path.to_path_buf());
+            self.streaming = false;
+            self.last_tick = Some(Instant::now());
+            true
         }
     }
 
@@ -178,28 +446,26 @@ impl AudioPlayer {
         if let Some(player) = self.live_player() {
             player.stop();
         }
+        self.abort_current_stream();
     }
 
-    /// Play fully-buffered remote audio bytes (m4a/webm/opus from a YouTube
-    /// stream). Symphonia decodes them in-memory; position comes from rodio.
-    /// Returns `false` when decoding fails so the caller can show an error.
-    pub fn play_audio_bytes(&mut self, bytes: Vec<u8>, duration: Duration) -> bool {
+    /// Play a progressively-downloading online stream. The decoder was
+    /// already built over the shared `StreamBuffer` on the download thread
+    /// (format probing can block waiting for the first bytes); `abort`
+    /// unblocks the underlying reads when playback moves to another track.
+    /// `duration` is the track's known metadata duration (search/InnerTube);
+    /// it wins whenever it is valid — some demuxers (e.g. progressive
+    /// itag=18 MP4) report a truncated `total_duration()` — and the
+    /// decoder-reported value is used only when metadata is missing.
+    pub fn play_audio_stream(
+        &mut self,
+        decoder: Decoder<StreamCursor>,
+        abort: StreamAbortHandle,
+        duration: Duration,
+    ) -> bool {
         match &self.backend {
             Backend::Live { player, .. } => {
-                let cursor = std::io::Cursor::new(bytes);
-                let decoder = match Decoder::new(cursor) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        eprintln!("audio: cannot decode online stream: {err}");
-                        return false;
-                    }
-                };
-                // The decoder knows the real length of the buffered audio —
-                // prefer it over search metadata, which is often 0:00.
-                self.duration = decoder.total_duration().unwrap_or(duration);
-                if self.duration.is_zero() {
-                    self.duration = duration;
-                }
+                let reported = decoder.total_duration().unwrap_or(Duration::ZERO);
                 player.stop();
                 player.append(decoder);
                 player.set_volume(self.effective_volume());
@@ -208,10 +474,17 @@ impl AudioPlayer {
                 self.source = PlaybackSource::OnlineBytes;
                 self.current_path = None;
                 self.streaming = true;
+                self.stream_abort = Some(abort);
+                self.duration = if !duration.is_zero() {
+                    duration
+                } else {
+                    reported
+                };
                 true
             }
             Backend::Simulated => {
                 // No audio device: simulate timing so the UI still works.
+                abort.abort();
                 self.sim_position = Duration::ZERO;
                 self.duration = duration;
                 self.transport = Transport::Playing;
@@ -222,6 +495,33 @@ impl AudioPlayer {
                 true
             }
         }
+    }
+
+    /// Unblock the current online stream's pending reads. Called when
+    /// loading another track: rodio's `stop()` ends the source chain on its
+    /// decode thread, but a network-stalled `read()` would keep that thread
+    /// (and the connection) blocked forever.
+    fn abort_current_stream(&mut self) {
+        if let Some(abort) = self.stream_abort.take() {
+            abort.abort();
+        }
+    }
+
+    /// Prepare the player for a newly selected online track while its
+    /// stream is still buffering: stop the previous audio immediately,
+    /// reset elapsed time / progress to 0:00 (so the old song's timestamp
+    /// doesn't linger under the "Loading stream..." badge), and preset the
+    /// duration from the track's metadata so the seek bar shows the right
+    /// length from the first frame.
+    pub fn reset_for_pending_stream(&mut self, duration: Duration) {
+        self.abort_current_stream();
+        if let Some(player) = self.live_player() {
+            player.stop();
+        }
+        self.transport = Transport::Stopped;
+        self.sim_position = Duration::ZERO;
+        self.last_tick = None;
+        self.duration = duration;
     }
 
     pub fn play(&mut self) {
@@ -425,5 +725,109 @@ mod tests {
         player.pause();
         assert!(!player.tick(), "paused track must not auto-advance");
         assert_eq!(player.transport, Transport::Paused);
+    }
+
+    #[test]
+    fn stream_cursor_reads_progressive_chunks() {
+        let buffer = Arc::new(StreamBuffer::new());
+        let mut cursor = StreamCursor::new(buffer.clone(), 8);
+        // Downloader pushes data piecewise; reads return what's available.
+        buffer.push(vec![1, 2, 3]);
+        buffer.finish();
+        let mut out = [0u8; 8];
+        let n = cursor.read(&mut out).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(&out[..n], &[1, 2, 3]);
+        // EOF at end of the (finished, shorter) buffer.
+        assert_eq!(cursor.read(&mut out).unwrap(), 0);
+    }
+
+    #[test]
+    fn stream_cursor_seek_then_read() {
+        let buffer = Arc::new(StreamBuffer::new());
+        let data: Vec<u8> = (0u8..=15).collect();
+        buffer.push(data.clone());
+        buffer.finish();
+        let mut cursor = StreamCursor::new(buffer, 16);
+        cursor.seek(SeekFrom::Start(4)).unwrap();
+        let mut out = [0u8; 4];
+        cursor.read_exact(&mut out).unwrap();
+        assert_eq!(out, [4, 5, 6, 7]);
+        // Relative and end-relative seeks stay in bounds.
+        cursor.seek(SeekFrom::Current(-2)).unwrap();
+        assert_eq!(cursor.stream_position().unwrap(), 6);
+        cursor.seek(SeekFrom::End(-1)).unwrap();
+        let n = cursor.read(&mut out).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(out[0], 15);
+    }
+
+    #[test]
+    fn stream_abort_unblocks_waiting_reader() {
+        let buffer = Arc::new(StreamBuffer::new());
+        let abort = StreamAbortHandle::new(buffer.clone());
+        let reader = std::thread::spawn(move || {
+            let mut cursor = StreamCursor::new(buffer, 1024);
+            let mut out = [0u8; 8];
+            // Blocks (no data yet) until abort() wakes it with EOF.
+            cursor.read(&mut out).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        abort.abort();
+        assert_eq!(reader.join().unwrap(), 0, "aborted read returns EOF");
+    }
+
+    #[test]
+    fn probe_limit_counts_delivered_bytes_not_requested() {
+        let buffer = Arc::new(StreamBuffer::new());
+        // Just over the 2 MB limit in one byte's worth of slack.
+        let total = STREAM_PROBE_LIMIT + 2;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        buffer.push(data.clone());
+        buffer.finish();
+        let mut cursor = StreamCursor::new(buffer.clone(), total);
+        // Huge request buffer: with the old request-size accounting this
+        // would trip instantly; actual delivered bytes are what count.
+        let mut out = vec![0u8; 4 * 1024 * 1024];
+        let mut total_read = 0u64;
+        loop {
+            match cursor.read(&mut out) {
+                Ok(0) => break,
+                Ok(n) => total_read += n as u64,
+                Err(e) => {
+                    // Probe limit hit: only valid if we read the full 2 MB
+                    // (chunk-aligned reads trip on the read that crosses).
+                    assert!(
+                        total_read >= STREAM_PROBE_LIMIT,
+                        "abort must come after the limit, at {total_read}"
+                    );
+                    assert!(e.to_string().contains("probe exceeded limit"));
+                    return;
+                }
+            }
+        }
+        // If we never tripped, the finish_probe-less buffer must still have
+        // aborted once reads passed the limit — reaching EOF here means the
+        // limit logic failed.
+        panic!("probe limit never fired (read {total_read} bytes)");
+    }
+
+    #[test]
+    fn finish_probe_disarms_probe_limit() {
+        let buffer = Arc::new(StreamBuffer::new());
+        let data: Vec<u8> = (0..STREAM_PROBE_LIMIT + 4096).map(|i| (i % 251) as u8).collect();
+        buffer.push(data.clone());
+        buffer.finish();
+        let len = data.len() as u64;
+        let mut cursor = StreamCursor::new(buffer.clone(), len);
+        buffer.finish_probe();
+        let mut out = [0u8; 8192];
+        let mut total_read = 0u64;
+        while total_read < data.len() as u64 {
+            let n = cursor.read(&mut out).unwrap();
+            assert!(n > 0, "read must deliver data before EOF");
+            total_read += n as u64;
+        }
+        assert_eq!(total_read, data.len() as u64);
     }
 }

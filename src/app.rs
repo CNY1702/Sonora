@@ -216,9 +216,6 @@ pub struct PlayerApp {
     yt_search_tx: std::sync::mpsc::Sender<
         (String, Result<(Vec<Vec<crate::youtube::OnlineTrack>>, Option<String>), String>),
     >,
-    /// Incoming stream-resolution results: (video id, stream URL or error).
-    yt_stream_rx: std::sync::mpsc::Receiver<(String, Result<String, String>)>,
-    yt_stream_tx: std::sync::mpsc::Sender<(String, Result<String, String>)>,
     /// Incoming next-page continuation results: (token used, result).
     search_page_rx: std::sync::mpsc::Receiver<
         (String, Result<crate::youtube::SongSearchPage, String>),
@@ -226,9 +223,28 @@ pub struct PlayerApp {
     search_page_tx: std::sync::mpsc::Sender<
         (String, Result<crate::youtube::SongSearchPage, String>),
     >,
-    /// Incoming buffered online audio: (video id, title, duration, bytes).
-    yt_bytes_rx: std::sync::mpsc::Receiver<(String, String, u32, Vec<u8>)>,
-    yt_bytes_tx: std::sync::mpsc::Sender<(String, String, u32, Vec<u8>)>,
+    /// Incoming prepared online streams: (video id, title, duration, stream
+    /// or error). The decoder + abort handle arrive ready to play.
+    yt_stream_rx: std::sync::mpsc::Receiver<
+        (
+            String,
+            String,
+            u32,
+            Result<crate::youtube::PreparedStream, String>,
+        ),
+    >,
+    yt_stream_tx: std::sync::mpsc::Sender<
+        (
+            String,
+            String,
+            u32,
+            Result<crate::youtube::PreparedStream, String>,
+        ),
+    >,
+    /// Shared stream-URL prefetch registry (search top-hit, queue
+    /// next-track, and the play path all go through it — an in-flight
+    /// resolve is awaited on its condvar, never duplicated).
+    stream_prefetch: crate::youtube::PrefetchCache,
     /// Video ids currently resolving/loading (spinner state).
     yt_loading: std::collections::HashSet<String>,
     /// Incoming download outcomes: (video id, saved title, folder, outcome).
@@ -289,10 +305,6 @@ pub struct PlayerApp {
             std::time::Instant,
         ),
     >,
-    /// Pre-resolved direct audio URLs keyed by video id, with the moment
-    /// they were fetched (YouTube signed URLs expire after ~6h; refresh at
-    /// 30 minutes to stay safe).
-    stream_url_cache: std::collections::HashMap<String, (String, std::time::Instant)>,
     /// True while the current online track is resolving/downloading ("Loading
     /// stream..." badge in the bottom bar).
     stream_buffering: bool,
@@ -307,11 +319,17 @@ pub struct PlayerApp {
 
 impl Default for PlayerApp {
     fn default() -> Self {
+        // Warm up yt-dlp on a background thread right away: running
+        // `--version` once makes Windows unpack and Defender-cache the
+        // multi-MB executable while the user browses or types, so the
+        // first Play click skips the cold-start loader/AV scan delay.
+        if let Some((cmd, _)) = crate::youtube::locate_ytdlp() {
+            std::thread::spawn(move || crate::youtube::warm_up(&cmd));
+        }
         let (lyrics_tx, lyrics_rx) = std::sync::mpsc::channel();
         let (yt_search_tx, yt_search_rx) = std::sync::mpsc::channel();
         let (search_page_tx, search_page_rx) = std::sync::mpsc::channel();
         let (yt_stream_tx, yt_stream_rx) = std::sync::mpsc::channel();
-        let (yt_bytes_tx, yt_bytes_rx) = std::sync::mpsc::channel();
         let (yt_download_tx, yt_download_rx) = std::sync::mpsc::channel();
         let (yt_radio_tx, yt_radio_rx) = std::sync::mpsc::channel();
         let (thumbnail_tx, thumbnail_rx) = std::sync::mpsc::channel();
@@ -373,8 +391,6 @@ impl Default for PlayerApp {
             yt_search_tx,
             yt_stream_rx,
             yt_stream_tx,
-            yt_bytes_rx,
-            yt_bytes_tx,
             yt_loading: std::collections::HashSet::new(),
             yt_download_rx,
             yt_download_tx,
@@ -401,7 +417,7 @@ impl Default for PlayerApp {
             lyrics_fetch_key: None,
             online_now_playing: None,
             search_cache: std::collections::HashMap::new(),
-            stream_url_cache: std::collections::HashMap::new(),
+            stream_prefetch: crate::youtube::PrefetchCache::new(),
             stream_buffering: false,
         }
     }
@@ -824,6 +840,8 @@ impl PlayerApp {
                     self.player.play_simulated(duration);
                 }
             }
+            // Local tracks count as playback started too.
+            self.spawn_next_stream_prefetch();
         }
     }
 
@@ -965,6 +983,10 @@ impl PlayerApp {
             self.online_results_for = cache_key;
             self.online_error = None;
             self.yt_search_in_flight = false;
+            // Cached results arrive too: keep the top 3 matches' URLs warm.
+            for track in pages[0].iter().take(3) {
+                self.spawn_stream_url_prefetch(track.id.clone());
+            }
             return;
         }
         let Some((cmd, _)) = &self.ytdlp else {
@@ -990,10 +1012,8 @@ impl PlayerApp {
     }
 
     /// Drain finished yt-dlp searches; if the result belongs to the live
-    /// query, refresh the Online Results list. No audio pre-resolution
-    /// happens here — a track's stream URL is only resolved when the user
-    /// explicitly clicks Play (prefetching wasted bandwidth on tracks
-    /// nobody plays and delayed search completion).
+    /// query, refresh the Online Results list and prefetch the top result's
+    /// stream URL so clicking the first match starts without yt-dlp wait.
     fn poll_yt_search(&mut self) {
         let query = self.search_text.trim().to_lowercase();
         let mut completed = false;
@@ -1012,6 +1032,11 @@ impl PlayerApp {
                             std::time::Instant::now(),
                         ),
                     );
+                    // Top-3 prefetch: works for stale queries too (the
+                    // results land in the shared URL cache either way).
+                    for track in tracks.iter().take(3) {
+                        self.spawn_stream_url_prefetch(track.id.clone());
+                    }
                     if q != query {
                         continue;
                     }
@@ -1190,11 +1215,11 @@ impl PlayerApp {
     }
 
 /// Start playing an online track. The stream URL is pre-resolved by the
-    /// search prefetch when possible (cache hit = no yt-dlp wait at all);
-    /// otherwise it resolves on a background thread and playback chains
-    /// automatically when the URL arrives. The audio itself downloads over
-    /// ranged HTTP into the %TEMP% cache. The LRCLIB lyrics lookup fires
-    /// immediately, in parallel with stream resolution.
+    /// queue prefetch when possible (cache hit = no yt-dlp wait at all);
+    /// otherwise the fast yt-dlp path resolves it on a background thread and
+    /// playback chains automatically: the first ~192 KB arrive over a
+    /// bounded range request, rodio starts, and the rest streams in. The
+    /// LRCLIB lyrics lookup fires immediately, in parallel.
     fn play_online_track(&mut self, video_id: String, title: String, channel: String, duration_secs: u32) {
         if !self.suppress_queue_build {
             self.build_queue_for_current_view(true, &video_id);
@@ -1209,6 +1234,12 @@ impl PlayerApp {
         // A new stream clears any stale red error from a previous attempt.
         self.online_error = None;
         self.stream_buffering = true;
+        // Stop the previous track and zero the seek bar at once — the old
+        // song's timestamp must not linger while "Loading stream..." shows.
+        // Duration comes from metadata so the bar length is right away.
+        let meta_duration =
+            std::time::Duration::from_secs(u64::from(duration_secs));
+        self.player.reset_for_pending_stream(meta_duration);
         // Assign the stable active key immediately, before buffering starts.
         let track_key = format!("yt:{video_id}");
         self.active_track_key = Some(track_key.clone());
@@ -1236,33 +1267,82 @@ impl PlayerApp {
             self.spawn_direct_lyrics_fetch(&title, &channel, duration_secs);
         }
 
-        // One background call handles the whole chain: cached URL (if fresh)
-        // → InnerTube player URL (ANDROID_VR, then IOS) → on any HTTP error
-        // (403/expired signature) an automatic yt-dlp re-resolve. Bytes land
-        // on yt_bytes_rx; playback starts when they arrive.
-        let cached_url = self
-            .stream_url_cache
-            .get(&video_id)
-            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(4 * 3600))
-            .map(|(url, _)| url.clone());
-        let bytes_tx = self.yt_bytes_tx();
+        // One background call handles the whole chain: fresh cached URL (if
+        // any) → shared prefetch resolve (waits on an in-flight worker's
+        // condvar instead of spawning a duplicate yt-dlp.exe) → ONE
+        // streaming GET. If the URL opens but the stream can't be decoded
+        // (non-streamable MP4, probe-limit abort), the URL is re-resolved
+        // fresh — the fallback lands on Attempt 2's QuickJS audio-only
+        // stream — and the open is retried once before surfacing an error.
+        let cached_url = self.stream_prefetch.peek_fresh(&video_id);
         let stream_tx = self.yt_stream_tx.clone();
-        let url_tx = self.yt_stream_tx.clone();
         let cmd = cmd.clone();
+        let prefetch = self.stream_prefetch.clone();
+        let id_for_resolve = video_id.clone();
         std::thread::spawn(move || {
-            match crate::youtube::fetch_stream_audio(&cmd, &video_id, cached_url) {
-                Ok((bytes, url)) => {
-                    // Remember the URL that actually worked so replaying
-                    // this track skips resolution entirely.
-                    if let Some(url) = url {
-                        let _ = url_tx.send((video_id.clone(), Ok(url)));
+            let result = (|| -> Result<crate::youtube::PreparedStream, String> {
+                // Instant path: a prefetch already landed a usable URL.
+                if let Some(resolved) = &cached_url {
+                    match crate::youtube::open_stream_url_pub(
+                        &id_for_resolve,
+                        &resolved.url,
+                        &resolved.user_agent,
+                    ) {
+                        Ok(stream) => {
+                            return Ok(crate::youtube::PreparedStream {
+                                decoder: stream.decoder,
+                                abort: stream.abort,
+                                url: resolved.url.clone(),
+                                user_agent: resolved.user_agent.clone(),
+                            });
+                        }
+                        Err(err) => {
+                            eprintln!("stream: cached URL failed ({err}); resolving");
+                            prefetch.invalidate(&id_for_resolve);
+                        }
                     }
-                    let _ = bytes_tx.send((video_id, title, duration_secs, bytes));
                 }
-                Err(err) => {
-                    let _ = stream_tx.send((video_id, Err(err)));
+                // Shared path: wait on (or start) the one worker for this
+                // id, then open its URL — retrying once with a fresh resolve
+                // when the stream can't be decoded.
+                let mut resolved =
+                    prefetch.resolve(&cmd, &id_for_resolve, std::time::Duration::from_secs(60))?;
+                match crate::youtube::open_stream_url_pub(
+                    &id_for_resolve,
+                    &resolved.url,
+                    &resolved.user_agent,
+                ) {
+                    Ok(stream) => Ok(crate::youtube::PreparedStream {
+                        decoder: stream.decoder,
+                        abort: stream.abort,
+                        url: resolved.url,
+                        user_agent: resolved.user_agent,
+                    }),
+                    Err(err) => {
+                        eprintln!(
+                            "stream: open failed ({err}); re-resolving via fallback clients"
+                        );
+                        prefetch.invalidate(&id_for_resolve);
+                        resolved = prefetch.resolve_fallback(
+                            &cmd,
+                            &id_for_resolve,
+                            std::time::Duration::from_secs(60),
+                        )?;
+                        let stream = crate::youtube::open_stream_url_pub(
+                            &id_for_resolve,
+                            &resolved.url,
+                            &resolved.user_agent,
+                        )?;
+                        Ok(crate::youtube::PreparedStream {
+                            decoder: stream.decoder,
+                            abort: stream.abort,
+                            url: resolved.url,
+                            user_agent: resolved.user_agent,
+                        })
+                    }
                 }
-            }
+            })();
+            let _ = stream_tx.send((video_id, title, duration_secs, result));
         });
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
@@ -1296,41 +1376,62 @@ impl PlayerApp {
         });
     }
 
-    /// Drain stream-audio fetch results. A resolved fresh URL is learned
-    /// implicitly: `fetch_stream_audio` re-caches nothing here, but poll
-    /// handlers apply errors to the active track only.
+    /// Drain prepared online streams: refresh the prefetch entry with the
+    /// URL that worked, then start progressive playback (the rest of the
+    /// track streams in the background). Errors apply to the active track.
     fn poll_yt_stream(&mut self) {
-        while let Ok((video_id, result)) = self.yt_stream_rx.try_recv() {
+        while let Ok((video_id, _title, duration_secs, result)) = self.yt_stream_rx.try_recv() {
             self.yt_loading.remove(&video_id);
             match result {
-                Ok(url) => {
-                    // URL that actually worked: cache it so replaying or
-                    // seeking this track skips yt-dlp resolution entirely.
-                    // Bounded: evict the oldest when the cap is hit.
-                    if self.stream_url_cache.len() >= 100 {
-                        if let Some(oldest) = self
-                            .stream_url_cache
-                            .iter()
-                            .min_by_key(|(_, (_, at))| *at)
-                            .map(|(k, _)| k.clone())
-                        {
-                            self.stream_url_cache.remove(&oldest);
-                        }
+                Ok(stream) => {
+                    // URL that actually worked: keep it fresh in the shared
+                    // prefetch cache so replays skip resolution entirely.
+                    self.stream_prefetch.refresh(
+                        &video_id,
+                        crate::youtube::ResolvedStream {
+                            url: stream.url.clone(),
+                            user_agent: stream.user_agent.clone(),
+                        },
+                    );
+                    // Stale result (user already moved on): abort the
+                    // stream's background download instead of playing it.
+                    let plays_now = self
+                        .online_now_playing
+                        .as_ref()
+                        .map(|t| t.id == video_id)
+                        .unwrap_or(false)
+                        && self.stream_buffering;
+                    if !plays_now {
+                        stream.abort.abort();
+                        continue;
                     }
-                    if self.stream_url_cache.len() >= 100 {
-                        if let Some(oldest) = self
-                            .stream_url_cache
-                            .iter()
-                            .min_by_key(|(_, (_, at))| *at)
-                            .map(|(k, _)| k.clone())
-                        {
-                            self.stream_url_cache.remove(&oldest);
-                        }
+                    let duration =
+                        std::time::Duration::from_secs(u64::from(duration_secs));
+                    if self
+                        .player
+                        .play_audio_stream(stream.decoder, stream.abort, duration)
+                    {
+                        self.stream_buffering = false;
+                        self.current_track_id = None;
+                        self.queue.clear();
+                        // Deliberately no lyrics reset here: the LRCLIB fetch
+                        // keyed to "yt:<id>" is already Searching/loaded and
+                        // must survive the buffer-to-play transition.
+                        // Playback started: resolve the next queue track's
+                        // stream URL now so advancing has zero yt-dlp wait.
+                        self.spawn_next_stream_prefetch();
+                    } else {
+                        self.online_error = Some(
+                            "Could not decode the audio stream (unsupported format?)".to_owned(),
+                        );
+                        self.online_now_playing = None;
+                        self.stream_buffering = false;
                     }
-                    self.stream_url_cache
-                        .insert(video_id, (url, std::time::Instant::now()));
                 }
                 Err(err) => {
+                    // The resolve failed (or its URL 403'd): drop the cache
+                    // entry so the next attempt spawns a fresh worker.
+                    self.stream_prefetch.invalidate(&video_id);
                     if self
                         .online_now_playing
                         .as_ref()
@@ -1348,45 +1449,34 @@ impl PlayerApp {
         }
     }
 
-    fn yt_bytes_tx(
-        &self,
-    ) -> std::sync::mpsc::Sender<(String, String, u32, Vec<u8>)> {
-        self.yt_bytes_tx.clone()
-    }
-
-    /// Drain buffered online audio and start playback.
-    fn poll_yt_bytes(&mut self) {
-        while let Ok((video_id, _title, duration_secs, bytes)) = self.yt_bytes_rx.try_recv() {
-            self.yt_loading.remove(&video_id);
-            let Some(online) = self
-                .online_now_playing
-                .clone()
-                .filter(|t| t.id == video_id)
-            else {
-                continue;
-            };
-            let duration = std::time::Duration::from_secs(u64::from(duration_secs));
-            if self.player.play_audio_bytes(bytes, duration) {
-                self.stream_buffering = false;
-                self.current_track_id = None;
-                self.queue.clear();
-                self.online_now_playing = Some(online);
-                // Deliberately no lyrics reset here: the LRCLIB fetch keyed
-                // to "yt:<id>" is already Searching/loaded and must survive
-                // the buffer-to-play transition.
-            } else {
-                self.online_error =
-                    Some("Could not decode the audio stream (unsupported format?)".to_owned());
-                self.online_now_playing = None;
-                self.stream_buffering = false;
-            }
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint();
-            }
+    /// Resolve the next online track's stream URL in a low-priority
+    /// background thread so advancing the queue starts with zero yt-dlp
+    /// wait (the URL cache makes the actual play a near-instant replay).
+    /// No-ops without a queue, when the next track is local, when its URL
+    /// is already cached, or when a prefetch for it is already running.
+    fn spawn_next_stream_prefetch(&mut self) {
+        let next_id = self
+            .playback_queue
+            .get(self.queue_index.map(|i| i + 1).unwrap_or(1))
+            .or_else(|| self.playback_queue.first())
+            .and_then(|item| match item {
+                QueueItem::Online(track) => Some(track.id.clone()),
+                QueueItem::Local(_) => None,
+            });
+        if let Some(id) = next_id {
+            self.spawn_stream_url_prefetch(id);
         }
     }
 
-    /// Download an online track into the first local folder source.
+    /// Kick a background stream-URL resolve for one video id through the
+    /// shared `PrefetchCache`: skips ids already cached fresh or currently
+    /// being resolved by another prefetch / play attempt.
+    fn spawn_stream_url_prefetch(&mut self, video_id: String) {
+        let Some((cmd, _)) = &self.ytdlp else {
+            return;
+        };
+        self.stream_prefetch.start(cmd, &video_id);
+    }
     fn download_online_track(
         &mut self,
         video_id: String,
@@ -3213,7 +3303,6 @@ impl eframe::App for PlayerApp {
         // Drain yt-dlp background results.
         self.poll_yt_search();
         self.poll_yt_stream();
-        self.poll_yt_bytes();
         self.poll_yt_downloads();
 
         self.draw_bottom_bar(ctx);
