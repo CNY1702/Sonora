@@ -55,6 +55,36 @@ pub enum Page {
     Search,
 }
 
+/// Windows sleep-prevention: hold a thread execution-state lock while music
+/// is playing so neither the system nor the display powers down mid-track.
+/// Direct kernel32 FFI — no external dependency needed.
+#[cfg(windows)]
+fn set_keep_awake(active: bool) {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if active {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe { SetThreadExecutionState(flags); }
+}
+
+#[cfg(not(windows))]
+fn set_keep_awake(_active: bool) {}
+
+/// True while an IME composition event is in flight this frame (candidate
+/// window open, text being composed). Keyboard shortcuts must stand down
+/// so Enter/Space meant for the IME never leak into playback or search.
+fn ime_active(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+}
+
 /// A navigation history entry: which view was shown, plus enough context
 /// (search query) to reconstruct it.
 #[derive(Clone, PartialEq)]
@@ -281,6 +311,10 @@ pub struct PlayerApp {
     nav_index: usize,
     /// True while applying a history step (don't push new entries).
     nav_restoring: bool,
+    /// Set when a history restore re-armed the online search dispatch: the
+    /// next `dispatch_online_search` must restore the view in place without
+    /// pushing/truncating history, or it would destroy the forward stack.
+    suppress_next_nav_push: bool,
     /// Wall-clock time the search text last changed (for the 600ms debounce).
     last_search_edit: Option<std::time::Instant>,
     /// Query already dispatched (avoids re-searching the same text).
@@ -290,6 +324,8 @@ pub struct PlayerApp {
     force_search_now: bool,
     /// True while a yt-dlp background search is running (spinner state).
     yt_search_in_flight: bool,
+    /// True while the Windows keep-awake (sleep/display) lock is held.
+    keep_awake_active: bool,
     /// The online track currently being buffered/played, for the bottom bar.
     online_now_playing: Option<crate::youtube::OnlineTrack>,
     /// Search result cache keyed by normalized (lowercased, trimmed) query —
@@ -409,10 +445,12 @@ impl Default for PlayerApp {
             nav_history: vec![NavState::Page(Page::Home)],
             nav_index: 0,
             nav_restoring: false,
+            suppress_next_nav_push: false,
             last_search_edit: None,
             last_dispatched_query: String::new(),
             force_search_now: false,
             yt_search_in_flight: false,
+            keep_awake_active: false,
             active_track_key: None,
             lyrics_fetch_key: None,
             online_now_playing: None,
@@ -784,6 +822,9 @@ impl PlayerApp {
                 if was_different {
                     self.last_dispatched_query.clear();
                     self.force_search_now = true;
+                    // The re-dispatch below is a history restore, not a new
+                    // navigation: keep the forward stack intact.
+                    self.suppress_next_nav_push = true;
                 }
             }
         }
@@ -967,8 +1008,17 @@ impl PlayerApp {
         // query for both the cache and the in-flight guard.
         self.last_dispatched_query = query.trim().to_lowercase();
         let query = query.trim().to_owned();
-        // Searching navigates: record it explicitly in history.
-        self.navigate_to_search(query.clone());
+        // A history restore re-armed this dispatch: swap the view in place
+        // (already sitting on its own history entry) — pushing would
+        // truncate the forward stack the user just navigated into.
+        let suppress = std::mem::take(&mut self.suppress_next_nav_push);
+        if suppress {
+            self.page = Page::Search;
+            self.search_text = query.clone();
+        } else {
+            // Searching navigates: record it explicitly in history.
+            self.navigate_to_search(query.clone());
+        }
         // Cache hit: show results immediately, no yt-dlp round-trip.
         // Entries expire after 15 minutes so repeated searches don't serve
         // stale results, and the cache holds at most 30 queries.
@@ -3236,9 +3286,12 @@ impl eframe::App for PlayerApp {
             ctx.request_repaint_after(std::time::Duration::from_secs(3));
         }
 
-        // Space toggles play/pause (unless the search field has focus).
-        if ctx.input(|i| i.key_pressed(Key::Space)) && !ctx.wants_keyboard_input() {
-            self.handle_play_pause_request();
+        // Keep Windows from sleeping (system or display) while audio plays;
+        // release the lock as soon as playback stops or the app exits.
+        let should_keep_awake = self.player.transport == Transport::Playing;
+        if should_keep_awake != self.keep_awake_active {
+            set_keep_awake(should_keep_awake);
+            self.keep_awake_active = should_keep_awake;
         }
 
         // Keep the UI repainting while audio plays so the seek bar moves.
@@ -3289,7 +3342,10 @@ impl eframe::App for PlayerApp {
 
         // --- Online search dispatch (Enter / button, or 600ms debounce) ---
         let query = self.search_text.trim().to_owned();
-        let enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter));
+        // Enter during IME composition commits a candidate, not a search —
+        // never force-dispatch a partial query on it.
+        let enter_pressed =
+            ctx.input(|i| i.key_pressed(Key::Enter)) && !ime_active(ctx);
         let force_search = enter_pressed || self.force_search_now;
         self.force_search_now = false;
         if !query.is_empty() && self.ytdlp.is_some() {
@@ -3327,6 +3383,27 @@ impl eframe::App for PlayerApp {
         self.draw_track_delete_modal(ctx);
         self.draw_online_add_menu(ctx);
         self.draw_add_tracks_modal(ctx);
+
+        // Space toggles play/pause. Checked after the panels are drawn so
+        // `wants_keyboard_input()` reflects this frame's focus (the search
+        // pill above), and suppressed entirely while an IME composition is
+        // in flight — Space inside composition is text, not a transport key.
+        if ctx.input(|i| i.key_pressed(Key::Space))
+            && !ctx.wants_keyboard_input()
+            && !ime_active(ctx)
+        {
+            self.handle_play_pause_request();
+        }
+    }
+}
+
+impl Drop for PlayerApp {
+    fn drop(&mut self) {
+        // Always release the Windows keep-awake lock on exit.
+        if self.keep_awake_active {
+            set_keep_awake(false);
+            self.keep_awake_active = false;
+        }
     }
 }
 

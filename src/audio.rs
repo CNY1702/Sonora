@@ -107,6 +107,12 @@ impl StreamBuffer {
         *self.aborted.lock().unwrap()
     }
 
+    /// True once the download finished (complete, failed, or aborted): no
+    /// more bytes will ever arrive.
+    pub fn is_finished(&self) -> bool {
+        self.state.lock().unwrap().finished
+    }
+
     /// Wait until at least `target` bytes are available (or the buffer is
     /// finished/aborted). Returns the currently available length; 0 when
     /// aborted.
@@ -262,6 +268,11 @@ impl StreamAbortHandle {
 
     pub fn abort(&self) {
         self.buffer.abort();
+    }
+
+    /// True once the stream buffer received all bytes (or was aborted).
+    pub fn is_finished(&self) -> bool {
+        self.buffer.is_finished()
     }
 }
 
@@ -507,6 +518,13 @@ impl AudioPlayer {
         }
     }
 
+    /// True once the active online stream's buffer has received every byte
+    /// (or was aborted) — used by `tick()` so a truncated/short stream whose
+    /// sink emptied early still ends instead of hanging forever.
+    fn stream_finished(&self) -> bool {
+        self.stream_abort.as_ref().is_some_and(|a| a.is_finished())
+    }
+
     /// Prepare the player for a newly selected online track while its
     /// stream is still buffering: stop the previous audio immediately,
     /// reset elapsed time / progress to 0:00 (so the old song's timestamp
@@ -637,20 +655,24 @@ impl AudioPlayer {
         match &self.backend {
             Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 let pos = player.get_pos();
-                // Online streams: require both an exhausted queue AND the
-                // position to have actually reached the end. A temporary
-                // buffer underrun (network stall) empties the sink mid-track
-                // but the position stays short of `duration` — treat that as
-                // a stall, not a finish.
+                // Online streams: an empty sink only means "finished" when
+                // playback is within the last few seconds of the track — a
+                // mid-track buffer underrun (network stall) also empties the
+                // sink while the position is far short of `duration`, and
+                // must be treated as a stall, not a finish.
                 let streamed = self.source == PlaybackSource::OnlineBytes;
+                let stream_ended = streamed && self.stream_finished();
                 let near_end = !streamed || self.duration.is_zero()
-                    || pos >= self.duration.saturating_sub(Duration::from_secs(1));
-                if player.empty() && near_end && !self.duration.is_zero() && pos >= self.duration {
-                    self.transport = Transport::Stopped;
-                    return true;
-                }
-                if player.empty() && near_end && self.duration.is_zero() {
-                    // Unknown duration: treat exhaustion as end.
+                    || pos >= self.duration.saturating_sub(Duration::from_secs(3));
+                // Sink exhausted within the final seconds (or the buffer has
+                // already delivered everything): the track is done. No exact
+                // `pos >= duration` requirement — metadata durations can
+                // overshoot the real audio by a second or so, and requiring
+                // it strands the player in a permanent stall.
+                if (player.empty() && near_end && !self.duration.is_zero())
+                    || (player.empty() && self.duration.is_zero())
+                    || (player.empty() && stream_ended)
+                {
                     self.transport = Transport::Stopped;
                     return true;
                 }
