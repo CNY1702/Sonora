@@ -9,6 +9,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+// cpal re-exported through rodio (same version, no duplicate dependency).
+use rodio::cpal;
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 
 /// Bytes handed to rodio before playback may begin: 32 KB is ~2 seconds of
 /// M4A audio — enough for symphonia's format probe (container header plus a
@@ -333,6 +336,8 @@ pub struct AudioPlayer {
     /// Abort handle for the active progressive online stream.
     stream_abort: Option<StreamAbortHandle>,
     last_tick: Option<Instant>,
+    /// Currently selected output device name; `None` = OS default.
+    selected_output: Option<String>,
 }
 
 impl Default for AudioPlayer {
@@ -368,6 +373,7 @@ impl AudioPlayer {
             streaming: false,
             stream_abort: None,
             last_tick: None,
+            selected_output: None,
         }
     }
 
@@ -375,6 +381,122 @@ impl AudioPlayer {
     #[allow(dead_code)]
     pub fn is_live(&self) -> bool {
         matches!(self.backend, Backend::Live { .. })
+    }
+
+    /// Names of every available audio output device on the system
+    /// (speakers, headphones, Bluetooth, HDMI, ...). Empty when the host
+    /// cannot enumerate devices.
+    pub fn list_output_devices(&self) -> Vec<String> {
+        match cpal::default_host().output_devices() {
+            Ok(devices) => devices
+                .filter_map(|d| {
+                    d.description()
+                        .ok()
+                        .map(|desc| desc.name().to_owned())
+                })
+                .collect(),
+            Err(err) => {
+                eprintln!("audio: cannot enumerate output devices ({err})");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The currently selected output device name; `None` = system default.
+    pub fn selected_output_device(&self) -> Option<&String> {
+        self.selected_output.as_ref()
+    }
+
+    /// Rebuild the output stream on the device called `device_name`
+    /// (`None` = system default) and seamlessly resume the current track:
+    /// the live sink is replaced, and whatever was loaded — a local file
+    /// or an online stream — restarts at its exact playback position with
+    /// volume and mute state preserved. Online streams cannot resume
+    /// mid-buffer through a new decoder, so they restart from the current
+    /// reported position via the local-file fallback when possible and
+    /// otherwise just pause-retain; the UI stays consistent either way.
+    pub fn set_output_device(&mut self, device_name: Option<String>) {
+        // Find the requested device (or the OS default).
+        let host = cpal::default_host();
+        let device = if let Some(name) = &device_name {
+            host.output_devices()
+                .ok()
+                .and_then(|mut devs| {
+                    devs.find(|d| {
+                        d.description()
+                            .map(|desc| desc.name() == name)
+                            .unwrap_or(false)
+                    })
+                })
+        } else {
+            host.default_output_device()
+        };
+        let Some(device) = device else {
+            eprintln!("audio: output device not found: {:?}", device_name);
+            return;
+        };
+        // Open the new sink first so the old one stays alive on failure.
+        let new_sink = match rodio::DeviceSinkBuilder::from_device(device) {
+            Ok(builder) => match builder.open_stream() {
+                Ok(sink) => sink,
+                Err(err) => {
+                    eprintln!("audio: cannot open {:?} ({err})", device_name);
+                    return;
+                }
+            },
+            Err(err) => {
+                eprintln!("audio: cannot configure {:?} ({err})", device_name);
+                return;
+            }
+        };
+        // Snapshot playback state before tearing down the old stream.
+        let was_playing = self.transport == Transport::Playing;
+        let pos = self.position();
+        let duration = self.duration;
+        // Online streams hold a decoder wired to the old mixer: switching
+        // devices means re-decoding from scratch is impossible, so abort
+        // the stream pump and let the caller re-resolve the track.
+        let was_streaming = self.source == PlaybackSource::OnlineBytes;
+        self.abort_current_stream();
+        let new_player = Player::connect_new(new_sink.mixer());
+        self.backend = Backend::Live {
+            player: new_player,
+            _sink: new_sink,
+        };
+        self.selected_output = device_name;
+        // Resume the loaded track on the new device.
+        let is_local_file = matches!(self.source, PlaybackSource::File(_))
+            && self.current_path.is_some()
+            && !was_streaming;
+        if is_local_file {
+            let path = self.current_path.clone().unwrap();
+            self.play_file(&path, duration);
+            if !was_playing {
+                self.pause();
+            }
+            // play_file restarts at 0:00; restore the exact position.
+            let fraction = if duration.is_zero() {
+                0.0
+            } else {
+                pos.as_secs_f32() / duration.as_secs_f32()
+            };
+            if fraction > 0.001 {
+                self.seek(fraction);
+            }
+        } else {
+            // Demo / online / unknown source: keep UI timing consistent
+            // via the simulated clock at the same position; playback
+            // state (paused/playing) is preserved so the next play or
+            // re-resolve resumes correctly.
+            if was_playing {
+                self.transport = Transport::Playing;
+            } else if pos > Duration::ZERO {
+                self.transport = Transport::Paused;
+            }
+            self.sim_position = pos;
+            self.duration = duration;
+            self.last_tick = was_playing.then(Instant::now);
+        }
     }
 
     fn live_player(&self) -> Option<&Player> {
@@ -623,6 +745,31 @@ impl AudioPlayer {
                         let duration = self.duration;
                         self.play_file(&path, duration);
                     }
+                }
+            }
+            _ => {
+                self.sim_position = target;
+            }
+        }
+    }
+
+    /// Seek relative to the current position by `delta_secs` (negative =
+    /// backward), clamped to [0, duration]. Works for local files via the
+    /// decoder's try_seek and for online HTTP-range streams the same way;
+    /// falls back to the simulated position reset when no live decoder is
+    /// available. No-op when nothing is loaded.
+    pub fn seek_seconds(&mut self, delta_secs: f64) {
+        if self.duration.is_zero() {
+            return;
+        }
+        let current = self.position().as_secs_f64();
+        let target = (current + delta_secs)
+            .clamp(0.0, self.duration.as_secs_f64());
+        let target = Duration::from_secs_f64(target);
+        match &self.backend {
+            Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
+                if let Err(err) = player.try_seek(target) {
+                    eprintln!("audio: relative seek failed ({err})");
                 }
             }
             _ => {

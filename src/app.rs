@@ -302,6 +302,17 @@ pub struct PlayerApp {
     search_page_loading: bool,
     /// Track (local or online) pending "add to playlist": (key, title).
     add_menu_track: Option<(String, String)>,
+    /// Batch keys pending "add to playlist" from the right-click context
+    /// menu (one entry per selected track, in selection order). When
+    /// non-empty, the add-to-playlist picker applies to every key.
+    add_menu_keys: Vec<String>,
+    /// Audio output device picker popup open (bottom bar).
+    output_device_menu_open: bool,
+    /// Cached output device names (refreshed when the picker opens).
+    output_devices: Vec<String>,
+    /// Screen rect of the bottom-bar headphone button (for outside-click
+    /// dismissal of the device picker).
+    output_button_rect: Option<egui::Rect>,
     /// Auto-dismissing toast banner: (message, shown-at instant).
     toast: Option<(String, std::time::Instant)>,
     /// Track pending delete confirmation, if any.
@@ -440,6 +451,10 @@ impl Default for PlayerApp {
             search_continuation: None,
             search_page_loading: false,
             add_menu_track: None,
+            add_menu_keys: Vec::new(),
+            output_device_menu_open: false,
+            output_devices: Vec::new(),
+            output_button_rect: None,
             toast: None,
             confirm_delete_track: None,
             nav_history: vec![NavState::Page(Page::Home)],
@@ -522,6 +537,23 @@ impl PlayerApp {
             _ => (90, 200, 220),
         };
         format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    /// Commit the inline playlist rename (called from the per-card editor):
+    /// trims, skips empty/unchanged names, persists, and closes the editor.
+    fn commit_playlist_rename(&mut self, original: String, new_name: String) {
+        if !new_name.is_empty() && new_name != original {
+            if let Some(pl) = self
+                .library
+                .playlists
+                .iter_mut()
+                .find(|p| p.name == original)
+            {
+                pl.name = new_name;
+            }
+            self.save_state();
+        }
+        self.renaming_playlist = None;
     }
 
     /// Collect everything worth persisting into a `PersistedState`.
@@ -664,16 +696,19 @@ impl PlayerApp {
             }
             return;
         };
+        self.apply_saved_state(&mut saved);
+    }
+
+    /// Apply a loaded `PersistedState` to the app (shared by `restore_state`
+    /// and tests): drops ghost "demo:" keys, rescans folders, registers the
+    /// online-track registry — re-registering placeholders for playlist
+    /// "yt:" keys the saved registry lost — and restores likes.
+    fn apply_saved_state(&mut self, saved: &mut crate::persist::PersistedState) {
         // Drop ghost "demo:<title>" keys left over from the removed built-in
         // demo library so playlists/likes never reference phantom tracks.
-        saved.playlists = saved
-            .playlists
-            .into_iter()
-            .map(|mut pl| {
-                pl.track_keys.retain(|k| !k.starts_with("demo:"));
-                pl
-            })
-            .collect();
+        for pl in &mut saved.playlists {
+            pl.track_keys.retain(|k| !k.starts_with("demo:"));
+        }
         self.library.playlists = saved.playlists.clone();
         self.player.volume = saved.volume.clamp(0.0, 1.0);
         self.player.muted = saved.muted;
@@ -686,8 +721,8 @@ impl PlayerApp {
                 self.player.volume
             });
         }
-        for entry in saved.lyrics {
-            self.online_lyrics.insert_key(entry.key, entry.lyrics);
+        for entry in &saved.lyrics {
+            self.online_lyrics.insert_key(entry.key.clone(), entry.lyrics.clone());
         }
         // Scan saved folders first so local tracks exist before liked keys
         // and playlist keys are resolved against them. A state file with no
@@ -703,16 +738,38 @@ impl PlayerApp {
                 self.add_or_rescan_folder(path);
             }
         }
-        // Online track registry + likes.
-        for saved_track in saved.online_tracks {
+        // Online track registry + likes. Playlist memberships referencing a
+        // "yt:<id>" key missing from the saved registry (older builds pruned
+        // playlist-only tracks on save) are re-registered as placeholders so
+        // `resolve_full` renders the rows again; metadata refills from
+        // YouTube on the next play.
+        for pl in &saved.playlists {
+            for key in &pl.track_keys {
+                if key.starts_with("yt:") && !self.online_tracks.contains_key(key) {
+                    let id = key.trim_start_matches("yt:").to_owned();
+                    self.online_tracks.insert(
+                        key.clone(),
+                        crate::youtube::OnlineTrack {
+                            id: id.clone(),
+                            title: id.clone(),
+                            channel: "Unknown artist".to_owned(),
+                            raw_channel: "Unknown artist".to_owned(),
+                            duration_secs: 0,
+                            thumbnail_url: None,
+                        },
+                    );
+                }
+            }
+        }
+        for saved_track in &saved.online_tracks {
             let key = format!("yt:{}", saved_track.video_id);
             self.online_tracks.insert(
                 key,
                 crate::youtube::OnlineTrack {
                     raw_channel: saved_track.artist.clone(),
-                    id: saved_track.video_id,
-                    title: saved_track.title,
-                    channel: saved_track.artist,
+                    id: saved_track.video_id.clone(),
+                    title: saved_track.title.clone(),
+                    channel: saved_track.artist.clone(),
                     duration_secs: saved_track.duration_secs,
                     thumbnail_url: None,
                 },
@@ -2448,12 +2505,6 @@ impl PlayerApp {
                 })
                 .unwrap_or_default()
         };
-        let playlist_names: Vec<String> = self
-            .library
-            .playlists
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
         let artist = snapshot.iter().find_map(|(local, online)| {
             local
                 .as_ref()
@@ -2503,12 +2554,11 @@ impl PlayerApp {
                     self.context_menu_open = false;
                     self.open_track_context_menu = None;
                 }
-                // Add to Playlist: arrow row toggles an inline indented list.
+                // Add to Playlist: open the playlist picker modal (works on
+                // click — the old inline submenu inside the popup Area was
+                // unreliable). Every selected track is added at once.
                 if menu_item(ui, &label("Add to Playlist"), MenuIcon::Plus, TEXT, true) {
-                    self.playlist_submenu_expanded = !self.playlist_submenu_expanded;
-                }
-                if self.playlist_submenu_expanded {
-                    let keys: Vec<String> = snapshot
+                    self.add_menu_keys = snapshot
                         .iter()
                         .filter_map(|(local, online)| {
                             if let Some(t) = local {
@@ -2520,39 +2570,8 @@ impl PlayerApp {
                             }
                         })
                         .collect();
-                    for name in &playlist_names {
-                        if menu_item_indented(ui, name) {
-                            for pl in &mut self.library.playlists {
-                                if pl.name == *name {
-                                    for key in &keys {
-                                        pl.push_key(key.clone());
-                                    }
-                                }
-                            }
-                            self.save_state();
-                            self.playlist_submenu_expanded = false;
-                            self.context_menu_open = false;
-                            self.open_track_context_menu = None;
-                        }
-                    }
-                    if menu_item_indented(ui, "+ New Playlist") {
-                        let base = "New Playlist";
-                        let mut name = base.to_owned();
-                        let mut n = 1;
-                        while self.library.playlists.iter().any(|p| p.name == name) {
-                            name = format!("{base} {n}");
-                            n += 1;
-                        }
-                        self.library.playlists.push(crate::library::Playlist {
-                            name: name.clone(),
-                            color: "#1DB954".to_owned(),
-                            track_keys: keys,
-                        });
-                        self.save_state();
-                        self.playlist_submenu_expanded = false;
-                        self.context_menu_open = false;
-                        self.open_track_context_menu = None;
-                    }
+                    self.context_menu_open = false;
+                    self.open_track_context_menu = None;
                 }
                 menu_separator(ui);
                 if let Some(artist) = &artist {
@@ -3230,7 +3249,8 @@ impl eframe::App for PlayerApp {
             || self.add_tracks_playlist.is_some()
             || self.online_add_menu.is_some()
             || self.add_menu_track.is_some()
-            || self.renaming_playlist.is_some();
+            || self.renaming_playlist.is_some()
+            || self.output_device_menu_open;
         if !modal_open {
             let (
                 back_click,
@@ -3317,6 +3337,89 @@ impl eframe::App for PlayerApp {
             self.open_track_context_menu = None;
         }
 
+        // --- Audio output device picker popup (bottom bar) ---
+        if self.output_device_menu_open {
+            // Anchor just above the headphone button (right edge of the
+            // bottom bar), matching the compact proportions of the
+            // right-click context menu.
+            let screen = ctx.content_rect();
+            const MENU_W: f32 = 248.0;
+            let btn_right = self
+                .output_button_rect
+                .map(|r| r.right())
+                .unwrap_or(screen.right() - 120.0);
+            let x = (btn_right - MENU_W + 6.0)
+                .min(screen.right() - MENU_W - 8.0)
+                .max(screen.left() + 4.0);
+            let menu_h = 34.0 + (self.output_devices.len() as f32 + 1.0) * 30.0;
+            let btn_top = self.output_button_rect.map(|r| r.top()).unwrap_or(screen.bottom() - 60.0);
+            let y = (btn_top - menu_h - 6.0).max(screen.top() + 4.0);
+            let selected = self.player.selected_output_device().cloned();
+            let mut picked: Option<Option<String>> = None;
+            let mut close = false;
+            egui::Area::new(Id::new("output-device-menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(x, y))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(40, 40, 40))
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(62, 62, 62)))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(6, 6))
+                        .shadow(egui::Shadow::NONE)
+                        .show(ui, |ui| {
+                            ui.set_min_width(MENU_W - 12.0);
+                            ui.label(
+                                RichText::new("Audio output")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.add_space(4.0);
+                            // "System Default" entry first.
+                            let is_default = selected.is_none();
+                            if self.device_menu_row(ui, "System Default", is_default) {
+                                picked = Some(None);
+                            }
+                            ui.add_space(2.0);
+                            let devices = self.output_devices.clone();
+                            for name in &devices {
+                                let is_active = selected.as_deref() == Some(name.as_str());
+                                if self.device_menu_row(ui, name, is_active) {
+                                    picked = Some(Some(name.clone()));
+                                }
+                            }
+                        });
+                });
+            if let Some(choice) = picked {
+                let toast_msg = match &choice {
+                    Some(name) => format!("Output: {}", truncate(name, 30.0)),
+                    None => "Output: System Default".to_owned(),
+                };
+                self.player.set_output_device(choice);
+                self.toast = Some((toast_msg, std::time::Instant::now()));
+                close = true;
+            }
+            if close
+                || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                || ctx.input(|i| i.pointer.any_click())
+                    && !ctx.input(|i| {
+                        // The headphone toggle button rect: clicks there are
+                        // handled by its own toggle and must not re-close.
+                        i.pointer
+                            .latest_pos()
+                            .map(|p| {
+                                self.output_button_rect
+                                    .map(|r| r.expand2(egui::vec2(4.0, 4.0)).contains(p))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    })
+            {
+                self.output_device_menu_open = false;
+            }
+        }
+
         // Capture this frame's secondary-click position for menu raising.
         self.last_secondary_click_pos = ctx.input(|i| {
             if i.pointer.button_clicked(egui::PointerButton::Secondary) {
@@ -3357,6 +3460,15 @@ impl eframe::App for PlayerApp {
         }
         self.ctrl_held = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
         if !ctx.wants_keyboard_input() {
+            // Left/Right arrows: relative -5s / +5s seek on the active
+            // track (decoder try_seek for local files; clamped so the
+            // position never goes negative or past the end).
+            let arrow_left = ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+            let arrow_right = ctx.input(|i| i.key_pressed(egui::Key::ArrowRight));
+            if arrow_left || arrow_right {
+                self.player
+                    .seek_seconds(if arrow_left { -5.0 } else { 5.0 });
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::A))
                 && (ctx.input(|i| i.modifiers.command) || ctx.input(|i| i.modifiers.ctrl))
             {
@@ -4775,6 +4887,43 @@ ui.add_space(8.0);
                     if lyr_resp.clicked() {
                         self.show_lyrics = !self.show_lyrics;
                     }
+                    // Audio output device picker (16px left of lyrics):
+                    // headphone icon, tooltip shows the active device.
+                    let dev_center = Pos2::new(lyr_center.x - 35.0, rrect.center().y);
+                    let dev_rect = Rect::from_center_size(dev_center, Vec2::splat(30.0));
+                    let dev_resp = ui.interact(dev_rect, Id::new("output-device"), Sense::click());
+                    let active_output = self
+                        .player
+                        .selected_output_device()
+                        .cloned()
+                        .unwrap_or_else(|| "System Default".to_owned());
+                    ui.painter().text(
+                        dev_center,
+                        Align2::CENTER_CENTER,
+                        "🎧",
+                        FontId::proportional(19.0),
+                        if dev_resp.hovered() || self.output_device_menu_open {
+                            TEXT
+                        } else {
+                            TEXT_MUTED
+                        },
+                    )
+                    ;
+                    if dev_resp.hovered() {
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                        ui.painter().text(
+                            Pos2::new(dev_center.x, dev_rect.top() - 8.0),
+                            Align2::CENTER_BOTTOM,
+                            truncate(&active_output, 24.0),
+                            FontId::proportional(12.5),
+                            TEXT_MUTED,
+                        );
+                    }
+                    if dev_resp.clicked() {
+                        self.output_devices = self.player.list_output_devices();
+                        self.output_device_menu_open = !self.output_device_menu_open;
+                    }
+                    self.output_button_rect = Some(dev_rect);
                     // Volume pill bar matching the seek bar; muted shows empty.
                     let vol_resp = ui.interact(vol_rect, Id::new("volume"), Sense::click_and_drag());
                     let shown_vol = if self.player.muted { 0.0 } else { volume };
@@ -4934,48 +5083,6 @@ impl PlayerApp {
         ui.label(RichText::new("Playlists").size(26.0).strong().color(TEXT));
         ui.add_space(12.0);
 
-        // --- Inline rename editor for the playlist being renamed ---
-        if let Some((original, buffer)) = self.renaming_playlist.clone() {
-            let mut commit = false;
-            ui.horizontal(|ui| {
-                let edit_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.renaming_playlist.as_mut().unwrap().1)
-                        .hint_text("Playlist name")
-                        .desired_width(240.0)
-                        .font(FontId::proportional(15.0)),
-                );
-                // Enter or losing focus confirms; empty names are ignored.
-                if edit_resp.lost_focus()
-                    && (ui.input(|i| i.key_pressed(Key::Enter)) || !edit_resp.has_focus())
-                {
-                    commit = true;
-                }
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    // Cancel: discard the edit.
-                    self.renaming_playlist = None;
-                }
-                if ui.button("Save").clicked() {
-                    commit = true;
-                }
-            });
-            if commit {
-                let new_name = buffer.trim().to_owned();
-                if !new_name.is_empty() && new_name != original {
-                    if let Some(pl) = self
-                        .library
-                        .playlists
-                        .iter_mut()
-                        .find(|p| p.name == original)
-                    {
-                        pl.name = new_name;
-                    }
-                    self.save_state();
-                }
-                self.renaming_playlist = None;
-            }
-            ui.add_space(8.0);
-        }
-
         let card_w = (ui.available_width() - 12.0) / 2.0;
         for i in 0..self.library.playlists.len() {
             let playlist = self.library.playlists[i].clone();
@@ -4985,6 +5092,21 @@ impl PlayerApp {
             let tracks = playlist.resolve_full(&self.library, &self.online_tracks);
             let mut card_action = PlaylistCardAction::None;
             let selected = self.selected_indices.clone();
+            let favorites = &self.favorites;
+            let online_liked = &self.online_liked;
+            // Rename buffer lives only while this card is being renamed.
+            let mut rename_buffer = self.renaming_playlist.as_mut().map(|(_o, b)| b.clone());
+            let is_renaming = self
+                .renaming_playlist
+                .as_ref()
+                .map(|(o, _)| o == &playlist.name)
+                .unwrap_or(false)
+                && rename_buffer.is_some();
+            let rename_ref = if is_renaming {
+                rename_buffer.as_mut()
+            } else {
+                None
+            };
             playlist_grid_card(
                 ui,
                 &playlist,
@@ -4994,7 +5116,23 @@ impl PlayerApp {
                 card_w,
                 &mut card_action,
                 &selected,
+                // Liked check: local tracks by library id, online ("yt:<id>")
+                // by video id in the online-liked set.
+                &|key, t| {
+                    if t.id == u32::MAX {
+                        online_liked.contains(&key.trim_start_matches("yt:").to_string())
+                    } else {
+                        favorites.contains(&t.id)
+                    }
+                },
+                rename_ref,
             );
+            // Keep the live edit buffer across frames while renaming.
+            if is_renaming {
+                if let Some((_o, b)) = self.renaming_playlist.as_mut() {
+                    *b = rename_buffer.unwrap_or_default();
+                }
+            }
             self.sync_selection_view(self.current_selection_view());
             match card_action {
                 PlaylistCardAction::SelectSolo(idx) => {
@@ -5018,6 +5156,18 @@ impl PlayerApp {
                     self.apply_row_click(idx, &RowClick::Context, tracks.len());
                     self.open_track_context_menu =
                         Some(ContextMenuTarget::Playlist(playlist.name.clone()));
+                    self.raise_context_menu();
+                }
+                PlaylistCardAction::ToggleLike(idx) => {
+                    if let Some((key, t)) = tracks.get(idx) {
+                        if t.id == u32::MAX {
+                            if let Some(online) = self.online_tracks.get(key).cloned() {
+                                self.toggle_like_track(None, Some(online.id.clone()), Some(&online));
+                            }
+                        } else {
+                            self.toggle_like_track(Some(t.id), None, None);
+                        }
+                    }
                 }
                 PlaylistCardAction::PlayDouble(idx) => {
                     self.track_row_clicked_this_frame = true;
@@ -5054,6 +5204,12 @@ impl PlayerApp {
                     self.renaming_playlist =
                         Some((playlist.name.clone(), playlist.name.clone()));
                 }
+                PlaylistCardAction::CommitRename(new_name) => {
+                    self.commit_playlist_rename(playlist.name.clone(), new_name);
+                }
+                PlaylistCardAction::CancelRename => {
+                    self.renaming_playlist = None;
+                }
             }
             ui.add_space(6.0);
         }
@@ -5087,6 +5243,20 @@ impl PlayerApp {
                     playlist.resolve_full(&self.library, &self.online_tracks);
                 let mut action = PlaylistCardAction::None;
                 let selected = self.selected_indices.clone();
+                let favorites = &self.favorites;
+                let online_liked = &self.online_liked;
+                let mut rename_buffer = self.renaming_playlist.as_mut().map(|(_o, b)| b.clone());
+                let is_renaming = self
+                    .renaming_playlist
+                    .as_ref()
+                    .map(|(o, _)| o == &playlist.name)
+                    .unwrap_or(false)
+                    && rename_buffer.is_some();
+                let rename_ref = if is_renaming {
+                    rename_buffer.as_mut()
+                } else {
+                    None
+                };
                 playlist_grid_card(
                     ui,
                     playlist,
@@ -5096,7 +5266,21 @@ impl PlayerApp {
                     card_w,
                     &mut action,
                     &selected,
+                    &|key, t| {
+                        if t.id == u32::MAX {
+                            online_liked.contains(&key.trim_start_matches("yt:").to_string())
+                        } else {
+                            favorites.contains(&t.id)
+                        }
+                    },
+                    rename_ref,
                 );
+                // Keep the live edit buffer across frames while renaming.
+                if is_renaming {
+                    if let Some((_o, b)) = self.renaming_playlist.as_mut() {
+                        *b = rename_buffer.unwrap_or_default();
+                    }
+                }
                 self.sync_selection_view(self.current_selection_view());
                 match action {
                     PlaylistCardAction::None => {}
@@ -5115,6 +5299,18 @@ impl PlayerApp {
                         self.apply_row_click(idx, &RowClick::Context, resolved.len());
                         self.open_track_context_menu =
                             Some(ContextMenuTarget::Playlist(playlist.name.clone()));
+                        self.raise_context_menu();
+                    }
+                    PlaylistCardAction::ToggleLike(idx) => {
+                        if let Some((key, t)) = resolved.get(idx) {
+                            if t.id == u32::MAX {
+                                if let Some(online) = self.online_tracks.get(key).cloned() {
+                                    self.toggle_like_track(None, Some(online.id.clone()), Some(&online));
+                                }
+                            } else {
+                                self.toggle_like_track(Some(t.id), None, None);
+                            }
+                        }
                     }
                     PlaylistCardAction::PlayDouble(idx) => {
                         self.track_row_clicked_this_frame = true;
@@ -5141,6 +5337,12 @@ impl PlayerApp {
                     PlaylistCardAction::Rename => {
                         self.renaming_playlist =
                             Some((playlist.name.clone(), playlist.name.clone()));
+                    }
+                    PlaylistCardAction::CommitRename(new_name) => {
+                        self.commit_playlist_rename(playlist.name.clone(), new_name);
+                    }
+                    PlaylistCardAction::CancelRename => {
+                        self.renaming_playlist = None;
                     }
                 }
                 ui.add_space(6.0);
@@ -5415,7 +5617,47 @@ impl PlayerApp {
 
     /// Liked Songs collection: every track with a filled heart, click to
     /// play, heart toggles persist via the shared favorites path.
+    /// One selectable row of the audio output device picker: rounded hover
+    /// highlight, pointing-hand cursor, name at 13px, and a green ✓ pinned
+    /// to the row's right edge on the active device. Returns true when
+    /// clicked.
+    fn device_menu_row(&mut self, ui: &mut Ui, name: &str, active: bool) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 24.0),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.painter().add(Shape::rect_filled(
+                rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgb(62, 62, 62),
+            ));
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+        }
+        ui.painter().text(
+            Pos2::new(rect.left() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            truncate(name, 30.0),
+            FontId::proportional(13.0),
+            if active { ACCENT } else { TEXT },
+        );
+        if active {
+            ui.painter().text(
+                Pos2::new(rect.right() - 10.0, rect.center().y),
+                Align2::CENTER_CENTER,
+                "\u{2713}",
+                FontId::proportional(13.0),
+                ACCENT,
+            );
+        }
+        resp.clicked()
+    }
+
     /// Popup listing playlists for adding an online track ("yt:<id>" key).
+    /// Also handles the right-click context menu's batch path: when
+    /// `add_menu_keys` is non-empty, the picked playlist receives every
+    /// selected track key (and the "+ New Playlist" button creates a
+    /// playlist pre-filled with them).
     fn draw_online_add_menu(&mut self, ctx: &egui::Context) {
         // Online results set (key, title) via online_add_menu; local rows
         // set it directly. One generic menu for both.
@@ -5429,9 +5671,25 @@ impl PlayerApp {
                 }
             }
         }
+        // Context-menu batch: resolve the pending keys into the single-key
+        // form when the modal isn't already open for one track.
+        if self.add_menu_track.is_none() && !self.add_menu_keys.is_empty() {
+            let count = self.add_menu_keys.len();
+            let title = if count == 1 {
+                self.add_menu_keys[0]
+                    .trim_start_matches("yt:")
+                    .to_owned()
+            } else {
+                format!("{count} songs selected")
+            };
+            // Placeholder (key, title): key is unused in batch mode.
+            self.add_menu_track = Some((String::new(), title));
+        }
         let Some((key, track_title)) = self.add_menu_track.clone() else {
             return;
         };
+        let batch_keys = self.add_menu_keys.clone();
+        let batch = !batch_keys.is_empty();
         let playlists: Vec<String> = self
             .library
             .playlists
@@ -5478,13 +5736,19 @@ impl PlayerApp {
                     let mut added = false;
                     let mut close = false;
                     for name in &playlists {
-                        let already = self
-                            .library
-                            .playlists
-                            .iter()
-                            .find(|p| &p.name == name)
-                            .map(|p| p.contains_key(&key))
-                            .unwrap_or(false);
+                        let keys_for_row: Vec<String> = if batch {
+                            batch_keys.clone()
+                        } else {
+                            vec![key.clone()]
+                        };
+                        let already = keys_for_row.iter().all(|k| {
+                            self.library
+                                .playlists
+                                .iter()
+                                .find(|p| &p.name == name)
+                                .map(|p| p.contains_key(k))
+                                .unwrap_or(false)
+                        });
                         let label = if already {
                             format!("✓  {name}")
                         } else {
@@ -5501,10 +5765,34 @@ impl PlayerApp {
                             if let Some(pl) =
                                 self.library.playlists.iter_mut().find(|p| &p.name == name)
                             {
-                                pl.push_key(key.clone());
+                                for k in &keys_for_row {
+                                    pl.push_key(k.clone());
+                                }
                             }
                             added = true;
                         }
+                    }
+                    ui.add_space(10.0);
+                    // "+ New Playlist": create a playlist and immediately
+                    // add the pending track(s) to it.
+                    if ui.button("＋  New Playlist").clicked() {
+                        let base = "New Playlist";
+                        let mut name = base.to_owned();
+                        let mut n = 1;
+                        while self.library.playlists.iter().any(|p| p.name == name) {
+                            name = format!("{base} {n}");
+                            n += 1;
+                        }
+                        self.library.playlists.push(crate::library::Playlist {
+                            name: name.clone(),
+                            color: "#1DB954".to_owned(),
+                            track_keys: if batch {
+                                batch_keys.clone()
+                            } else {
+                                vec![key.clone()]
+                            },
+                        });
+                        added = true;
                     }
                     ui.add_space(10.0);
                     if ui.button("Close").clicked() {
@@ -5521,6 +5809,7 @@ impl PlayerApp {
                     if close || ui.input(|i| i.key_pressed(Key::Escape)) {
                         self.online_add_menu = None;
                         self.add_menu_track = None;
+                        self.add_menu_keys.clear();
                     }
                 });
             });
@@ -6952,10 +7241,16 @@ fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist, delete_requested: &mu
             FontId::proportional(14.0),
             TEXT,
         );
+        // Subtitle truncates before the × delete button zone so it never
+        // overlaps at any text-size scale (the × occupies the rightmost
+        // 28px of the row).
         ui.painter().text(
             Pos2::new(badge.right() + 10.0, row_rect.center().y + 9.0),
             Align2::LEFT_CENTER,
-            format!("Playlist • {} tracks", playlist.track_keys.len()),
+            truncate(
+                &format!("Playlist • {} tracks", playlist.track_keys.len()),
+                ((row_rect.right() - 32.0) - (badge.right() + 10.0)) / 6.5,
+            ),
             FontId::proportional(12.0),
             TEXT_FAINT,
         );
@@ -6995,6 +7290,10 @@ enum PlaylistCardAction {
     AddTrack,
     /// Start inline renaming of this playlist.
     Rename,
+    /// Commit the inline rename with this (trimmed) name.
+    CommitRename(String),
+    /// Discard the inline rename without saving.
+    CancelRename,
     /// Play the whole playlist from its first track.
     PlayPlaylist,
     /// Selection intents from a card track row (playlist-qualified).
@@ -7005,6 +7304,8 @@ enum PlaylistCardAction {
     ContextMenu(usize),
     /// Double-click on row `usize` of this playlist's track list: play it.
     PlayDouble(usize),
+    /// Heart click on row `usize`: toggle Liked Songs (local or online).
+    ToggleLike(usize),
 }
 
 /// Playlists page grid card: clickable track rows with hover highlight and
@@ -7019,6 +7320,8 @@ fn playlist_grid_card(
     width: f32,
     action: &mut PlaylistCardAction,
     selected_indices: &std::collections::BTreeSet<usize>,
+    is_liked: &dyn Fn(&str, &Track) -> bool,
+    renaming: Option<&mut String>,
 ) {
     let track_row_h = 30.0;
     let height = 86.0 + tracks.len() as f32 * track_row_h + 40.0;
@@ -7033,6 +7336,83 @@ fn playlist_grid_card(
     album_badge(ui.painter(), badge, &playlist.name);
     // Title/count column stops short of the corner delete button.
     let del_btn_center = Pos2::new(rect.right() - 26.0, rect.top() + 26.0);
+    // Inline rename: the editor replaces the title + Rename pill inside
+    // this card's header. Enter (or blur) commits, Esc/Cancel discards.
+    if let Some(buffer) = renaming {
+        let editor_rect = Rect::from_min_size(
+            Pos2::new(badge.right() + 12.0, badge.center().y - 14.0),
+            Vec2::new(160.0, 28.0),
+        );
+        let editor_resp = ui.put(
+            editor_rect,
+            egui::TextEdit::singleline(buffer)
+                .hint_text("Playlist name")
+                .desired_width(160.0)
+                .font(FontId::proportional(15.0)),
+        );
+        if !editor_resp.has_focus() {
+            editor_resp.request_focus();
+        }
+        // Enter commits while the field is focused (or on blur); Esc discards
+        // — same effect as the Save/Cancel pills.
+        let cancel_esc = editor_resp.has_focus()
+            && ui.input(|i| i.key_pressed(Key::Escape));
+        let commit_enter = ui.input(|i| i.key_pressed(Key::Enter))
+            && (editor_resp.has_focus() || editor_resp.lost_focus());
+        // Save / Cancel pills right of the editor.
+        let btn_y = badge.center().y - 12.0;
+        let save_rect = Rect::from_min_size(
+            Pos2::new(editor_rect.right() + 8.0, btn_y),
+            Vec2::new(52.0, 24.0),
+        );
+        let save_resp = ui
+            .interact(save_rect, Id::new("pl-rename-save").with(&playlist.name), Sense::click())
+            .on_hover_text("Save name (Enter)");
+        ui.painter().add(Shape::rect_filled(
+            save_rect,
+            egui::CornerRadius::same(12),
+            ACCENT,
+        ));
+        ui.painter().text(
+            save_rect.center(),
+            Align2::CENTER_CENTER,
+            "Save",
+            FontId::proportional(12.5),
+            Color32::BLACK,
+        );
+        let cancel_rect = Rect::from_min_size(
+            Pos2::new(save_rect.right() + 6.0, btn_y),
+            Vec2::new(56.0, 24.0),
+        );
+        let cancel_resp = ui
+            .interact(
+                cancel_rect,
+                Id::new("pl-rename-cancel").with(&playlist.name),
+                Sense::click(),
+            )
+            .on_hover_text("Cancel (Esc)");
+        ui.painter().add(Shape::rect_filled(
+            cancel_rect,
+            egui::CornerRadius::same(12),
+            Color32::from_rgb(51, 51, 51),
+        ));
+        ui.painter().text(
+            cancel_rect.center(),
+            Align2::CENTER_CENTER,
+            "Cancel",
+            FontId::proportional(12.5),
+            TEXT_MUTED,
+        );
+        if save_resp.clicked() || commit_enter {
+            *action = PlaylistCardAction::CommitRename(buffer.trim().to_owned());
+            return;
+        }
+        if cancel_resp.clicked() || cancel_esc {
+            *action = PlaylistCardAction::CancelRename;
+            return;
+        }
+        return;
+    }
     // Clickable title: click (or the ✎ icon) starts inline renaming.
     let title_galley = ui.painter().layout(
         truncate(&playlist.name, (del_btn_center.x - 18.0 - badge.right() - 12.0 - 24.0) / 8.0),
@@ -7088,11 +7468,14 @@ fn playlist_grid_card(
         return;
     }
     // Subtitle sits 8px clear below the title/Rename line so the button
-    // never crowds or overlaps it.
+    // never crowds or overlaps it; truncated to the card's inner width.
     ui.painter().text(
         Pos2::new(badge.right() + 12.0, badge.center().y + 18.0),
         Align2::LEFT_CENTER,
-        format!("Playlist • {} tracks", playlist.track_keys.len()),
+        truncate(
+            &format!("Playlist • {} tracks", playlist.track_keys.len()),
+            (rect.right() - 16.0 - badge.right() - 12.0) / 6.5,
+        ),
         FontId::proportional(12.5),
         TEXT_MUTED,
     );
@@ -7185,6 +7568,42 @@ fn playlist_grid_card(
             FontId::proportional(13.0),
             if is_current { ACCENT } else { TEXT_MUTED },
         );
+        // Heart Like button sits directly left of the duration
+        // ([Title — Artist] … [♥] [4:12] [×]): 16px glyph, a dedicated
+        // 24x24 click region, and ~9px of air before the duration so the
+        // two never read as one run ("♡4:12").
+        let is_fav = is_liked(track_key, track);
+        let heart_center = Pos2::new(track_rect.right() - 78.0, track_rect.center().y);
+        let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(24.0));
+        let heart_resp = ui
+            .interact(
+                heart_rect,
+                Id::new("pl-track-heart")
+                    .with(&playlist.name)
+                    .with(i)
+                    .with(track_key),
+                Sense::click(),
+            )
+            .on_hover_text(if is_fav {
+                "Remove from Liked Songs"
+            } else {
+                "Add to Liked Songs"
+            });
+        if heart_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+        }
+        ui.painter().text(
+            heart_center,
+            Align2::CENTER_CENTER,
+            if is_fav { "\u{2665}" } else { "\u{2661}" },
+            FontId::proportional(13.0),
+            if is_fav { ACCENT } else { TEXT_FAINT },
+        );
+        if heart_resp.clicked() {
+            *action = PlaylistCardAction::ToggleLike(i);
+            return;
+        }
+        // Duration right-aligned between the heart and the ×.
         ui.painter().text(
             Pos2::new(track_rect.right() - 32.0, track_rect.center().y),
             Align2::RIGHT_CENTER,
@@ -7758,6 +8177,9 @@ fn menu_separator(ui: &mut Ui) {
 }
 
 /// Submenu row (indented, 28px) inside the Add to Playlist card.
+/// (Unused since the context menu routes Add-to-Playlist to the picker
+/// modal; retained for potential future submenus.)
+#[allow(dead_code)]
 fn menu_item_indented(ui: &mut Ui, label: &str) -> bool {
     const ROW_W: f32 = 200.0;
     const ROW_H: f32 = 28.0;
@@ -7992,5 +8414,63 @@ mod playlist_click_tests {
         assert_eq!(app.playback_queue.len(), 3);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod playlist_restore_tests {
+    use super::*;
+    use crate::library::Playlist;
+    use crate::persist::{CachedLyrics, PersistedOnlineTrack, PersistedState};
+
+    /// Regression: a state file whose playlists reference "yt:<id>" keys
+    /// missing from the saved `online_tracks` registry (older builds pruned
+    /// playlist-only tracks on save) must still render playlist rows after
+    /// `restore_state` — placeholders are re-registered and real saved
+    /// metadata wins where present.
+    #[test]
+    fn restore_state_registers_playlist_yt_keys_missing_from_registry() {
+        let mut app = PlayerApp::default();
+        let mut saved = PersistedState {
+            folders: vec![],
+            playlists: vec![Playlist {
+                name: "Mix".to_owned(),
+                color: "#1DB954".to_owned(),
+                track_keys: vec![
+                    "yt:known".to_owned(),
+                    "yt:pruned".to_owned(),
+                ],
+            }],
+            liked_keys: vec![],
+            online_tracks: vec![PersistedOnlineTrack {
+                video_id: "known".to_owned(),
+                title: "Known Song".to_owned(),
+                artist: "Known Artist".to_owned(),
+                duration_secs: 180,
+            }],
+            volume: 0.8,
+            muted: false,
+            ui_scale: 1.0,
+            lyrics: Vec::<CachedLyrics>::new(),
+        };
+        app.apply_saved_state(&mut saved);
+
+        // Both keys must be registered so `resolve_full` returns 2 rows.
+        assert!(app.online_tracks.contains_key("yt:known"));
+        assert!(app.online_tracks.contains_key("yt:pruned"));
+        let tracks = app.library.playlists[0]
+            .resolve_full(&app.library, &app.online_tracks);
+        assert_eq!(tracks.len(), 2, "both playlist rows resolve");
+
+        // Real saved metadata wins over the placeholder.
+        let known = app.online_tracks.get("yt:known").unwrap();
+        assert_eq!(known.title, "Known Song");
+        assert_eq!(known.duration_secs, 180);
+        // Placeholder carries the video id so playback can resolve it.
+        let pruned = app.online_tracks.get("yt:pruned").unwrap();
+        assert_eq!(pruned.id, "pruned");
+        assert_eq!(pruned.title, "pruned");
+
+        let _ = &mut saved; // keep the local alive for clarity
     }
 }
