@@ -891,10 +891,11 @@ impl PlayerApp {
     /// on completion so the UI picks it up immediately.
     fn spawn_online_lyrics_fetch(&self, track: &Track) {
         let tx = self.lyrics_tx.clone();
-        let ctx = self
-            .egui_ctx
-            .clone()
-            .expect("egui_ctx captured on first update");
+        // No UI context yet (headless/test run): lyrics can't be delivered,
+        // but local playback must still proceed.
+        let Some(ctx) = self.egui_ctx.clone() else {
+            return;
+        };
         let id = track.id;
         let title = track.title.clone();
         let artist = track.artist.clone();
@@ -1404,11 +1405,12 @@ impl PlayerApp {
     /// Fire an LRCLIB fetch for an arbitrary title/channel pair (online
     /// tracks have no library entry, so no caching by stable key).
     fn spawn_direct_lyrics_fetch(&self, title: &str, artist: &str, duration_secs: u32) {
+        // No UI context yet (headless/test run): lyrics can't be delivered,
+        // but audio playback must still proceed.
+        let Some(ctx) = self.egui_ctx.clone() else {
+            return;
+        };
         let tx = self.lyrics_tx.clone();
-        let ctx = self
-            .egui_ctx
-            .clone()
-            .expect("egui_ctx captured on first update");
         // u32::MAX is reserved for online playback: the poll handler applies
         // these results whenever an online track is active.
         let id = u32::MAX;
@@ -1853,6 +1855,106 @@ impl PlayerApp {
                 }
             }
         }
+    }
+
+    /// Play a whole playlist in order, starting at `start` (an index into
+    /// the playlist's resolved track list). Online tracks ("yt:<id>") are
+    /// queued as `QueueItem::Online` and played through the yt-dlp stream
+    /// resolver, exactly like search results; the first item's stream URL
+    /// is prefetched. Local tracks keep the `Vec<u32>` local-queue path.
+    fn play_playlist_from(&mut self, tracks: &[(String, Track)], start: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        let start = start.min(tracks.len() - 1);
+        // Purely local playlist: the legacy numeric-id queue path applies.
+        let all_local = tracks.iter().all(|(_k, t)| t.id != u32::MAX);
+        if all_local {
+            let queue: Vec<u32> = tracks.iter().map(|(_k, t)| t.id).collect();
+            let first = queue[start];
+            self.play_from_queue(queue, first);
+            return;
+        }
+        // Mixed or online playlist: build the unified queue in playlist
+        // order and dispatch by item type. `begin/end_queue_navigation`
+        // keeps play_track/play_online_track from rebuilding the queue
+        // from the current view.
+        let queue: Vec<QueueItem> = tracks
+            .iter()
+            .map(|(key, t)| match self.online_tracks.get(key) {
+                Some(online) => QueueItem::Online(online.clone()),
+                None => QueueItem::Local(t.id),
+            })
+            .collect();
+        // The start index is the clicked/first row, by construction.
+        self.playback_queue = queue;
+        self.queue_index = Some(start);
+        self.begin_queue_navigation();
+        match self.playback_queue[start].clone() {
+            QueueItem::Local(id) => self.play_track(id),
+            QueueItem::Online(t) => self.play_online_track(
+                t.id.clone(),
+                t.title.clone(),
+                t.channel.clone(),
+                t.duration_secs,
+            ),
+        }
+        self.end_queue_navigation();
+        // Warm the next track's stream URL so auto-advance is instant.
+        self.spawn_next_stream_prefetch();
+    }
+
+    /// Play one track resolved from a playlist card row, by playlist key.
+    /// Online tracks dispatch to the yt-dlp stream resolver (queueing the
+    /// whole playlist for context); local tracks use the library path.
+    fn play_playlist_track(&mut self, tracks: &[(String, Track)], index: usize) {
+        let Some((key, track)) = tracks.get(index) else {
+            return;
+        };
+        // Queue the whole playlist starting at the clicked row, whichever
+        // dispatch path follows.
+        let keys: Vec<String> = tracks.iter().map(|(k, _t)| k.clone()).collect();
+        self.queue_playlist(&keys, index);
+        if track.id != u32::MAX {
+            // Local: suppress queue rebuild so play_track keeps the
+            // playlist-shaped queue installed above.
+            self.begin_queue_navigation();
+            self.play_track(track.id);
+            self.end_queue_navigation();
+            self.spawn_next_stream_prefetch();
+            return;
+        }
+        let Some(online) = self.online_tracks.get(key).cloned() else {
+            return;
+        };
+        self.begin_queue_navigation();
+        self.play_online_track(
+            online.id.clone(),
+            online.title.clone(),
+            online.channel.clone(),
+            online.duration_secs,
+        );
+        self.end_queue_navigation();
+        self.spawn_next_stream_prefetch();
+    }
+
+    /// Install a playlist-shaped unified playback queue (in playlist order)
+    /// with `queue_index` at `start`, without dispatching playback.
+    fn queue_playlist(&mut self, keys: &[String], start: usize) {
+        self.playback_queue = keys
+            .iter()
+            .map(|key| match self.online_tracks.get(key) {
+                Some(online) => QueueItem::Online(online.clone()),
+                None => match self
+                    .library
+                    .track_by_key(key)
+                {
+                    Some(t) => QueueItem::Local(t.id),
+                    None => QueueItem::Local(u32::MAX),
+                },
+            })
+            .collect();
+        self.queue_index = Some(start.min(self.playback_queue.len().saturating_sub(1)));
     }
 
     /// Play a queue item, dispatching to the right playback path.
@@ -4888,6 +4990,7 @@ impl PlayerApp {
                 &playlist,
                 &tracks,
                 self.current_track_id,
+                self.active_track_key.as_deref(),
                 card_w,
                 &mut card_action,
                 &selected,
@@ -4897,9 +5000,10 @@ impl PlayerApp {
                 PlaylistCardAction::SelectSolo(idx) => {
                     self.track_row_clicked_this_frame = true;
                     self.apply_row_click(idx, &RowClick::Select, tracks.len());
-                    if let Some((_k, t)) = tracks.get(idx) {
-                        self.play_track(t.id);
-                    }
+                    // Single-click plays that row (queueing the whole
+                    // playlist from it); online tracks (id u32::MAX) go
+                    // through the yt-dlp stream resolver.
+                    self.play_playlist_track(&tracks, idx);
                 }
                 PlaylistCardAction::SelectToggle(idx) => {
                     self.track_row_clicked_this_frame = true;
@@ -4915,19 +5019,17 @@ impl PlayerApp {
                     self.open_track_context_menu =
                         Some(ContextMenuTarget::Playlist(playlist.name.clone()));
                 }
-                PlaylistCardAction::PlayDouble(track) => {
+                PlaylistCardAction::PlayDouble(idx) => {
                     self.track_row_clicked_this_frame = true;
-                    self.play_track(track.id);
+                    // Double-click plays that row (online tracks resolve
+                    // via yt-dlp, local via the library path).
+                    self.play_playlist_track(&tracks, idx);
                 }
                 PlaylistCardAction::None => {}
                 PlaylistCardAction::PlayPlaylist => {
-                    // Play the whole playlist from its first track.
-                    let resolved = playlist.resolve(&self.library);
-                    if let Some(first) = resolved.first().cloned() {
-                        let queue: Vec<u32> =
-                            resolved.into_iter().map(|t| t.id).collect();
-                        self.play_from_queue(queue, first.id);
-                    }
+                    // Play the whole playlist from its first track, routing
+                    // online ("yt:<id>") tracks through the stream resolver.
+                    self.play_playlist_from(&tracks, 0);
                 }
                 PlaylistCardAction::RemoveTrack(key) => {
                     // Remove the exact playlist key (local or yt:<id>) —
@@ -4990,6 +5092,7 @@ impl PlayerApp {
                     playlist,
                     &resolved,
                     self.current_track_id,
+                    self.active_track_key.as_deref(),
                     card_w,
                     &mut action,
                     &selected,
@@ -5000,9 +5103,7 @@ impl PlayerApp {
                     PlaylistCardAction::SelectSolo(idx) => {
                         self.track_row_clicked_this_frame = true;
                         self.apply_row_click(idx, &RowClick::Select, resolved.len());
-                        if let Some((_k, t)) = resolved.get(idx) {
-                            self.play_track(t.id);
-                        }
+                        self.play_playlist_track(&resolved, idx);
                     }
                     PlaylistCardAction::SelectToggle(idx) => {
                         self.apply_row_click(idx, &RowClick::Toggle, resolved.len());
@@ -5015,16 +5116,12 @@ impl PlayerApp {
                         self.open_track_context_menu =
                             Some(ContextMenuTarget::Playlist(playlist.name.clone()));
                     }
-                    PlaylistCardAction::PlayDouble(track) => {
+                    PlaylistCardAction::PlayDouble(idx) => {
                         self.track_row_clicked_this_frame = true;
-                        self.play_track(track.id);
+                        self.play_playlist_track(&resolved, idx);
                     }
                     PlaylistCardAction::PlayPlaylist => {
-                        let resolved = playlist.resolve(&self.library);
-                        if let Some(first) = resolved.first().cloned() {
-                            let queue: Vec<u32> = resolved.into_iter().map(|t| t.id).collect();
-                            self.play_from_queue(queue, first.id);
-                        }
+                        self.play_playlist_from(&resolved, 0);
                     }
                     PlaylistCardAction::RemoveTrack(key) => {
                         for pl in &mut self.library.playlists {
@@ -6906,8 +7003,8 @@ enum PlaylistCardAction {
     SelectRange(usize),
     /// Right-click on row `usize` of this playlist's track list.
     ContextMenu(usize),
-    /// Double-click on a card row: play that track.
-    PlayDouble(Track),
+    /// Double-click on row `usize` of this playlist's track list: play it.
+    PlayDouble(usize),
 }
 
 /// Playlists page grid card: clickable track rows with hover highlight and
@@ -6918,6 +7015,7 @@ fn playlist_grid_card(
     playlist: &Playlist,
     tracks: &[(String, Track)],
     current_track_id: Option<u32>,
+    active_track_key: Option<&str>,
     width: f32,
     action: &mut PlaylistCardAction,
     selected_indices: &std::collections::BTreeSet<usize>,
@@ -7021,18 +7119,23 @@ fn playlist_grid_card(
     let mut y = badge.bottom() + 12.0;
     let row_x = rect.left() + 14.0;
     let row_w = rect.right() - 14.0 - row_x;
-    for (track_key, track) in tracks {
+    for (i, (track_key, track)) in tracks.iter().enumerate() {
         let track_rect = Rect::from_min_size(Pos2::new(row_x, y), Vec2::new(row_w, track_row_h));
-        // Non-overlapping split: left region plays, rightmost 36px is
+        // Non-overlapping split: left region plays, rightmost 40px is
         // exclusively the × remove button's hitbox.
         let left_rect = Rect::from_min_size(
             Pos2::new(row_x, y),
             Vec2::new(row_w - 40.0, track_row_h),
         );
+        // Id includes the row index: online tracks share track.id u32::MAX,
+        // so keying by id alone collides and swallows clicks.
         let row_resp = ui
             .interact(
                 left_rect,
-                Id::new("pl-track-row").with(&playlist.name).with(track.id),
+                Id::new("pl-track-row")
+                    .with(&playlist.name)
+                    .with(i)
+                    .with(track_key),
                 Sense::click(),
             )
             .on_hover_text(format!("Play {}", track.title));
@@ -7042,8 +7145,35 @@ fn playlist_grid_card(
                 egui::CornerRadius::same(4),
                 Color32::from_rgb(44, 44, 44),
             ));
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
         }
-        let is_current = current_track_id == Some(track.id);
+        // Now-playing: local tracks match by library id; online tracks
+        // (id u32::MAX) by their "yt:<id>" active key.
+        let is_current = match current_track_id {
+            Some(id) => track.id == id,
+            None => active_track_key == Some(track_key.as_str()),
+        };
+        // Row index is the position in the playlist track list — NOT
+        // derived from the screen y coordinate (that produced garbage
+        // indices and made every click a no-op).
+        let row_idx = i;
+        let selected = selected_indices.contains(&row_idx);
+        // Active/selected background + green border go on the background
+        // layer BEFORE the text: painting them after the labels covered
+        // "Title — Artist" and the duration with the opaque fill.
+        if selected {
+            ui.painter().add(Shape::rect_filled(
+                track_rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgb(42, 42, 42),
+            ));
+            ui.painter().add(Shape::rect_stroke(
+                track_rect,
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.0_f32, ACCENT),
+                egui::StrokeKind::Inside,
+            ));
+        }
         let dur = track.duration_label();
         ui.painter().text(
             Pos2::new(row_x + 6.0, track_rect.center().y),
@@ -7062,26 +7192,11 @@ fn playlist_grid_card(
             FontId::proportional(12.0),
             TEXT_FAINT,
         );
-        let row_idx = y as usize / track_row_h as usize;
-        let selected = selected_indices.contains(&row_idx);
-        if selected {
-            ui.painter().add(Shape::rect_filled(
-                track_rect,
-                egui::CornerRadius::same(4),
-                Color32::from_rgb(42, 42, 42),
-            ));
-            ui.painter().add(Shape::rect_stroke(
-                track_rect,
-                egui::CornerRadius::same(4),
-                egui::Stroke::new(1.0_f32, ACCENT),
-                egui::StrokeKind::Inside,
-            ));
-        }
         let (shift, ctrl) = ctx_input_modifiers(&row_resp.ctx);
         if row_resp.secondary_clicked() {
             *action = PlaylistCardAction::ContextMenu(row_idx);
         } else if row_resp.double_clicked() {
-            *action = PlaylistCardAction::PlayDouble(track.clone());
+            *action = PlaylistCardAction::PlayDouble(row_idx);
         } else if row_resp.clicked() {
             if shift {
                 *action = PlaylistCardAction::SelectRange(row_idx);
@@ -7092,14 +7207,17 @@ fn playlist_grid_card(
             }
         }
         let _ = selected;
-        // Per-track remove × in the rightmost 36px — a separate click
+        // Per-track remove × in the rightmost 40px — a separate click
         // region completely outside the play hitbox.
         let rm_center = Pos2::new(track_rect.right() - 18.0, track_rect.center().y);
         let rm_rect = Rect::from_center_size(rm_center, Vec2::new(36.0, track_row_h));
         let rm_resp = ui
             .interact(
                 rm_rect,
-                Id::new("pl-track-remove").with(&playlist.name).with(track.id),
+                Id::new("pl-track-remove")
+                    .with(&playlist.name)
+                    .with(i)
+                    .with(track_key),
                 Sense::click(),
             )
             .on_hover_text("Remove from playlist");
@@ -7112,6 +7230,7 @@ fn playlist_grid_card(
         };
         paint_x(ui, rm_center, 4.5, rm_color);
         if rm_resp.clicked() {
+            // Stop here so removal never also triggers row playback.
             *action = PlaylistCardAction::RemoveTrack(track_key.clone());
             return;
         }
@@ -7669,4 +7788,209 @@ fn ctx_input_modifiers(ctx: &egui::Context) -> (bool, bool) {
 /// whose background rect is not itself interactive).
 fn rect_contains_pointer(ui: &Ui, rect: Rect) -> bool {
     ui.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)))
+}
+
+#[cfg(test)]
+mod playlist_online_tests {
+    use super::*;
+    use crate::library::{Library, Playlist};
+    use crate::youtube::OnlineTrack;
+
+    fn online(id: &str) -> OnlineTrack {
+        OnlineTrack {
+            id: id.to_owned(),
+            title: format!("Online Song {id}"),
+            channel: "Some Channel".to_owned(),
+            raw_channel: "Some Channel".to_owned(),
+            duration_secs: 200,
+            thumbnail_url: None,
+        }
+    }
+
+    #[test]
+    fn playing_playlist_with_online_tracks_queues_all_and_dispatches_online()
+    {
+        let mut app = PlayerApp::default();
+        // Registry: one online track plus one local track on disk.
+        app.online_tracks
+            .insert("yt:abc123".to_owned(), online("abc123"));
+        let dir = std::env::temp_dir().join(format!(
+            "rustify_pl_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("local_song.mp3");
+        if !file.exists() {
+            std::fs::write(&file, b"fake audio").unwrap();
+        }
+        let path = file.to_string_lossy().to_lowercase();
+        app.library.tracks.push(Track {
+            id: Track::stable_id(Some(&file), ""),
+            title: "Local Song".to_owned(),
+            artist: "Artist".to_owned(),
+            album: "Album".to_owned(),
+            duration_secs: 120,
+            path: Some(file.clone()),
+            source_id: 1,
+        });
+        app.library.playlists.push(Playlist {
+            name: "Mix".to_owned(),
+            color: "#1DB954".to_owned(),
+            // Online track FIRST: the green Play button starts at index 0,
+            // which previously silently did nothing.
+            track_keys: vec!["yt:abc123".to_owned(), path.clone()],
+        });
+
+        let tracks = app.library.playlists[0]
+            .resolve_full(&app.library, &app.online_tracks);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].1.id, u32::MAX);
+
+        // Green Play button: index 0 (the online track).
+        app.play_playlist_from(&tracks, 0);
+
+        // The unified queue must contain both tracks in playlist order,
+        // with the online one as QueueItem::Online (not skipped).
+        assert_eq!(app.playback_queue.len(), 2, "both tracks queued");
+        assert_eq!(app.queue_index, Some(0));
+        assert!(
+            matches!(app.playback_queue[0], QueueItem::Online(ref t) if t.id == "abc123"),
+            "online track queued as Online"
+        );
+        assert!(
+            matches!(app.playback_queue[1], QueueItem::Local(id) if app.library.track(id).is_some()),
+            "local track queued as Local with a real library id"
+        );
+        // Online dispatch: now-playing set, buffering flagged, key assigned,
+        // and the yt-dlp resolver is running (no error path taken).
+        assert_eq!(
+            app.online_now_playing.as_ref().map(|t| t.id.clone()),
+            Some("abc123".to_owned())
+        );
+        assert!(app.stream_buffering);
+        assert_eq!(app.active_track_key.as_deref(), Some("yt:abc123"));
+        assert!(app.online_error.is_none());
+        assert!(app.current_track_id.is_none());
+
+        // Clicking the online row directly also dispatches online playback.
+        app.play_playlist_track(&tracks, 0);
+        assert_eq!(
+            app.online_now_playing.as_ref().map(|t| t.id.clone()),
+            Some("abc123".to_owned())
+        );
+        assert_eq!(app.queue_index, Some(0));
+        assert!(app.online_error.is_none());
+
+        // Clicking the local row still uses the local path.
+        app.play_playlist_track(&tracks, 1);
+        assert!(app.online_now_playing.is_none());
+        assert!(app.current_track_id.is_some());
+        assert_eq!(app.active_track_key.as_deref(), Some(path.as_str()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod playlist_click_tests {
+    use super::*;
+    use crate::library::{Library, Playlist};
+    use crate::youtube::OnlineTrack;
+
+    fn online(id: &str) -> OnlineTrack {
+        OnlineTrack {
+            id: id.to_owned(),
+            title: format!("Online Song {id}"),
+            channel: "Some Channel".to_owned(),
+            raw_channel: "Some Channel".to_owned(),
+            duration_secs: 200,
+            thumbnail_url: None,
+        }
+    }
+
+    /// Clicking row i of a mixed playlist (local, online, local) must start
+    /// playback AT row i and queue the entire playlist in order —
+    /// reproducing the garbage-row_idx bug where clicks were silent no-ops.
+    #[test]
+    fn clicking_row_i_starts_playback_at_i_and_queues_whole_playlist() {
+        let mut app = PlayerApp::default();
+        app.online_tracks
+            .insert("yt:vid1".to_owned(), online("vid1"));
+        let dir = std::env::temp_dir().join(format!(
+            "rustify_plclick_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = Vec::new();
+        let mut local_ids = Vec::new();
+        for n in 0..3u32 {
+            let file = dir.join(format!("song{n}.mp3"));
+            std::fs::write(&file, b"fake audio").unwrap();
+            let id = Track::stable_id(Some(&file), "");
+            app.library.tracks.push(Track {
+                id,
+                title: format!("Local Song {n}"),
+                artist: "Artist".to_owned(),
+                album: "Album".to_owned(),
+                duration_secs: 100 + n,
+                path: Some(file.clone()),
+                source_id: 1,
+            });
+            keys.push(file.to_string_lossy().to_lowercase());
+            local_ids.push(id);
+        }
+        // Mixed playlist: local, online, local. Track 1 (the clicked row)
+        // is the online one so both the queue shape and dispatch are
+        // exercised.
+        app.library.playlists.push(Playlist {
+            name: "Mixed".to_owned(),
+            color: "#1DB954".to_owned(),
+            track_keys: vec![
+                keys[0].clone(),
+                "yt:vid1".to_owned(),
+                keys[2].clone(),
+            ],
+        });
+        let tracks = app.library.playlists[0]
+            .resolve_full(&app.library, &app.online_tracks);
+        assert_eq!(tracks.len(), 3);
+
+        // Click track index 1 (the online row) — the same index the fixed
+        // row renderer now passes through.
+        app.play_playlist_track(&tracks, 1);
+
+        // Whole playlist queued in playlist order, starting at index 1.
+        assert_eq!(app.playback_queue.len(), 3, "full playlist queued");
+        assert_eq!(app.queue_index, Some(1), "playback starts at clicked row");
+        assert!(
+            matches!(app.playback_queue[0], QueueItem::Local(id) if id == local_ids[0]),
+            "queue[0] is playlist track 0"
+        );
+        assert!(
+            matches!(app.playback_queue[1], QueueItem::Online(ref t) if t.id == "vid1"),
+            "queue[1] is the online track"
+        );
+        assert!(
+            matches!(app.playback_queue[2], QueueItem::Local(id) if id == local_ids[2]),
+            "queue[2] is playlist track 2"
+        );
+        // Online dispatch happened for the clicked track.
+        assert_eq!(
+            app.online_now_playing.as_ref().map(|t| t.id.clone()),
+            Some("vid1".to_owned())
+        );
+        assert!(app.stream_buffering);
+        assert_eq!(app.active_track_key.as_deref(), Some("yt:vid1"));
+        assert!(app.online_error.is_none());
+
+        // Clicking the local row 0 instead uses the local path, still
+        // starting at that row with the full queue.
+        app.play_playlist_track(&tracks, 0);
+        assert!(app.online_now_playing.is_none());
+        assert_eq!(app.current_track_id, Some(local_ids[0]));
+        assert_eq!(app.queue_index, Some(0));
+        assert_eq!(app.playback_queue.len(), 3);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -25,9 +25,8 @@ fn main() -> eframe::Result {
         "rustify-player",
         options,
         Box::new(|cc| {
-            install_segoe_ui_primary(&cc.egui_ctx);
+            install_fonts(&cc.egui_ctx);
             app::PlayerApp::configure_style(&cc.egui_ctx);
-            install_cjk_font_fallback(&cc.egui_ctx);
             Ok(Box::new(app::PlayerApp::new()))
         }),
     )
@@ -162,76 +161,98 @@ fn sonora_window_icon() -> egui::IconData {
     }
 }
 
-/// Load Windows **Segoe UI** as the PRIMARY proportional font, keeping all
-/// egui built-in fonts in the fallback chain (so CJK text and symbols
-/// continue rendering via `install_cjk_font_fallback`). Falls back cleanly
-/// to egui's default font when `segoeui.ttf` isn't present.
-fn install_segoe_ui_primary(ctx: &egui::Context) {
-    let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") else {
-        eprintln!("fonts: segoeui.ttf not found; using egui default font");
-        return;
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "segoe_ui".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    // Index 0: Segoe UI is tried first for every proportional glyph; egui's
-    // defaults follow as fallback.
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "segoe_ui".to_owned());
-    ctx.set_fonts(fonts);
-    eprintln!("fonts: Segoe UI primary loaded");
-}
-
-/// Load a Windows CJK system font as a fallback so Chinese/Japanese/Korean
-/// song titles, artists, and lyrics render properly instead of `□` boxes.
-/// The font is read from disk at startup (not bundled), so the .exe stays
-/// small; English text keeps egui's crisp default font, with CJK glyphs
-/// falling back cleanly.
-fn install_cjk_font_fallback(ctx: &egui::Context) {
+/// Build the full font stack in ONE `FontDefinitions` and one `set_fonts`
+/// call. Every stage appends to the same definitions; a later
+/// `set_fonts(defaults)` would wipe earlier ones, so splitting this into
+/// separate install functions would drop Segoe UI / CJK silently.
+///
+/// Chain per family (first font that has the glyph wins):
+/// 1. Segoe UI (Windows primary, proportional only) — Latin UI text
+/// 2. egui's built-in defaults
+/// 3. Chinese CJK fallback (YaHei / SimSun / ...) — Han ideographs
+/// 4. Korean fallback (Malgun Gothic / Gulim) — Hangul
+/// 5. Japanese fallback (Yu Gothic / Meiryo) — kana + kanji variants
+///
+/// All system fonts are read from disk at startup (not bundled), and every
+/// candidate is skipped gracefully when absent (non-Windows, stripped or
+/// custom installs), so this never panics.
+fn install_fonts(ctx: &egui::Context) {
+    const SEGOE_UI: &str = r"C:\Windows\Fonts\segoeui.ttf";
     // Checked in order of typographic quality for Chinese UI text.
-    const CANDIDATES: [&str; 5] = [
+    const CHINESE_CANDIDATES: [&str; 5] = [
         r"C:\Windows\Fonts\msyh.ttc",     // Microsoft YaHei
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simsun.ttc",   // SimSun
         r"C:\Windows\Fonts\simhei.ttf",   // SimHei
         r"C:\Windows\Fonts\msgothic.ttc", // MS Gothic (Japanese fallback)
     ];
-    let Some(path) = CANDIDATES
-        .iter()
-        .find(|p| std::path::Path::new(p).is_file())
-    else {
-        eprintln!("fonts: no Windows CJK font found; CJK text may show boxes");
-        return;
-    };
-    let Ok(bytes) = std::fs::read(path) else {
-        eprintln!("fonts: cannot read {path}");
-        return;
-    };
+    // The Chinese fonts above lack Hangul, which renders as `□□□`.
+    const KOREAN_CANDIDATES: [&str; 2] = [
+        r"C:\Windows\Fonts\malgun.ttf", // Malgun Gothic (standard Korean)
+        r"C:\Windows\Fonts\gulim.ttc",  // Gulim (older Korean fallback)
+    ];
+    const JAPANESE_CANDIDATES: [&str; 2] = [
+        r"C:\Windows\Fonts\YuGothR.ttc", // Yu Gothic
+        r"C:\Windows\Fonts\meiryo.ttc",  // Meiryo
+    ];
 
     let mut fonts = egui::FontDefinitions::default();
-    // .ttc files are font collections: index 0 picks the first face.
-    // .ttc files are font collections; egui reads face index 0 by default.
-    fonts.font_data.insert(
-        "cjk_fallback".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    // Append (not prepend) so English keeps the default font and CJK
-    // characters fall back cleanly.
-    for family in [
-        egui::FontFamily::Proportional,
-        egui::FontFamily::Monospace,
-    ] {
+    let mut installed = Vec::new();
+
+    // --- Segoe UI as proportional primary (index 0) ---
+    if let Ok(bytes) = std::fs::read(SEGOE_UI) {
+        fonts.font_data.insert(
+            "segoe_ui".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
         fonts
             .families
-            .entry(family)
+            .entry(egui::FontFamily::Proportional)
             .or_default()
-            .push("cjk_fallback".to_owned());
+            .insert(0, "segoe_ui".to_owned());
+        installed.push(SEGOE_UI);
+    } else {
+        eprintln!("fonts: segoeui.ttf not found; using egui default font");
     }
+
+    // --- CJK fallbacks, appended so Latin keeps the primary font ---
+    for (key, candidates) in [
+        ("cjk_fallback", &CHINESE_CANDIDATES[..]),
+        ("korean_fallback", &KOREAN_CANDIDATES[..]),
+        ("japanese_fallback", &JAPANESE_CANDIDATES[..]),
+    ] {
+        let Some(path) = candidates
+            .iter()
+            .find(|p| std::path::Path::new(p).is_file())
+        else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            eprintln!("fonts: cannot read {path}");
+            continue;
+        };
+        fonts.font_data.insert(
+            key.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        // .ttc files are font collections; egui reads face index 0 by default.
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+        ] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push(key.to_owned());
+        }
+        installed.push(path);
+    }
+
     ctx.set_fonts(fonts);
-    eprintln!("fonts: CJK fallback loaded from {path}");
+    if installed.is_empty() {
+        eprintln!("fonts: no Windows system fonts loaded; CJK may show boxes");
+    } else {
+        eprintln!("fonts: loaded from {}", installed.join(", "));
+    }
 }

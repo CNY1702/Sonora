@@ -78,6 +78,11 @@ impl Playlist {
     /// Resolve the playlist's track list against the current library, in
     /// playlist order. Keys whose tracks were genuinely deleted from disk
     /// resolve to nothing and are skipped for playback.
+    ///
+    /// (Playback goes through `resolve_full` + app-side queue building, so
+    /// online tracks are handled too; this local-only variant is retained
+    /// for potential external uses.)
+    #[allow(dead_code)]
     pub fn resolve<'a>(&self, library: &'a Library) -> Vec<&'a Track> {
         self.track_keys
             .iter()
