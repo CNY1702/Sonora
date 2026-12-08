@@ -343,6 +343,11 @@ pub struct AudioPlayer {
     /// re-resolve and re-dispatch the stream at the exact position, so
     /// switching devices never loses the song.
     pending_online_resume: Option<(Duration, bool)>,
+    /// True while a startup session restore is in flight: sources are
+    /// appended PAUSED and SILENT (volume 0) so the freshly-decoded audio
+    /// never pops out loud before the seek lands; the volume is restored
+    /// only after pause + try_seek have completed.
+    silent_restore: bool,
 }
 
 impl Default for AudioPlayer {
@@ -380,6 +385,7 @@ impl AudioPlayer {
             last_tick: None,
             selected_output: None,
             pending_online_resume: None,
+            silent_restore: false,
         }
     }
 
@@ -563,11 +569,26 @@ impl AudioPlayer {
             self.abort_current_stream();
             if let Some(player) = self.live_player() {
                 player.stop();
+                // Startup session restore: a rodio sink starts playing the
+                // moment append() is called. Pause AND mute BEFORE the
+                // append so the freshly-decoded audio never pops out loud;
+                // the seek + volume restore happen in finish_silent_restore.
+                if self.silent_restore {
+                    player.set_volume(0.0);
+                    player.pause();
+                }
                 player.append(decoder);
-                player.set_volume(self.effective_volume());
-                player.play();
+                if !self.silent_restore {
+                    player.set_volume(self.effective_volume());
+                    player.play();
+                }
             }
-            self.transport = Transport::Playing;
+            if self.silent_restore {
+                // Park paused until finish_silent_restore seeks + resumes.
+                self.transport = Transport::Paused;
+            } else {
+                self.transport = Transport::Playing;
+            }
             self.source = PlaybackSource::File(path.to_path_buf());
             self.current_path = Some(path.to_path_buf());
             self.streaming = false;
@@ -623,10 +644,23 @@ impl AudioPlayer {
             Backend::Live { player, .. } => {
                 let reported = decoder.total_duration().unwrap_or(Duration::ZERO);
                 player.stop();
+                // Startup session restore: pause AND mute BEFORE the append
+                // so the stream's first decoded samples stay silent until
+                // the seek lands and the volume is restored.
+                if self.silent_restore {
+                    player.set_volume(0.0);
+                    player.pause();
+                }
                 player.append(decoder);
-                player.set_volume(self.effective_volume());
-                player.play();
-                self.transport = Transport::Playing;
+                if !self.silent_restore {
+                    player.set_volume(self.effective_volume());
+                    player.play();
+                }
+                if self.silent_restore {
+                    self.transport = Transport::Paused;
+                } else {
+                    self.transport = Transport::Playing;
+                }
                 self.source = PlaybackSource::OnlineBytes;
                 self.current_path = None;
                 self.streaming = true;
@@ -714,6 +748,48 @@ impl AudioPlayer {
         }
         self.transport = Transport::Paused;
         self.last_tick = None;
+    }
+
+    /// Begin a startup session restore: subsequent `play_file` /
+    /// `play_audio_stream` calls append their source PAUSED and SILENT
+    /// (volume 0.0) so nothing is audible while the decoder spins up and
+    /// the saved position is sought. MUST be followed by
+    /// `finish_silent_restore` (which restores the user's volume; calling
+    /// `play()` remains the app's decision based on `was_playing`).
+    pub fn begin_silent_restore(&mut self) {
+        self.silent_restore = true;
+        if let Some(player) = self.live_player() {
+            // Mute the shared sink immediately: any previously queued
+            // audio (and the next append) stays silent.
+            player.set_volume(0.0);
+            player.pause();
+        }
+    }
+
+    /// True while the silent-restore window is open (appends are paused
+    /// + muted).
+    pub fn is_silent_restore_active(&self) -> bool {
+        self.silent_restore
+    }
+
+    /// End the silent-restore window: seek to `position` while still
+    /// paused and muted, then restore the user's volume. The ~5ms rodio
+    /// control polling guarantees the mute was applied before any sample
+    /// of the appended source could sound. Auto-resume (play()) is NOT
+    /// called here — the caller plays explicitly when `was_playing` was
+    /// true (with the volume already restored, so no pop is possible).
+    pub fn finish_silent_restore(&mut self, position: Duration) {
+        let was_silent = self.silent_restore;
+        self.silent_restore = false;
+        let Some(player) = self.live_player() else {
+            return;
+        };
+        if was_silent {
+            // Seek while paused + muted: no audible fragment is emitted.
+            let _ = player.try_seek(position);
+            // Restore the user's volume only AFTER pause + seek completed.
+            player.set_volume(self.effective_volume());
+        }
     }
 
     /// Reset transport to the start of the loaded track.

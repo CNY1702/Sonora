@@ -1,7 +1,7 @@
 //! App-state persistence: everything worth keeping across restarts (added
 //! folders, custom playlists, liked tracks, volume/mute, cached online
-//! lyrics) serialized to `%APPDATA%\rustify-player\state.json`, falling back
-//! to `./rustify_state.json` when `APPDATA` is unavailable.
+//! lyrics) serialized to `%APPDATA%\Sonora\state.json`, falling back to
+//! `./rustify_state.json` when `APPDATA` is unavailable.
 
 use serde::{Deserialize, Serialize};
 
@@ -62,21 +62,86 @@ fn default_volume() -> f32 {
     0.8
 }
 
-/// Preferred state file location, or the portable fallback path.
-pub fn state_path() -> std::path::PathBuf {
+/// The app's data directory: `%APPDATA%\Sonora` (created on demand), or the
+/// current directory when `APPDATA` is unavailable (portable fallback).
+/// Tests set `SONORA_DATA_DIR` to a process-unique temp dir so `cargo test`
+/// can NEVER touch the real user data.
+fn data_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("SONORA_DATA_DIR") {
+        if !dir.is_empty() {
+            let path = std::path::PathBuf::from(&dir);
+            let _ = std::fs::create_dir_all(&path);
+            return path;
+        }
+    }
     match std::env::var("APPDATA") {
         Ok(appdata) if !appdata.is_empty() => {
-            std::path::PathBuf::from(appdata)
-                .join("rustify-player")
-                .join("state.json")
+            let dir = std::path::PathBuf::from(appdata).join("Sonora");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
         }
-        _ => std::path::PathBuf::from("./rustify_state.json"),
+        _ => std::path::PathBuf::from("."),
     }
+}
+
+/// One-time migration: when `data_dir` has no `state.json` yet, copy legacy
+/// files from the old locations — the previous `%APPDATA%\rustify-player`
+/// directory, the executable's directory, or the current working directory
+/// — so existing playlists/likes/volume survive the move. Skipped entirely
+/// under `SONORA_DATA_DIR` (tests must never read user data either).
+fn migrate_legacy_files() {
+    if std::env::var("SONORA_DATA_DIR").map(|d| !d.is_empty()).unwrap_or(false) {
+        return;
+    }
+    let target = data_dir().join("state.json");
+    if target.exists() {
+        return;
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            candidates.push(
+                std::path::PathBuf::from(appdata)
+                    .join("rustify-player")
+                    .join("state.json"),
+            );
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("rustify_state.json"));
+            candidates.push(parent.join("state.json"));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("./rustify_state.json"));
+    candidates.push(std::path::PathBuf::from("./state.json"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("rustify_state.json"));
+        candidates.push(cwd.join("state.json"));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            if std::fs::copy(&candidate, &target).is_ok() {
+                eprintln!(
+                    "persist: migrated {} -> {}",
+                    candidate.display(),
+                    target.display()
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Preferred state file location, or the portable fallback path.
+pub fn state_path() -> std::path::PathBuf {
+    data_dir().join("state.json")
 }
 
 /// Load persisted state; `None` when no readable state file exists yet, so
 /// the caller keeps its built-in demo content on first launch.
 pub fn load_state() -> Option<PersistedState> {
+    migrate_legacy_files();
     let path = state_path();
     let text = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str(&text).ok()
@@ -142,12 +207,7 @@ pub struct PersistedPlaybackState {
 
 /// Preferred playback-state file location (same directory as `state.json`).
 pub fn playback_state_path() -> std::path::PathBuf {
-    match std::env::var("APPDATA") {
-        Ok(appdata) if !appdata.is_empty() => std::path::PathBuf::from(appdata)
-            .join("rustify-player")
-            .join("playback_state.json"),
-        _ => std::path::PathBuf::from("./rustify_playback_state.json"),
-    }
+    data_dir().join("playback_state.json")
 }
 
 /// Load the saved playback session; `None` when no readable file exists.
@@ -170,5 +230,118 @@ pub fn save_playback_state(state: &PersistedPlaybackState) {
             }
         }
         Err(err) => eprintln!("persist: cannot serialize playback state: {err}"),
+    }
+}
+
+/// Test-only: redirect the persistence directory to a process-unique temp
+/// folder and clean it up on drop. Every `#[cfg(test)]` that constructs a
+/// `PlayerApp` or triggers a save MUST hold one of these guards, so unit
+/// tests can never read or write the real `%APPDATA%\Sonora`.
+#[cfg(test)]
+pub struct TestDataDirGuard {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl TestDataDirGuard {
+    pub fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "sonora_test_data_{}_{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t").replace("::", "_")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        // Safety: tests run each test body on its own thread; this guard
+        // is created at the very start of the test, before any save can
+        // happen, and no other test thread reads the var concurrently in
+        // a way that matters (each has its own guard).
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("SONORA_DATA_DIR", &dir);
+        }
+        Self { dir }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDataDirGuard {
+    fn drop(&mut self) {
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::remove_var("SONORA_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+impl Default for TestDataDirGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    /// An older/minimal playlist JSON (missing `color` / `track_keys`,
+    /// extra unknown fields) must deserialize cleanly with defaults —
+    /// never fail the whole state load and reset playlists to empty.
+    #[test]
+    fn legacy_playlist_json_migrates_with_defaults() {
+        // Pre-color era format: only name + track_keys.
+        let old = r##"{"playlists":[{"name":"Old Mix","track_keys":["a.mp3"]}]}"##;
+        let state: PersistedState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.playlists.len(), 1);
+        assert_eq!(state.playlists[0].name, "Old Mix");
+        assert_eq!(state.playlists[0].track_keys, vec!["a.mp3"]);
+        assert_eq!(state.playlists[0].color, "#1DB954", "color defaulted");
+
+        // Pre-track_keys era: playlists existed before keys were tracked.
+        let older = r##"{"playlists":[{"name":"Ancient","color":"#FF0000"}]}"##;
+        let state: PersistedState = serde_json::from_str(older).unwrap();
+        assert_eq!(state.playlists[0].track_keys, Vec::<String>::new());
+        assert_eq!(state.playlists[0].color, "#FF0000");
+
+        // Unknown/extra fields must be ignored, not rejected.
+        let future = r##"{"playlists":[{"name":"F","color":"#123456","track_keys":[],"unknown_field":1}],"something_new":true}"##;
+        let state: PersistedState = serde_json::from_str(future).unwrap();
+        assert_eq!(state.playlists[0].name, "F");
+
+        // Empty playlist entry survives (no crash, no reset).
+        let minimal = r#"{"playlists":[{}]}"#;
+        let state: PersistedState = serde_json::from_str(minimal).unwrap();
+        assert_eq!(state.playlists[0].name, "");
+        assert!(state.playlists[0].track_keys.is_empty());
+    }
+
+    /// The test data-dir guard isolates persistence from the real
+    /// %APPDATA%\Sonora: saving inside a guard must write to the temp dir
+    /// only, and the guard removes it on drop.
+    #[test]
+    fn test_data_dir_guard_redirects_persistence() {
+        let real_path = {
+            // Temporarily clear the redirect to learn the real path.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::env::remove_var("SONORA_DATA_DIR");
+            }
+            let p = state_path();
+            unsafe {
+                std::env::set_var("SONORA_DATA_DIR", "placeholder-unused");
+            }
+            p
+        };
+        let guard = TestDataDirGuard::new();
+        let redirected = state_path();
+        assert_ne!(redirected, real_path, "guard must redirect the state path");
+        assert!(redirected.starts_with(std::env::temp_dir()));
+        // A save inside the guard lands in the temp dir, not APPDATA.
+        save_state(&PersistedState::default());
+        assert!(redirected.is_file(), "state written under temp dir");
+        drop(guard);
+        assert!(!redirected.is_file(), "guard cleans up the temp dir");
     }
 }

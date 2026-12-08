@@ -60,6 +60,10 @@ impl Track {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Playlist {
+    /// Defaults to empty so a truncated/malformed entry in an older JSON
+    /// format degrades to a harmless empty playlist instead of failing the
+    /// whole state load and resetting every playlist to default.
+    #[serde(default)]
     pub name: String,
     /// Accent color used for the sidebar/card badge, stored as `#RRGGBB`.
     #[serde(default = "default_playlist_color")]
@@ -67,6 +71,10 @@ pub struct Playlist {
     /// Tracks are referenced by `Track::stable_key()` — the normalized file
     /// path (or `demo:<title>`) — which survives folder rescans and id
     /// recomputation. NEVER cleared or rewritten during rescans.
+    /// Defaults to empty so an older JSON format without this field (or a
+    /// truncated entry) migrates cleanly instead of failing the whole
+    /// state load and resetting everything to default.
+    #[serde(default)]
     pub track_keys: Vec<String>,
 }
 
