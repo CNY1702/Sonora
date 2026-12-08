@@ -143,8 +143,8 @@ pub struct PlayerApp {
     /// Cache of online-fetched lyrics keyed by track id.
     online_lyrics: crate::lyrics::OnlineLyricsCache,
     /// Results arriving from background LRCLIB fetch threads.
-    lyrics_rx: std::sync::mpsc::Receiver<(u32, crate::lyrics::LyricsFetch)>,
-    lyrics_tx: std::sync::mpsc::Sender<(u32, crate::lyrics::LyricsFetch)>,
+    lyrics_rx: std::sync::mpsc::Receiver<(u32, u64, crate::lyrics::LyricsFetch)>,
+    lyrics_tx: std::sync::mpsc::Sender<(u32, u64, crate::lyrics::LyricsFetch)>,
     /// UI context, captured on the first frame for repaint wakeups from
     /// background threads.
     egui_ctx: Option<egui::Context>,
@@ -277,6 +277,10 @@ pub struct PlayerApp {
     stream_prefetch: crate::youtube::PrefetchCache,
     /// Video ids currently resolving/loading (spinner state).
     yt_loading: std::collections::HashSet<String>,
+    /// Incoming auto-heal metadata results: fully refreshed OnlineTrack for
+    /// a video id whose saved metadata was stale/placeholder.
+    yt_meta_rx: std::sync::mpsc::Receiver<Result<crate::youtube::OnlineTrack, String>>,
+    yt_meta_tx: std::sync::mpsc::Sender<Result<crate::youtube::OnlineTrack, String>>,
     /// Incoming download outcomes: (video id, saved title, folder, outcome).
     yt_download_rx: std::sync::mpsc::Receiver<(String, String, std::path::PathBuf, crate::youtube::DownloadOutcome)>,
     yt_download_tx: std::sync::mpsc::Sender<(String, String, std::path::PathBuf, crate::youtube::DownloadOutcome)>,
@@ -362,6 +366,25 @@ pub struct PlayerApp {
     /// Key the in-flight/loaded LRCLIB lookup belongs to; a repeated play
     /// of the same online track must NOT restart or clear its lyrics.
     lyrics_fetch_key: Option<String>,
+    /// Strict fetch deduplication key: `"normalized_title|normalized_artist"`
+    /// of the last track a lyrics fetch was (or will be) issued for. Set
+    /// IMMEDIATELY BEFORE spawning the thread, so a fetch can never fire
+    /// twice for the same song no matter how many frames run.
+    lyrics_fetched_key: Option<String>,
+    /// Monotonic id of the latest lyrics request; carried in the channel
+    /// message and compared on arrival so stale/out-of-order responses
+    /// (from a superseded request) are dropped instead of overwriting the
+    /// panel.
+    lyrics_request_id: u64,
+    /// Resume to apply when the next prepared online stream starts:
+    /// (position in seconds, was_playing). Set by device switching and
+    /// reopen-resume so the song continues exactly where it left off.
+    pending_stream_seek: Option<(f64, bool)>,
+    /// Wall-clock time of the last playback-state save (5s throttle).
+    last_playback_save: Option<std::time::Instant>,
+    /// Signature of the last saved playback session (queue index, transport,
+    /// active key) so pause/resume/track-changes save immediately.
+    last_playback_sig: String,
 }
 
 impl Default for PlayerApp {
@@ -380,6 +403,7 @@ impl Default for PlayerApp {
         let (yt_download_tx, yt_download_rx) = std::sync::mpsc::channel();
         let (yt_radio_tx, yt_radio_rx) = std::sync::mpsc::channel();
         let (thumbnail_tx, thumbnail_rx) = std::sync::mpsc::channel();
+        let (yt_meta_tx, yt_meta_rx) = std::sync::mpsc::channel();
         Self {
             page: Page::Home,
             library: Library::placeholder(),
@@ -439,6 +463,8 @@ impl Default for PlayerApp {
             yt_stream_rx,
             yt_stream_tx,
             yt_loading: std::collections::HashSet::new(),
+            yt_meta_rx,
+            yt_meta_tx,
             yt_download_rx,
             yt_download_tx,
             yt_downloading: std::collections::HashSet::new(),
@@ -468,10 +494,15 @@ impl Default for PlayerApp {
             keep_awake_active: false,
             active_track_key: None,
             lyrics_fetch_key: None,
+            lyrics_fetched_key: None,
+            lyrics_request_id: 0,
             online_now_playing: None,
             search_cache: std::collections::HashMap::new(),
             stream_prefetch: crate::youtube::PrefetchCache::new(),
             stream_buffering: false,
+            pending_stream_seek: None,
+            last_playback_save: None,
+            last_playback_sig: String::new(),
         }
     }
 }
@@ -480,6 +511,7 @@ impl PlayerApp {
     pub fn new() -> Self {
         let mut app = Self::default();
         app.restore_state();
+        app.restore_playback_state();
         app
     }
 
@@ -597,6 +629,7 @@ impl PlayerApp {
                 title: t.title.clone(),
                 artist: t.channel.clone(),
                 duration_secs: t.duration_secs,
+                thumbnail_url: t.thumbnail_url.clone(),
             })
             .collect();
         let lyrics = self
@@ -657,6 +690,203 @@ impl PlayerApp {
     /// Write the current state to disk (called after every relevant change).
     fn save_state(&self) {
         crate::persist::save_state(&self.build_state());
+    }
+
+    // ------------------------------------------------------------------
+    // Playback session persistence (playback_state.json): last queue,
+    // current track, position, and play state, so reopening Sonora
+    // resumes exactly where the user left off.
+    // ------------------------------------------------------------------
+
+    /// One persisted queue entry from the current unified queue.
+    fn persisted_queue_item(&self, item: &QueueItem) -> crate::persist::PersistedQueueItem {
+        match item {
+            QueueItem::Local(id) => {
+                // Local tracks resolve by stable key against the restored
+                // library on startup; metadata is saved alongside so the
+                // UI can render before the folders finish scanning.
+                let (key, title, artist, duration) = self
+                    .library
+                    .track(*id)
+                    .map(|t| {
+                        (
+                            format!("loc:{}", t.stable_key()),
+                            t.title.clone(),
+                            t.artist.clone(),
+                            t.duration_secs,
+                        )
+                    })
+                    .unwrap_or((String::new(), String::new(), String::new(), 0));
+                crate::persist::PersistedQueueItem {
+                    key,
+                    title,
+                    artist,
+                    duration_secs: duration,
+                    thumbnail_url: None,
+                }
+            }
+            QueueItem::Online(t) => crate::persist::PersistedQueueItem {
+                key: format!("yt:{}", t.id),
+                title: t.title.clone(),
+                artist: t.channel.clone(),
+                duration_secs: t.duration_secs,
+                thumbnail_url: t.thumbnail_url.clone(),
+            },
+        }
+    }
+
+    /// Serialize the live playback session to `playback_state.json`.
+    fn save_playback_state(&self) {
+        let queue: Vec<crate::persist::PersistedQueueItem> = self
+            .playback_queue
+            .iter()
+            .map(|item| self.persisted_queue_item(item))
+            .collect();
+        let was_playing = self.player.transport == Transport::Playing;
+        let state = crate::persist::PersistedPlaybackState {
+            queue,
+            current_index: self.queue_index,
+            position_secs: self.player.position().as_secs_f64(),
+            was_playing,
+            repeat_mode: match self.repeat_mode {
+                RepeatMode::Off => 0,
+                RepeatMode::All => 1,
+                RepeatMode::One => 2,
+            },
+            shuffle: self.shuffle,
+        };
+        crate::persist::save_playback_state(&state);
+    }
+
+    /// Periodic + change-driven playback-state save, called once per frame.
+    /// Saves immediately on any transport/track/queue change and at most
+    /// every 5 seconds while playing (so the position stays fresh).
+    fn tick_playback_state(&mut self) {
+        let active = self.current_track_id.is_some() || self.online_now_playing.is_some();
+        if !active && self.playback_queue.is_empty() {
+            return;
+        }
+        let sig = format!(
+            "{:?}|{:?}|{}|{}",
+            self.queue_index,
+            self.player.transport,
+            self.active_track_key.clone().unwrap_or_default(),
+            self.playback_queue.len(),
+        );
+        let due_periodic = self
+            .last_playback_save
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+            .unwrap_or(true);
+        if sig != self.last_playback_sig || (self.player.transport == Transport::Playing && due_periodic)
+        {
+            self.last_playback_sig = sig;
+            self.last_playback_save = Some(std::time::Instant::now());
+            self.save_playback_state();
+        }
+    }
+
+    /// Restore the last playback session on startup: rebuild the unified
+    /// queue (online entries from saved metadata; local entries re-resolved
+    /// against the restored library by stable key), park the current index,
+    /// and re-dispatch the active track so it seeks right back to the saved
+    /// position (auto-resuming when it was playing at exit). Silent no-op
+    /// without a saved session or when nothing was active.
+    fn restore_playback_state(&mut self) {
+        let Some(saved) = crate::persist::load_playback_state() else {
+            return;
+        };
+        if saved.queue.is_empty() {
+            return;
+        }
+        let Some(current_index) = saved.current_index else {
+            return;
+        };
+        if current_index >= saved.queue.len() {
+            return;
+        }
+        // Rebuild the unified queue.
+        let mut rebuilt: Vec<QueueItem> = Vec::new();
+        let mut mapping: Vec<Option<usize>> = Vec::new();
+        for item in &saved.queue {
+            if let Some(id_str) = item.key.strip_prefix("yt:") {
+                let id = id_str.to_owned();
+                // Prefer the restored registry entry (real metadata wins);
+                // fall back to the inline saved metadata.
+                let track = self
+                    .online_tracks
+                    .get(&format!("yt:{id}"))
+                    .cloned()
+                    .unwrap_or_else(|| crate::youtube::OnlineTrack {
+                        id: id.clone(),
+                        title: if item.title.is_empty() {
+                            id.clone()
+                        } else {
+                            item.title.clone()
+                        },
+                        channel: if item.artist.is_empty() {
+                            "Unknown artist".to_owned()
+                        } else {
+                            item.artist.clone()
+                        },
+                        raw_channel: item.artist.clone(),
+                        duration_secs: item.duration_secs,
+                        thumbnail_url: item.thumbnail_url.clone(),
+                    });
+                mapping.push(Some(rebuilt.len()));
+                rebuilt.push(QueueItem::Online(track));
+            } else if let Some(stable_key) = item.key.strip_prefix("loc:") {
+                if let Some(track) = self.library.track_by_key(stable_key) {
+                    mapping.push(Some(rebuilt.len()));
+                    rebuilt.push(QueueItem::Local(track.id));
+                } else {
+                    // File missing since last run: skip this entry.
+                    mapping.push(None);
+                }
+            } else {
+                mapping.push(None);
+            }
+        }
+        // Current index must survive rebuilds (entries may have been
+        // dropped when their files vanished).
+        let Some(new_index) = mapping[current_index] else {
+            return;
+        };
+        self.playback_queue = rebuilt;
+        self.queue_index = Some(new_index);
+        self.repeat_mode = match saved.repeat_mode {
+            1 => RepeatMode::All,
+            2 => RepeatMode::One,
+            _ => RepeatMode::Off,
+        };
+        self.shuffle = saved.shuffle;
+        // Restore the active track: seek back to the saved position and
+        // auto-resume when it was playing at exit.
+        let position_secs = saved.position_secs.max(0.0);
+        match self.playback_queue[new_index].clone() {
+            QueueItem::Local(id) => {
+                self.begin_queue_navigation();
+                self.play_track(id);
+                self.end_queue_navigation();
+                if position_secs > 0.5 && !self.player.duration.is_zero() {
+                    let fraction =
+                        (position_secs / self.player.duration.as_secs_f64()).clamp(0.0, 0.999);
+                    self.player.seek(fraction as f32);
+                }
+                if !saved.was_playing {
+                    self.player.pause();
+                }
+            }
+            QueueItem::Online(track) => {
+                self.pending_stream_seek = Some((position_secs, saved.was_playing));
+                self.stream_buffering = true;
+                self.play_online_track(
+                    track.id.clone(),
+                    track.title.clone(),
+                    track.channel.clone(),
+                    track.duration_secs,
+                );
+            }
+        }
     }
 
     /// Restore persisted state: playlists, likes, volume, cached lyrics, and
@@ -771,7 +1001,7 @@ impl PlayerApp {
                     title: saved_track.title.clone(),
                     channel: saved_track.artist.clone(),
                     duration_secs: saved_track.duration_secs,
-                    thumbnail_url: None,
+                    thumbnail_url: saved_track.thumbnail_url.clone(),
                 },
             );
         }
@@ -786,6 +1016,249 @@ impl PlayerApp {
                 }
             } else if let Some(track) = self.library.track_by_key(key) {
                 self.favorites.insert(track.id);
+            }
+        }
+        // Auto-heal stale saved online entries (placeholder titles, raw
+        // video ids, missing durations): queue background yt-dlp metadata
+        // lookups that refresh the registry AND save it back to disk so the
+        // real song names persist forever.
+        self.spawn_metadata_heals();
+    }
+
+    /// True when a saved online track still shows raw/placeholder metadata
+    /// (title == video id, "Unknown artist" channel, or zero duration) and
+    /// needs a background metadata lookup.
+    fn track_needs_heal(track: &crate::youtube::OnlineTrack) -> bool {
+        track.channel == "Unknown artist"
+            || track.channel.is_empty()
+            || track.title == track.id
+            || track.duration_secs == 0
+    }
+
+    /// Spawn one background `yt-dlp --dump-json` metadata lookup for every
+    /// registered online track that needs healing. Each completion channel
+    /// message applies the fresh title/artist/duration/thumbnail to the
+    /// registry (and to any queue copies) and saves `state.json` back to
+    /// disk immediately. No-op when yt-dlp is missing or nothing is stale.
+    fn spawn_metadata_heals(&mut self) {
+        let Some((cmd, _)) = self.ytdlp.clone() else {
+            return;
+        };
+        let stale: Vec<String> = self
+            .online_tracks
+            .values()
+            .filter(|t| Self::track_needs_heal(t))
+            .map(|t| t.id.clone())
+            .collect();
+        for id in stale {
+            self.spawn_metadata_heal(&cmd, &id);
+        }
+    }
+
+    /// Heal one video id: skip when already fresh or already healing.
+    fn spawn_metadata_heal(
+        &mut self,
+        cmd: &crate::youtube::CommandTemplate,
+        id: &str,
+    ) {
+        if let Some(existing) = self.online_tracks.get(&format!("yt:{id}")) {
+            if !Self::track_needs_heal(existing) {
+                return;
+            }
+        }
+        if self.yt_loading.contains(id) {
+            return;
+        }
+        let ctx = self.egui_ctx.clone();
+        let tx = self.yt_meta_tx.clone();
+        let cmd = cmd.clone();
+        let id = id.to_owned();
+        self.yt_loading.insert(id.clone());
+        let cmd = cmd.clone();
+        let tx = tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+                // One `--dump-json --no-download` call yields the real
+                // title, channel (artist), duration and thumbnail.
+                let url = format!("https://www.youtube.com/watch?v={id}");
+                let result = (|| -> Result<crate::youtube::OnlineTrack, String> {
+                    let output = cmd
+                        .command()
+                        .arg("--dump-json")
+                        .arg("--no-download")
+                        .arg("--no-warnings")
+                        .arg(&url)
+                        .output()
+                        .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let first = stderr.lines().next().unwrap_or("yt-dlp error");
+                        return Err(first.to_owned());
+                    }
+                    let value: serde_json::Value = serde_json::from_str(
+                        String::from_utf8_lossy(&output.stdout).trim(),
+                    )
+                    .map_err(|e| format!("metadata parse failed: {e}"))?;
+                    let title = value
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&id)
+                        .to_owned();
+                    let artist = value
+                        .get("channel")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown artist")
+                        .to_owned();
+                    let duration_secs = value
+                        .get("duration")
+                        .and_then(|v| v.as_f64())
+                        .map(|s| s.round() as u32)
+                        .unwrap_or(0);
+                    let thumbnail_url = value
+                        .get("thumbnail")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    Ok(crate::youtube::OnlineTrack {
+                        id: id.clone(),
+                        title,
+                        channel: artist.clone(),
+                        raw_channel: artist,
+                        duration_secs,
+                        thumbnail_url,
+                    })
+                })();
+                let _ = tx.send(result);
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            });
+    }
+
+    /// Drain auto-heal metadata results: refresh the registry entry (plus
+    /// any `online_now_playing` / queue copies of the same video id) and
+    /// save `state.json` immediately so healed metadata persists forever.
+    fn poll_yt_metadata(&mut self) {
+        let mut healed = false;
+        while let Ok(result) = self.yt_meta_rx.try_recv() {
+            let Ok(track) = result else {
+                continue;
+            };
+            let key = format!("yt:{}", track.id);
+            if let Some(existing) = self.online_tracks.get(&key) {
+                // Only apply when it actually fixes something: a heal result
+                // that still looks stale (or repeats real metadata) is not
+                // worth a disk write.
+                let improved = Self::track_needs_heal(existing)
+                    && (!Self::track_needs_heal(&track) || track.title != existing.title);
+                if !improved {
+                    continue;
+                }
+            }
+            self.online_tracks.insert(key.clone(), track.clone());
+            // Mirror the fix into the now-playing entry so the bottom bar
+            // shows the healed title right away.
+            if let Some(np) = &mut self.online_now_playing {
+                if np.id == track.id {
+                    *np = track.clone();
+                }
+            }
+            // Mirror into the playback queue copies.
+            for item in &mut self.playback_queue {
+                if let QueueItem::Online(t) = item {
+                    if t.id == track.id {
+                        *t = track.clone();
+                    }
+                }
+            }
+            healed = true;
+        }
+        if healed {
+            self.save_state();
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Issue (at most ONE) lyrics fetch for the active track, gated by the
+    /// strict `lyrics_fetched_key` dedup key. Runs every frame from
+    /// `update`; a track whose fetch already fired can never fire again
+    /// because the key is stamped BEFORE the thread spawns, and a fetch
+    /// deferred during startup session restore (no UI context yet) or
+    /// placeholder-metadata waits dispatches here once the situation
+    /// resolves.
+    /// Normalized fetch dedup key for a (title, artist) pair:
+    /// `"normalized_title|normalized_artist"`.
+    fn lyrics_dedup_key(title: &str, artist: &str) -> String {
+        let norm = |s: &str| -> String {
+            s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect()
+        };
+        format!("{}|{}", norm(title), norm(artist))
+    }
+
+    /// True when a title looks like a raw 11-character YouTube video id
+    /// (or is empty) — such metadata must never reach the lyrics API.
+    fn is_raw_video_id_title(title: &str) -> bool {
+        let t = title.trim();
+        t.is_empty()
+            || (t.len() == 11
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    }
+
+    /// Issue (at most ONE) lyrics fetch for the active track, gated by the
+    /// strict `lyrics_fetched_key` dedup key. Called every frame from
+    /// `update`; a track whose lyrics fetch already fired can never fire
+    /// again because the dedup key is stamped BEFORE the thread spawns.
+    ///
+    /// Only dispatches when:
+    /// 1. a track is active, AND
+    /// 2. its title is non-empty and not a raw video id (artist is not the
+    ///    "Unknown artist" placeholder), AND
+    /// 3. `lyrics_fetched_key` differs from the current dedup key.
+    ///
+    /// `lyrics_fetched_key` resets only when switching to a genuinely
+    /// different track, or when a placeholder is replaced by real metadata
+    /// for the first time (auto-heal) — which changes the key itself.
+    fn ensure_pending_lyrics_fetch(&mut self) {
+        // Resolve the candidate (title, artist, duration, request channel).
+        let candidate: Option<(String, String, u32, bool)> =
+            if let Some(track) = self.online_now_playing.clone() {
+                // Online track: metadata must be healed/real first.
+                Some((track.title, track.channel, track.duration_secs, true))
+            } else if let Some(track) = self.current_track().cloned() {
+                // Local track: file lyrics absent -> online lookup.
+                Some((track.title, track.artist, track.duration_secs, false))
+            } else {
+                None
+            };
+        let Some((title, artist, duration_secs, is_online)) = candidate else {
+            return;
+        };
+        // Gate 2: never query with raw video ids / empty metadata.
+        if Self::is_raw_video_id_title(&title)
+            || artist.trim().is_empty()
+            || artist == "Unknown artist"
+        {
+            return;
+        }
+        // Gate 3: this exact (title, artist) already fetched — no-op.
+        let key = Self::lyrics_dedup_key(&title, &artist);
+        if self.lyrics_fetched_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        // Stamp the dedup key and bump the request id BEFORE spawning so
+        // the fetch can never double-fire across frames.
+        self.lyrics_fetched_key = Some(key);
+        self.lyrics_request_id += 1;
+        let request_id = self.lyrics_request_id;
+        if is_online {
+            self.lyrics_fetch_key = Some(format!("yt:{}", self.online_now_playing.as_ref().unwrap().id));
+            self.spawn_direct_lyrics_fetch(&title, &artist, duration_secs, request_id);
+        } else {
+            let stable = self.current_track().map(|t| t.stable_key());
+            self.lyrics_fetch_key = stable;
+            if let Some(track) = self.current_track().cloned() {
+                self.spawn_online_lyrics_fetch(&track, request_id);
             }
         }
     }
@@ -915,10 +1388,14 @@ impl PlayerApp {
                 let stable_key = track.stable_key();
                 if let Some(cached) = self.online_lyrics.get(id).or_else(|| self.online_lyrics.get_key(&stable_key)) {
                     self.current_lyrics = cached.clone();
+                    // Cached: this (title, artist) is consumed already.
+                    self.lyrics_fetched_key =
+                        Some(Self::lyrics_dedup_key(&track.title, &track.artist));
                 } else {
-                    // Mark as in-flight and spawn a background LRCLIB fetch.
+                    // Mark as in-flight; the fetch dispatches through the
+                    // strictly-gated per-frame path (this can be before a
+                    // UI context exists during startup restore).
                     self.current_lyrics = crate::lyrics::Lyrics::Searching;
-                    self.spawn_online_lyrics_fetch(&track);
                 }
             }
             match &path {
@@ -944,14 +1421,18 @@ impl PlayerApp {
     }
 
     /// Fire a background thread querying LRCLIB for this track's lyrics.
-    /// The result arrives through `lyrics_rx`; the thread requests a repaint
-    /// on completion so the UI picks it up immediately.
-    fn spawn_online_lyrics_fetch(&self, track: &Track) {
+    /// The result arrives through `lyrics_rx` tagged with `request_id`;
+    /// the thread requests a repaint on completion so the UI picks it up
+    /// immediately. Returns false when the fetch could not be dispatched
+    /// (no UI context yet — e.g. during startup session restore) so the
+    /// caller can retry later with the SAME request id.
+    fn spawn_online_lyrics_fetch(&self, track: &Track, request_id: u64) -> bool {
         let tx = self.lyrics_tx.clone();
-        // No UI context yet (headless/test run): lyrics can't be delivered,
-        // but local playback must still proceed.
+        // No UI context yet (headless/test run): defer — without a repaint
+        // wake-up the result could never reach the UI anyway, and the
+        // panel would stay stuck on "Searching online lyrics...".
         let Some(ctx) = self.egui_ctx.clone() else {
-            return;
+            return false;
         };
         let id = track.id;
         let title = track.title.clone();
@@ -960,17 +1441,27 @@ impl PlayerApp {
         std::thread::spawn(move || {
             let outcome = crate::lyrics::fetch_online(&title, &artist, duration);
             // Always send a completion message so Searching never hangs.
-            let _ = tx.send((id, outcome));
+            let _ = tx.send((id, request_id, outcome));
             // Wake the UI thread right away — don't wait for mouse input.
             ctx.request_repaint();
         });
+        true
     }
 
     /// Drain finished background lyrics fetches; if one matches the current
-    /// track, cache it and display it live.
+    /// request, cache it and display it live. Responses tagged with a
+    /// request id older than `lyrics_request_id` are stale (the track or
+    /// metadata changed mid-flight) and are dropped WITHOUT touching the
+    /// panel or the dedup key — this is what makes per-frame re-dispatch
+    /// impossible.
     fn poll_online_lyrics(&mut self) {
         let mut changed = false;
-        while let Ok((track_id, outcome)) = self.lyrics_rx.try_recv() {
+        while let Ok((track_id, request_id, outcome)) = self.lyrics_rx.try_recv() {
+            // Stale / out-of-order response: a newer request superseded it.
+            // Ignore entirely — do not repaint, do not reset dedup state.
+            if request_id != self.lyrics_request_id {
+                continue;
+            }
             // u32::MAX marks fetches for online (YouTube) tracks, which have
             // no library entry; apply them whenever an online track plays.
             let is_online_fetch = track_id == u32::MAX;
@@ -1011,6 +1502,19 @@ impl PlayerApp {
                 }
                 crate::lyrics::LyricsFetch::Error(err) => {
                     if is_current {
+                        // Rate-limited (HTTP 429): terminal for this
+                        // request — show a clean message and keep the
+                        // dedup key so NO automatic retry can fire.
+                        if crate::lyrics::is_rate_limit_error_pub(&err) {
+                            if is_current {
+                                self.current_lyrics = crate::lyrics::Lyrics::Error(
+                                    "Lyrics temporarily rate-limited — try again shortly"
+                                        .to_owned(),
+                                );
+                            }
+                            changed = true;
+                            continue;
+                        }
                         self.current_lyrics = crate::lyrics::Lyrics::Error(err.clone());
                     }
                     // Errors are not cached: the next play retries, in case
@@ -1337,13 +1841,19 @@ impl PlayerApp {
         if self.stream_buffering {
             // Already loading a track; switching still allowed below.
         }
-        let Some((cmd, _)) = &self.ytdlp else {
+        let Some((cmd, _)) = self.ytdlp.clone() else {
             self.online_error = Some("yt-dlp.exe not found".to_owned());
             return;
         };
         // A new stream clears any stale red error from a previous attempt.
         self.online_error = None;
         self.stream_buffering = true;
+        // Auto-heal: playing a saved-but-stale track (placeholder title /
+        // raw video id / missing duration) also repairs its metadata for
+        // good — the result lands via poll_yt_metadata and is saved to disk.
+        if let Some((heal_cmd, _)) = self.ytdlp.clone() {
+            self.spawn_metadata_heal(&heal_cmd, &video_id);
+        }
         // Stop the previous track and zero the seek bar at once — the old
         // song's timestamp must not linger while "Loading stream..." shows.
         // Duration comes from metadata so the bar length is right away.
@@ -1352,6 +1862,15 @@ impl PlayerApp {
         self.player.reset_for_pending_stream(meta_duration);
         // Assign the stable active key immediately, before buffering starts.
         let track_key = format!("yt:{video_id}");
+        // Switching to a genuinely different track resets the lyrics dedup
+        // key and puts the panel back into Searching; replaying the SAME
+        // track keeps whatever lyrics state it already has.
+        let is_new_track = self.active_track_key.as_deref() != Some(track_key.as_str());
+        if is_new_track {
+            self.lyrics_fetched_key = None;
+            self.lyrics_request_id += 1; // invalidate any in-flight fetch
+            self.current_lyrics = crate::lyrics::Lyrics::Searching;
+        }
         self.active_track_key = Some(track_key.clone());
         // Optimistic now-playing entry so the bottom bar shows intent.
         // Carry the thumbnail URL from the clicked result row if present.
@@ -1368,14 +1887,12 @@ impl PlayerApp {
             duration_secs,
             thumbnail_url,
         });
-        // Lyrics: fetch exactly once per key, in parallel with the audio —
-        // never after it. If this track's lyrics are already loading or
-        // loaded, leave the panel untouched.
-        if self.lyrics_fetch_key.as_deref() != Some(track_key.as_str()) {
-            self.lyrics_fetch_key = Some(track_key);
-            self.current_lyrics = crate::lyrics::Lyrics::Searching;
-            self.spawn_direct_lyrics_fetch(&title, &channel, duration_secs);
-        }
+        // Lyrics: dispatched exactly once per (title, artist) via the
+        // strictly-gated per-frame path — the dedup key is stamped before
+        // the thread spawns so a fetch can never fire twice. Placeholder
+        // metadata (raw video id / "Unknown artist", e.g. a restored
+        // session entry still awaiting its auto-heal) is rejected by the
+        // gate and dispatches once the heal fills in real metadata.
 
         // One background call handles the whole chain: fresh cached URL (if
         // any) → shared prefetch resolve (waits on an in-flight worker's
@@ -1460,12 +1977,15 @@ impl PlayerApp {
     }
 
     /// Fire an LRCLIB fetch for an arbitrary title/channel pair (online
-    /// tracks have no library entry, so no caching by stable key).
-    fn spawn_direct_lyrics_fetch(&self, title: &str, artist: &str, duration_secs: u32) {
-        // No UI context yet (headless/test run): lyrics can't be delivered,
-        // but audio playback must still proceed.
+    /// tracks have no library entry, so no caching by stable key). Returns
+    /// false when no UI context exists yet (startup session restore) so
+    /// the caller can re-dispatch once the first frame runs.
+    fn spawn_direct_lyrics_fetch(&self, title: &str, artist: &str, duration_secs: u32, request_id: u64) -> bool {
+        // No UI context yet (headless/test run): defer the fetch — without
+        // the context the thread could not wake the UI, and the lyrics
+        // panel would stay stuck on "Searching online lyrics..." forever.
         let Some(ctx) = self.egui_ctx.clone() else {
-            return;
+            return false;
         };
         let tx = self.lyrics_tx.clone();
         // u32::MAX is reserved for online playback: the poll handler applies
@@ -1482,9 +2002,13 @@ impl PlayerApp {
         let duration = std::time::Duration::from_secs(u64::from(duration_secs));
         std::thread::spawn(move || {
             let outcome = crate::lyrics::fetch_online(&clean_title, &clean_artist, duration);
-            let _ = tx.send((id, outcome));
+            let _ = tx.send((id, request_id, outcome));
+            // Wake the UI immediately so the panel stops showing
+            // "Searching online lyrics..." the instant lyrics arrive,
+            // even when playback is paused and nothing else repaints.
             ctx.request_repaint();
         });
+        true
     }
 
     /// Drain prepared online streams: refresh the prefetch entry with the
@@ -1525,6 +2049,22 @@ impl PlayerApp {
                         self.stream_buffering = false;
                         self.current_track_id = None;
                         self.queue.clear();
+                        // Seamless resume (device switch or app reopen):
+                        // jump to the saved position and restore the
+                        // play/pause state the session had.
+                        if let Some((pos_secs, resume)) = self.pending_stream_seek.take() {
+                            if pos_secs > 0.5 {
+                                let dur = self.player.duration.as_secs_f64();
+                                if dur > 0.0 {
+                                    let fraction =
+                                        (pos_secs / dur).clamp(0.0, 0.999);
+                                    self.player.seek(fraction as f32);
+                                }
+                            }
+                            if !resume {
+                                self.player.pause();
+                            }
+                        }
                         // Deliberately no lyrics reset here: the LRCLIB fetch
                         // keyed to "yt:<id>" is already Searching/loaded and
                         // must survive the buffer-to-play transition.
@@ -3280,8 +3820,17 @@ impl eframe::App for PlayerApp {
             self.advance_queue();
         }
 
+        // Persist the playback session (immediate on changes, throttled to
+        // 5s while playing) so reopening Sonora resumes where it left off.
+        self.tick_playback_state();
+
         // Pick up finished background LRCLIB fetches.
         self.poll_online_lyrics();
+        // Pick up auto-healed playlist metadata (stale saved online tracks).
+        self.poll_yt_metadata();
+        // Re-dispatch a deferred lyrics fetch once the UI context exists
+        // and the restored track's metadata is valid (startup resume).
+        self.ensure_pending_lyrics_fetch();
         // Pick up YouTube Music radio recommendations.
         self.poll_yt_radio();
         // Pick up completed next-page continuation fetches.
@@ -3396,7 +3945,26 @@ impl eframe::App for PlayerApp {
                     Some(name) => format!("Output: {}", truncate(name, 30.0)),
                     None => "Output: System Default".to_owned(),
                 };
+                // Snapshot what's playing BEFORE the switch: an online
+                // stream can't survive a sink rebuild, so it must be
+                // re-dispatched right after with its exact position.
+                let now_playing_online = self.online_now_playing.clone();
                 self.player.set_output_device(choice);
+                if let Some((pos, resume)) = self.player.take_online_resume() {
+                    if let Some(track) = now_playing_online {
+                        // Seamless device switch: re-resolve the stream and
+                        // seek straight back to the interruption point once
+                        // it starts (auto-resume when it was playing).
+                        self.pending_stream_seek = Some((pos.as_secs_f64(), resume));
+                        self.stream_buffering = true;
+                        self.play_online_track(
+                            track.id.clone(),
+                            track.title.clone(),
+                            track.channel.clone(),
+                            track.duration_secs,
+                        );
+                    }
+                }
                 self.toast = Some((toast_msg, std::time::Instant::now()));
                 close = true;
             }
@@ -3538,6 +4106,14 @@ impl eframe::App for PlayerApp {
         if self.thumbnail_cache.values().any(|t| t.is_none()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
+        // Keep polling while a lyrics fetch is in flight (Searching state)
+        // even when playback is paused: the background thread's
+        // request_repaint wake-up lands on a frame, but a safety timer
+        // guarantees the result is picked up even if that wake-up was
+        // coalesced away (e.g. during a throttled/idle pause).
+        if matches!(self.current_lyrics, crate::lyrics::Lyrics::Searching) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
 
         // Live search: a non-empty query forces the Search Results view
         // (unless a modal is open on top). Clearing it returns to the page.
@@ -3608,6 +4184,12 @@ impl eframe::App for PlayerApp {
         {
             self.handle_play_pause_request();
         }
+    }
+
+    /// Final playback-state save on app close so the next launch resumes
+    /// the exact queue, track, position, and play state.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_playback_state();
     }
 }
 
@@ -8447,6 +9029,7 @@ mod playlist_restore_tests {
                 title: "Known Song".to_owned(),
                 artist: "Known Artist".to_owned(),
                 duration_secs: 180,
+                thumbnail_url: None,
             }],
             volume: 0.8,
             muted: false,
@@ -8472,5 +9055,462 @@ mod playlist_restore_tests {
         assert_eq!(pruned.title, "pruned");
 
         let _ = &mut saved; // keep the local alive for clarity
+    }
+}
+
+#[cfg(test)]
+mod metadata_persistence_tests {
+    use super::*;
+    use crate::library::Playlist;
+    use crate::persist::{PersistedOnlineTrack, PersistedState};
+
+    /// A saved playlist online track (with full metadata incl. thumbnail)
+    /// must retain title/artist/duration/thumbnail across build_state ->
+    /// JSON save -> reload -> apply_saved_state, so reopening Sonora shows
+    /// the real song name instead of the raw 11-char video id.
+    #[test]
+    fn online_track_metadata_survives_json_save_reload() {
+        let mut app = PlayerApp::default();
+        let track = crate::youtube::OnlineTrack {
+            id: "ORrFJ63nlcA".to_owned(),
+            title: "Real Song Name".to_owned(),
+            channel: "Real Artist".to_owned(),
+            raw_channel: "Real Artist".to_owned(),
+            duration_secs: 213,
+            thumbnail_url: Some("https://i.ytimg.com/vi/ORrFJ63nlcA/mqdefault.jpg".to_owned()),
+        };
+        app.online_tracks
+            .insert("yt:ORrFJ63nlcA".to_owned(), track.clone());
+        app.library.playlists.push(Playlist {
+            name: "Mix".to_owned(),
+            color: "#1DB954".to_owned(),
+            track_keys: vec!["yt:ORrFJ63nlcA".to_owned()],
+        });
+
+        // build_state -> serialize -> deserialize (the save/load round trip).
+        let state = app.build_state();
+        let json = serde_json::to_string_pretty(&state).unwrap();
+        let reloaded: PersistedState = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(reloaded.online_tracks.len(), 1);
+        let saved = &reloaded.online_tracks[0];
+        assert_eq!(saved.video_id, "ORrFJ63nlcA");
+        assert_eq!(saved.title, "Real Song Name");
+        assert_eq!(saved.artist, "Real Artist");
+        assert_eq!(saved.duration_secs, 213);
+        assert_eq!(
+            saved.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/ORrFJ63nlcA/mqdefault.jpg")
+        );
+
+        // Applying the reloaded state re-registers the SAME metadata.
+        let mut reloaded = reloaded;
+        let mut app2 = PlayerApp::default();
+        app2.apply_saved_state(&mut reloaded);
+        let restored = app2.online_tracks.get("yt:ORrFJ63nlcA").unwrap();
+        assert_eq!(restored.title, "Real Song Name");
+        assert_eq!(restored.channel, "Real Artist");
+        assert_eq!(restored.duration_secs, 213);
+        assert!(restored.thumbnail_url.is_some());
+        // Fully-healed metadata: no background repair needed.
+        assert!(!PlayerApp::track_needs_heal(restored));
+    }
+
+    /// Stale saved entries (placeholder title == video id, Unknown artist,
+    /// zero duration) must be detected as needing a heal, and healed
+    /// entries must not be flagged.
+    #[test]
+    fn track_needs_heal_detects_placeholder_metadata() {
+        let stale = crate::youtube::OnlineTrack {
+            id: "ORrFJ63nlcA".to_owned(),
+            title: "ORrFJ63nlcA".to_owned(),
+            channel: "Unknown artist".to_owned(),
+            raw_channel: "Unknown artist".to_owned(),
+            duration_secs: 0,
+            thumbnail_url: None,
+        };
+        assert!(PlayerApp::track_needs_heal(&stale));
+        let healed = crate::youtube::OnlineTrack {
+            id: "ORrFJ63nlcA".to_owned(),
+            title: "Real Song".to_owned(),
+            channel: "Real Artist".to_owned(),
+            raw_channel: "Real Artist".to_owned(),
+            duration_secs: 213,
+            thumbnail_url: None,
+        };
+        assert!(!PlayerApp::track_needs_heal(&healed));
+    }
+
+    /// poll_yt_metadata applies the healed metadata to the registry, the
+    /// now-playing entry, and the playback queue, then saves state.json.
+    #[test]
+    fn poll_yt_metadata_updates_registry_queue_and_saves() {
+        let mut app = PlayerApp::default();
+        app.online_tracks.insert(
+            "yt:vid1".to_owned(),
+            crate::youtube::OnlineTrack {
+                id: "vid1".to_owned(),
+                title: "vid1".to_owned(),
+                channel: "Unknown artist".to_owned(),
+                raw_channel: "Unknown artist".to_owned(),
+                duration_secs: 0,
+                thumbnail_url: None,
+            },
+        );
+        app.playback_queue = vec![QueueItem::Online(crate::youtube::OnlineTrack {
+            id: "vid1".to_owned(),
+            title: "vid1".to_owned(),
+            channel: "Unknown artist".to_owned(),
+            raw_channel: "Unknown artist".to_owned(),
+            duration_secs: 0,
+            thumbnail_url: None,
+        })];
+        app.online_now_playing = Some(crate::youtube::OnlineTrack {
+            id: "vid1".to_owned(),
+            title: "vid1".to_owned(),
+            channel: "Unknown artist".to_owned(),
+            raw_channel: "Unknown artist".to_owned(),
+            duration_secs: 0,
+            thumbnail_url: None,
+        });
+
+        // Simulate the background heal result arriving.
+        let healed = crate::youtube::OnlineTrack {
+            id: "vid1".to_owned(),
+            title: "Healed Song".to_owned(),
+            channel: "Healed Artist".to_owned(),
+            raw_channel: "Healed Artist".to_owned(),
+            duration_secs: 195,
+            thumbnail_url: Some("https://i.ytimg.com/vi/vid1/mqdefault.jpg".to_owned()),
+        };
+        app.yt_meta_tx.send(Ok(healed)).unwrap();
+        app.poll_yt_metadata();
+
+        let restored = app.online_tracks.get("yt:vid1").unwrap();
+        assert_eq!(restored.title, "Healed Song");
+        assert_eq!(restored.channel, "Healed Artist");
+        assert_eq!(restored.duration_secs, 195);
+        assert!(restored.thumbnail_url.is_some());
+        // Queue + now-playing mirrors.
+        assert!(
+            matches!(&app.playback_queue[0], QueueItem::Online(t) if t.title == "Healed Song"),
+            "queue copy must be healed too"
+        );
+        assert_eq!(
+            app.online_now_playing.as_ref().unwrap().title,
+            "Healed Song"
+        );
+    }
+}
+
+#[cfg(test)]
+mod playback_state_tests {
+    use super::*;
+    use crate::persist::{PersistedPlaybackState, PersistedQueueItem};
+
+    /// save_playback_state serializes the unified queue with full metadata
+    /// and the round trip through JSON preserves it.
+    #[test]
+    fn playback_state_round_trips_queue_and_position() {
+        let mut app = PlayerApp::default();
+        app.online_tracks.insert(
+            "yt:abc".to_owned(),
+            crate::youtube::OnlineTrack {
+                id: "abc".to_owned(),
+                title: "Song A".to_owned(),
+                channel: "Artist A".to_owned(),
+                raw_channel: "Artist A".to_owned(),
+                duration_secs: 180,
+                thumbnail_url: None,
+            },
+        );
+        app.playback_queue = vec![
+            QueueItem::Online(app.online_tracks["yt:abc"].clone()),
+            QueueItem::Online(crate::youtube::OnlineTrack {
+                id: "def".to_owned(),
+                title: "Song B".to_owned(),
+                channel: "Artist B".to_owned(),
+                raw_channel: "Artist B".to_owned(),
+                duration_secs: 200,
+                thumbnail_url: Some("thumb".to_owned()),
+            }),
+        ];
+        app.queue_index = Some(1);
+        app.player.transport = Transport::Paused;
+        app.player.duration = std::time::Duration::from_secs(200);
+
+        // Serialize via the same per-item mapper save_playback_state uses,
+        // then round trip through JSON.
+        let queue: Vec<PersistedQueueItem> = app
+            .playback_queue
+            .iter()
+            .map(|item| app.persisted_queue_item(item))
+            .collect();
+        let state = PersistedPlaybackState {
+            queue,
+            current_index: app.queue_index,
+            position_secs: 42.5,
+            was_playing: false,
+            repeat_mode: 1,
+            shuffle: true,
+        };
+        let json = serde_json::to_string_pretty(&state).unwrap();
+        let reloaded: PersistedPlaybackState = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(reloaded.queue.len(), 2);
+        assert_eq!(reloaded.queue[0].key, "yt:abc");
+        assert_eq!(reloaded.queue[0].title, "Song A");
+        assert_eq!(reloaded.queue[0].artist, "Artist A");
+        assert_eq!(reloaded.queue[0].duration_secs, 180);
+        assert_eq!(reloaded.queue[1].key, "yt:def");
+        assert_eq!(reloaded.queue[1].thumbnail_url.as_deref(), Some("thumb"));
+        assert_eq!(reloaded.current_index, Some(1));
+        assert!((reloaded.position_secs - 42.5).abs() < 1e-6);
+        assert!(!reloaded.was_playing);
+        assert_eq!(reloaded.repeat_mode, 1);
+        assert!(reloaded.shuffle);
+    }
+
+    /// Persisted local queue entries carry the stable key (`loc:<path>`)
+    /// so a restored session can re-resolve them against the library.
+    #[test]
+    fn playback_state_local_entries_carry_stable_key() {
+        let mut app = PlayerApp::default();
+        let dir = std::env::temp_dir().join(format!("rustify_pbstate_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song_local.mp3");
+        std::fs::write(&file, b"x").unwrap();
+        let track = crate::library::Track {
+            id: crate::library::Track::stable_id(Some(&file), ""),
+            title: "Local Song".to_owned(),
+            artist: "L".to_owned(),
+            album: "A".to_owned(),
+            duration_secs: 90,
+            path: Some(file.clone()),
+            source_id: 1,
+        };
+        app.library.tracks.push(track);
+        app.playback_queue = vec![QueueItem::Local(app.library.tracks[0].id)];
+
+        let item = app.persisted_queue_item(&app.playback_queue[0]);
+        assert_eq!(
+            item.key,
+            format!("loc:{}", file.to_string_lossy().to_lowercase())
+        );
+        assert_eq!(item.title, "Local Song");
+        assert_eq!(item.artist, "L");
+        assert_eq!(item.duration_secs, 90);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PersistedPlaybackState parses from JSON with optional fields absent
+    /// (backward-compatible defaults) and full write -> read matches.
+    #[test]
+    fn playback_state_json_defaults_and_round_trip() {
+        // Minimal JSON: only the queue, everything else defaulted.
+        let json =
+            r#"{"queue":[{"key":"yt:xyz","title":"T","artist":"A","duration_secs":60}]}"#;
+        let state: PersistedPlaybackState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.queue[0].key, "yt:xyz");
+        assert_eq!(state.queue[0].duration_secs, 60);
+        assert_eq!(state.current_index, None);
+        assert_eq!(state.position_secs, 0.0);
+        assert!(!state.was_playing);
+
+        // Full write -> read through serde matches the original.
+        let full = PersistedPlaybackState {
+            queue: vec![PersistedQueueItem {
+                key: "yt:xyz".to_owned(),
+                title: "T".to_owned(),
+                artist: "A".to_owned(),
+                duration_secs: 60,
+                thumbnail_url: None,
+            }],
+            current_index: Some(0),
+            position_secs: 12.0,
+            was_playing: true,
+            repeat_mode: 2,
+            shuffle: false,
+        };
+        let text = serde_json::to_string_pretty(&full).unwrap();
+        let back: PersistedPlaybackState = serde_json::from_str(&text).unwrap();
+        assert!(back.was_playing);
+        assert_eq!(back.repeat_mode, 2);
+        assert_eq!(back.position_secs, 12.0);
+    }
+}
+
+#[cfg(test)]
+mod lyrics_resume_tests {
+    use super::*;
+
+    fn stale_online_track() -> crate::youtube::OnlineTrack {
+        crate::youtube::OnlineTrack {
+            id: "vid9".to_owned(),
+            title: "vid9".to_owned(),
+            channel: "Unknown artist".to_owned(),
+            raw_channel: "Unknown artist".to_owned(),
+            duration_secs: 0,
+            thumbnail_url: None,
+        }
+    }
+
+    fn healed_online_track() -> crate::youtube::OnlineTrack {
+        crate::youtube::OnlineTrack {
+            id: "vid9".to_owned(),
+            title: "Real Song".to_owned(),
+            channel: "Real Artist".to_owned(),
+            raw_channel: "Real Artist".to_owned(),
+            duration_secs: 195,
+            thumbnail_url: None,
+        }
+    }
+
+    /// Placeholder metadata (raw video id / Unknown artist) must never
+    /// trigger a fetch or stamp the dedup key; once the auto-heal fills in
+    /// real metadata, the gated per-frame path dispatches exactly one
+    /// request (request id bumps by exactly 1) and stamps the key.
+    #[test]
+    fn deferred_lyrics_fetch_waits_for_valid_metadata_then_dispatches_once() {
+        let mut app = PlayerApp::default();
+        let track = stale_online_track();
+        app.play_online_track(
+            track.id.clone(),
+            track.title.clone(),
+            track.channel.clone(),
+            track.duration_secs,
+        );
+        assert!(matches!(app.current_lyrics, crate::lyrics::Lyrics::Searching));
+        // Gate rejects placeholder metadata: nothing fetched, no extra id
+        // bump (the switch itself bumped it once to invalidate in-flight
+        // fetches, but no HTTP request may fire).
+        let id_after_switch = app.lyrics_request_id;
+        app.ensure_pending_lyrics_fetch();
+        assert!(app.lyrics_fetched_key.is_none(), "placeholder must not stamp the key");
+        assert_eq!(
+            app.lyrics_request_id, id_after_switch,
+            "no request may fire for garbage metadata"
+        );
+
+        // Heal arrives: real title/artist. The gate passes and dispatches
+        // exactly once (even across many simulated frames).
+        app.online_now_playing = Some(healed_online_track());
+        app.ensure_pending_lyrics_fetch();
+        let key = PlayerApp::lyrics_dedup_key("Real Song", "Real Artist");
+        assert_eq!(app.lyrics_fetched_key.as_deref(), Some(key.as_str()));
+        assert_eq!(
+            app.lyrics_request_id,
+            id_after_switch + 1,
+            "exactly one request for the healed track"
+        );
+        // Every later frame is a strict no-op: NO refetch loop.
+        for _ in 0..50 {
+            app.ensure_pending_lyrics_fetch();
+        }
+        assert_eq!(
+            app.lyrics_request_id,
+            id_after_switch + 1,
+            "dedup key must prevent refetch spam"
+        );
+    }
+
+    /// Stale responses (older request id) must be dropped: they can neither
+    /// change the panel nor restart fetching.
+    #[test]
+    fn stale_lyrics_responses_are_dropped() {
+        let mut app = PlayerApp::default();
+        app.online_now_playing = Some(healed_online_track());
+        app.ensure_pending_lyrics_fetch(); // request_id -> 1
+        assert_eq!(app.lyrics_request_id, 1);
+
+        // A response from request 0 (superseded) must be ignored entirely.
+        app.lyrics_tx
+            .send((u32::MAX, 0, crate::lyrics::LyricsFetch::Error("old error".to_owned())))
+            .unwrap();
+        app.poll_online_lyrics();
+        assert!(
+            !matches!(app.current_lyrics, crate::lyrics::Lyrics::Error(_)),
+            "stale response must not touch the panel"
+        );
+
+        // The current request's outcome still applies.
+        app.lyrics_tx
+            .send((u32::MAX, 1, crate::lyrics::LyricsFetch::NotFound))
+            .unwrap();
+        app.poll_online_lyrics();
+        assert!(matches!(app.current_lyrics, crate::lyrics::Lyrics::None));
+    }
+
+    /// HTTP 429 is terminal for the current key: the panel shows the clean
+    /// rate-limit message and NO automatic retry fires (request id frozen,
+    /// dedup key retained), so duplicate requests can never loop.
+    #[test]
+    fn rate_limit_is_terminal_and_never_retried() {
+        let mut app = PlayerApp::default();
+        app.online_now_playing = Some(healed_online_track());
+        app.ensure_pending_lyrics_fetch(); // request_id -> 1
+        app.lyrics_tx
+            .send((
+                u32::MAX,
+                1,
+                crate::lyrics::LyricsFetch::Error("Lyrics error: http status: 429".to_owned()),
+            ))
+            .unwrap();
+        app.poll_online_lyrics();
+        assert!(
+            matches!(app.current_lyrics, crate::lyrics::Lyrics::Error(ref e)
+                if e.contains("rate-limited")),
+            "clean rate-limit message expected"
+        );
+        // The dedup key is retained and every later frame is a no-op: no
+        // retry storm against the rate-limited API.
+        for _ in 0..50 {
+            app.ensure_pending_lyrics_fetch();
+        }
+        assert_eq!(app.lyrics_request_id, 1, "429 must never trigger a refetch");
+    }
+
+    /// A raw 11-char video-id title (or empty title / Unknown artist) is
+    /// rejected by the gate — it must never reach the lyrics API.
+    #[test]
+    fn raw_video_id_titles_never_fetch() {
+        assert!(PlayerApp::is_raw_video_id_title("ORrFJ63nlcA"));
+        assert!(PlayerApp::is_raw_video_id_title(""));
+        assert!(!PlayerApp::is_raw_video_id_title("My Song Title"));
+        assert!(!PlayerApp::is_raw_video_id_title("Short"));
+
+        let mut app = PlayerApp::default();
+        app.online_now_playing = Some(stale_online_track());
+        app.ensure_pending_lyrics_fetch();
+        assert_eq!(app.lyrics_request_id, 0);
+        assert!(app.lyrics_fetched_key.is_none());
+    }
+
+    /// Switching to a genuinely different track resets the dedup key so
+    /// the new song's lyrics fetch (one request) is allowed.
+    #[test]
+    fn switching_tracks_resets_dedup_key_and_fetches_once() {
+        let mut app = PlayerApp::default();
+        app.online_now_playing = Some(healed_online_track());
+        app.ensure_pending_lyrics_fetch();
+        assert_eq!(app.lyrics_request_id, 1);
+        // Same metadata again: no new request.
+        app.ensure_pending_lyrics_fetch();
+        assert_eq!(app.lyrics_request_id, 1);
+
+        // Different track: key reset (as play_online_track does) then one
+        // new request.
+        app.online_now_playing = Some(crate::youtube::OnlineTrack {
+            id: "vid10".to_owned(),
+            title: "Other Song".to_owned(),
+            channel: "Other Artist".to_owned(),
+            raw_channel: "Other Artist".to_owned(),
+            duration_secs: 200,
+            thumbnail_url: None,
+        });
+        app.ensure_pending_lyrics_fetch();
+        assert_eq!(app.lyrics_request_id, 2, "new track gets exactly one request");
+        let key = PlayerApp::lyrics_dedup_key("Other Song", "Other Artist");
+        assert_eq!(app.lyrics_fetched_key.as_deref(), Some(key.as_str()));
     }
 }

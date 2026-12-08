@@ -338,6 +338,11 @@ pub struct AudioPlayer {
     last_tick: Option<Instant>,
     /// Currently selected output device name; `None` = OS default.
     selected_output: Option<String>,
+    /// Set when a device switch interrupted an ONLINE stream: (position,
+    /// was_playing). The app consumes this via `take_online_resume` to
+    /// re-resolve and re-dispatch the stream at the exact position, so
+    /// switching devices never loses the song.
+    pending_online_resume: Option<(Duration, bool)>,
 }
 
 impl Default for AudioPlayer {
@@ -374,6 +379,7 @@ impl AudioPlayer {
             stream_abort: None,
             last_tick: None,
             selected_output: None,
+            pending_online_resume: None,
         }
     }
 
@@ -483,10 +489,21 @@ impl AudioPlayer {
             if fraction > 0.001 {
                 self.seek(fraction);
             }
+        } else if was_streaming {
+            // Online streams hold a decoder wired to the old mixer: the
+            // app re-resolves and re-dispatches the stream (see
+            // take_online_resume) so the song continues at the exact
+            // position on the new device instead of stopping.
+            self.pending_online_resume = Some((pos, was_playing));
+            // Keep the transport/timing visible while the re-resolve is in
+            // flight: the app will flag buffering and reset as needed.
+            self.transport = Transport::Stopped;
+            self.sim_position = pos;
+            self.duration = duration;
         } else {
-            // Demo / online / unknown source: keep UI timing consistent
-            // via the simulated clock at the same position; playback
-            // state (paused/playing) is preserved so the next play or
+            // Demo / unknown source: keep UI timing consistent via the
+            // simulated clock at the same position; playback state
+            // (paused/playing) is preserved so the next play or
             // re-resolve resumes correctly.
             if was_playing {
                 self.transport = Transport::Playing;
@@ -497,6 +514,12 @@ impl AudioPlayer {
             self.duration = duration;
             self.last_tick = was_playing.then(Instant::now);
         }
+    }
+
+    /// Consume the pending online-stream resume marker set by
+    /// `set_output_device`: (position to seek to, was playing).
+    pub fn take_online_resume(&mut self) -> Option<(Duration, bool)> {
+        self.pending_online_resume.take()
     }
 
     fn live_player(&self) -> Option<&Player> {

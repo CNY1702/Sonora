@@ -91,6 +91,10 @@ struct LrcLibSearchItem {
     /// this as a JSON float (`266.0`), so parse via f64.
     #[serde(default)]
     duration: Option<f64>,
+    #[serde(default)]
+    trackName: Option<String>,
+    #[serde(default)]
+    artistName: Option<String>,
 }
 
 /// Keywords marking YouTube/web-download suffix junk in titles. Includes
@@ -302,19 +306,51 @@ fn split_artist_song(title: &str) -> Option<(String, String)> {
     Some((left.to_owned(), right.to_owned()))
 }
 
-/// Pick the best `/api/search` result: prefer entries with non-empty
-/// `syncedLyrics`, ranking them by how close their `duration` is to the
-/// track's duration (unknown durations sort last). If no synced entry
-/// exists, fall back to the best `plainLyrics` entry the same way.
+/// Pick the best `/api/search` result: prefer entries whose trackName /
+/// artistName EXACTLY match the requested title/artist (case-insensitive)
+/// — this keeps the original-language version of a song and prevents an
+/// English track from swapping to a translated/alternate-language entry —
+/// then rank the remaining candidates by duration closeness. Entries with
+/// synced lyrics always win over plain-text ones at the same tier.
 /// Returns `None` when the list holds nothing usable.
-fn pick_best_search_result(items: &[LrcLibSearchItem], track_duration: Duration) -> Option<LyricsFetch> {
+fn pick_best_search_result(
+    items: &[LrcLibSearchItem],
+    track_duration: Duration,
+    wanted_title: &str,
+    wanted_artist: &str,
+) -> Option<LyricsFetch> {
     let target = track_duration.as_secs_f64();
-    let rank = |item: &LrcLibSearchItem| -> u64 {
-        item.duration
-            .map(|d| (d - target).abs().round() as u64)
-            .unwrap_or(u64::MAX / 2)
+    let norm = |s: &str| -> String {
+        s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect()
     };
-    // 1. Closest-duration entry that has parseable synced lyrics.
+    let want_title = norm(wanted_title);
+    let want_artist = norm(wanted_artist);
+    // 0 = exact artist+title, 1 = exact title only, 2 = everything else.
+    let match_tier = |item: &LrcLibSearchItem| -> u8 {
+        let title_ok = item
+            .trackName
+            .as_deref()
+            .map(|t| norm(t) == want_title)
+            .unwrap_or(false);
+        if !title_ok {
+            return 2;
+        }
+        let artist_ok = item
+            .artistName
+            .as_deref()
+            .map(|a| norm(a) == want_artist)
+            .unwrap_or(false);
+        if artist_ok { 0 } else { 1 }
+    };
+    let rank = |item: &LrcLibSearchItem| -> (u8, u64) {
+        (match_tier(item), {
+            item.duration
+                .map(|d| (d - target).abs().round() as u64)
+                .unwrap_or(u64::MAX / 2)
+        })
+    };
+    // 1. Closest-duration entry that has parseable synced lyrics
+    //    (exact artist+title matches first, exact-title next).
     let mut synced: Vec<&LrcLibSearchItem> = items
         .iter()
         .filter(|i| i.syncedLyrics.as_deref().is_some_and(|t| !t.trim().is_empty()))
@@ -336,6 +372,20 @@ fn pick_best_search_result(items: &[LrcLibSearchItem], track_duration: Duration)
         return Some(LyricsFetch::Plain(text));
     }
     None
+}
+
+/// True when an HTTP error string represents a rate-limit response (HTTP
+/// 429) — terminal for the current fetch: automatic retries are never
+/// issued for it, or the LRCLIB ban would only tighten.
+pub fn is_rate_limit_error_pub(err: &str) -> bool {
+    is_rate_limit_error(err)
+}
+
+/// True when an HTTP error string represents a rate-limit response (HTTP
+/// 429) — terminal for the current fetch: automatic retries are never
+/// issued for it, or the LRCLIB ban would only tighten.
+fn is_rate_limit_error(err: &str) -> bool {
+    err.contains("429") || err.to_lowercase().contains("too many requests")
 }
 
 /// Query `https://lrclib.net/api/get`; if that fails or returns no synced
@@ -389,7 +439,13 @@ pub fn fetch_online(
                     Err(e) => last_error = Some(format!("Lyrics error: {e}")),
                 }
             }
-            Err(e) => last_error = Some(format!("Lyrics error: {e}")),
+            Err(e) => {
+                let err = format!("Lyrics error: {e}");
+                if is_rate_limit_error(&err) {
+                    return LyricsFetch::Error(err);
+                }
+                last_error = Some(err);
+            }
         }
     }
 
@@ -424,14 +480,25 @@ pub fn fetch_online(
             Ok(mut response) => {
                 match response.body_mut().read_json::<Vec<LrcLibSearchItem>>() {
                     Ok(items) => {
-                        if let Some(outcome) = pick_best_search_result(&items, duration) {
+                        if let Some(outcome) =
+                            pick_best_search_result(&items, duration, &cleaned_title, &cleaned_artist)
+                        {
                             return outcome;
                         }
                     }
                     Err(e) => last_error = Some(format!("Lyrics error: {e}")),
                 }
             }
-            Err(e) => last_error = Some(format!("Lyrics error: {e}")),
+            Err(e) => {
+                let err = format!("Lyrics error: {e}");
+                // HTTP 429 (rate limit): stop immediately — hammering the
+                // API again this session only extends the ban. Every later
+                // query would return 429 anyway.
+                if is_rate_limit_error(&err) {
+                    return LyricsFetch::Error(err);
+                }
+                last_error = Some(err);
+            }
         }
     }
     // HTTP-level failure beats a plain "not found" so errors stay visible.
