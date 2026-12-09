@@ -397,6 +397,10 @@ pub struct PlayerApp {
     pending_resume_play: bool,
     /// When `pending_resume_play` was armed (for the 30ms settle window).
     pending_resume_at: Option<std::time::Instant>,
+    /// Frame the "Add to playlist" modal was opened on: outside clicks are
+    /// ignored on that same frame so the `+` click that raised the modal
+    /// (which also reads as `clicked_elsewhere`) can't immediately close it.
+    just_opened_add_modal: bool,
     /// Wall-clock time of the last playback-state save (5s throttle).
     last_playback_save: Option<std::time::Instant>,
     /// Signature of the last saved playback session (queue index, transport,
@@ -523,6 +527,7 @@ impl Default for PlayerApp {
             pending_stream_seek: None,
             pending_resume_play: false,
             pending_resume_at: None,
+            just_opened_add_modal: false,
             last_playback_save: None,
             last_playback_sig: String::new(),
         }
@@ -2149,17 +2154,66 @@ impl PlayerApp {
     /// wait (the URL cache makes the actual play a near-instant replay).
     /// No-ops without a queue, when the next track is local, when its URL
     /// is already cached, or when a prefetch for it is already running.
+    /// Resolve the stream URL of the ACTUAL next track in the active queue
+    /// in the background, so pressing `Next ⏭` (or auto-advance) plays
+    /// near-instantly. Accounts for shuffle mode, repeat modes, and the
+    /// end-of-playlist boundary (Repeat Off chains into the next non-empty
+    /// playlist, so its track 0 is the "next" track to warm up).
     fn spawn_next_stream_prefetch(&mut self) {
-        let next_id = self
-            .playback_queue
-            .get(self.queue_index.map(|i| i + 1).unwrap_or(1))
-            .or_else(|| self.playback_queue.first())
-            .and_then(|item| match item {
-                QueueItem::Online(track) => Some(track.id.clone()),
-                QueueItem::Local(_) => None,
-            });
-        if let Some(id) = next_id {
-            self.spawn_stream_url_prefetch(id);
+        let next_item: Option<QueueItem> = if self.playback_queue.is_empty() {
+            None
+        } else {
+            let current = self.queue_index.unwrap_or(0);
+            let len = self.playback_queue.len();
+            // Mirror advance_queue's ordering: RepeatOne => the current
+            // track itself (already resolved, skip); shuffle => any other
+            // index is possible, prefetch the immediate successor as the
+            // best guess plus the current as fallback below; sequential =>
+            // i+1, wrapping to 0 on Repeat All.
+            if self.repeat_mode == RepeatMode::One {
+                None // the same track re-plays: nothing new to warm
+            } else if self.shuffle && len > 1 {
+                // Shuffle picks a random other index; prefetching the
+                // immediate successor keeps the common sequential-ish case
+                // fast, and the random-advance path is best-effort.
+                self.playback_queue
+                    .get((current + 1) % len)
+                    .cloned()
+            } else if current + 1 < len {
+                self.playback_queue.get(current + 1).cloned()
+            } else if self.repeat_mode == RepeatMode::All {
+                self.playback_queue.first().cloned()
+            } else if self.active_playlist_id.is_some() {
+                // End of the playlist with Repeat Off: the auto-advance
+                // chain loads track 0 of the NEXT non-empty playlist.
+                let current_name = self.active_playlist_id.clone();
+                let start_idx = current_name
+                    .as_deref()
+                    .and_then(|name| {
+                        self.library
+                            .playlists
+                            .iter()
+                            .position(|pl| pl.name == name)
+                    })
+                    .map(|i| i + 1)
+                    .unwrap_or(self.library.playlists.len());
+                self.library
+                    .playlists
+                    .iter()
+                    .skip(start_idx)
+                    .find(|pl| !pl.track_keys.is_empty())
+                    .and_then(|pl| {
+                        pl.track_keys
+                            .iter()
+                            .find_map(|key| self.online_tracks.get(key).cloned())
+                    })
+                    .map(QueueItem::Online)
+            } else {
+                None
+            }
+        };
+        if let Some(QueueItem::Online(track)) = next_item {
+            self.spawn_stream_url_prefetch(track.id);
         }
     }
 
@@ -2668,6 +2722,35 @@ impl PlayerApp {
             }
         }
         self.end_queue_navigation();
+    }
+
+    /// Start playlist playback with Shuffle already enabled: pick a RANDOM
+    /// track index across the whole playlist as the first song, then
+    /// shuffle all remaining tracks into the upcoming queue behind it
+    /// (explicit row clicks keep their clicked-first behavior instead).
+    /// Returns the chosen start index (useful for tests).
+    fn play_playlist_shuffled(
+        &mut self,
+        tracks: &[(String, Track)],
+        playlist_name: Option<&str>,
+    ) -> usize {
+        let len = tracks.len();
+        if len == 0 {
+            return 0;
+        }
+        // std-only randomness, same generator as advance_queue.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize ^ d.as_secs() as usize)
+            .unwrap_or(0);
+        let start = (nanos.wrapping_mul(2654435761).rotate_left(13)) % len;
+        self.play_playlist_named(tracks, start, playlist_name);
+        // The queue was installed in playlist order with `start` current:
+        // shuffle the tracks behind it into random upcoming order.
+        self.apply_shuffle_to_queue();
+        // Warm the (new, shuffled) next track's stream URL.
+        self.spawn_next_stream_prefetch();
+        start
     }
 
     /// Apply the shuffle toggle to the unified queue immediately:
@@ -5568,6 +5651,9 @@ ui.add_space(8.0);
                                     if resp.clicked() {
                                         self.shuffle = !self.shuffle;
                                         self.apply_shuffle_to_queue();
+                                        // The upcoming order just changed:
+                                        // warm the new next track's URL.
+                                        self.spawn_next_stream_prefetch();
                                     }
                                 }
                                 "🔁" => {
@@ -5858,6 +5944,7 @@ impl PlayerApp {
                 RowAction::AddToPlaylist(id) => {
                     if let Some(t) = self.library.track(id) {
                         self.add_menu_track = Some((t.stable_key(), t.title.clone()));
+                        self.just_opened_add_modal = true;
                     }
                 }
                 RowAction::None => {}
@@ -5970,9 +6057,15 @@ impl PlayerApp {
                 }
                 PlaylistCardAction::None => {}
                 PlaylistCardAction::PlayPlaylist => {
-                    // Play the whole playlist from its first track, routing
-                    // online ("yt:<id>") tracks through the stream resolver.
-                    self.play_playlist_named(&tracks, 0, Some(&playlist.name));
+                    // Shuffle ON: start from a random track across the whole
+                    // playlist (the rest shuffled behind it). Shuffle OFF:
+                    // play from the top, routing online ("yt:<id>") tracks
+                    // through the stream resolver.
+                    if self.shuffle {
+                        self.play_playlist_shuffled(&tracks, Some(&playlist.name));
+                    } else {
+                        self.play_playlist_named(&tracks, 0, Some(&playlist.name));
+                    }
                 }
                 PlaylistCardAction::RemoveTrack(key) => {
                     // Remove the exact playlist key (local or yt:<id>) —
@@ -6112,7 +6205,12 @@ impl PlayerApp {
                         self.play_playlist_track_named(&resolved, idx, Some(&playlist.name));
                     }
                     PlaylistCardAction::PlayPlaylist => {
-                        self.play_playlist_named(&resolved, 0, Some(&playlist.name));
+                        // Shuffle ON: random first track; OFF: from the top.
+                        if self.shuffle {
+                            self.play_playlist_shuffled(&resolved, Some(&playlist.name));
+                        } else {
+                            self.play_playlist_named(&resolved, 0, Some(&playlist.name));
+                        }
                     }
                     PlaylistCardAction::RemoveTrack(key) => {
                         for pl in &mut self.library.playlists {
@@ -6201,6 +6299,7 @@ impl PlayerApp {
                 RowAction::AddToPlaylist(id) => {
                     if let Some(t) = self.library.track(id) {
                         self.add_menu_track = Some((t.stable_key(), t.title.clone()));
+                        self.just_opened_add_modal = true;
                     }
                 }
                 RowAction::None => {}
@@ -6379,6 +6478,7 @@ impl PlayerApp {
                     self.online_tracks.insert(key.clone(), result.clone());
                     self.online_add_menu = Some(result.id.clone());
                     self.add_menu_track = Some((key, result.title.clone()));
+                    self.just_opened_add_modal = true;
                 }
                 OnlineRowAction::Save => {
                     // Open the native folder picker (defaulting to the first
@@ -6461,6 +6561,7 @@ impl PlayerApp {
                 let key = format!("yt:{video_id}");
                 if let Some(t) = self.online_tracks.get(&key) {
                     self.add_menu_track = Some((key, t.title.clone()));
+                    self.just_opened_add_modal = true;
                 } else {
                     self.online_add_menu = None;
                 }
@@ -6506,7 +6607,7 @@ impl PlayerApp {
                         color: Color32::from_black_alpha(160),
                         ..Default::default()
                     });
-                frame.show(ui, |ui| {
+                let modal_resp = frame.show(ui, |ui| {
                     ui.set_min_width(300.0);
                     ui.label(
                         RichText::new("Add to playlist")
@@ -6605,8 +6706,21 @@ impl PlayerApp {
                         self.online_add_menu = None;
                         self.add_menu_track = None;
                         self.add_menu_keys.clear();
+                        self.just_opened_add_modal = false;
                     }
                 });
+                // Click-outside dismissal, checked AFTER the closure so we
+                // have the modal frame's outer response. Suppressed on the
+                // frame the `+` button opened the modal (that same click
+                // reads as "clicked elsewhere" too).
+                let outside_click = modal_resp.response.clicked_elsewhere()
+                    && !self.just_opened_add_modal;
+                if outside_click || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.online_add_menu = None;
+                    self.add_menu_track = None;
+                    self.add_menu_keys.clear();
+                    self.just_opened_add_modal = false;
+                }
             });
         ctx.request_repaint();
     }
@@ -6704,6 +6818,7 @@ impl PlayerApp {
                 OnlineRowAction::AddToPlaylist => {
                     let key = format!("yt:{}", online.id);
                     self.add_menu_track = Some((key, online.title.clone()));
+                    self.just_opened_add_modal = true;
                 }
                 _ => {}
             }
@@ -6753,6 +6868,7 @@ impl PlayerApp {
                 RowAction::AddToPlaylist(id) => {
                     if let Some(t) = self.library.track(id) {
                         self.add_menu_track = Some((t.stable_key(), t.title.clone()));
+                        self.just_opened_add_modal = true;
                     }
                 }
                 RowAction::None => {}
@@ -10018,5 +10134,86 @@ mod playlist_navigation_tests {
         let restored: Vec<String> =
             app.playback_queue[app.queue_index.unwrap()..].iter().map(|t| t.key()).collect();
         assert_eq!(restored, pristine[1..], "order restored from current onward");
+    }
+}
+#[cfg(test)]
+mod shuffle_start_tests {
+    use super::*;
+    use crate::library::Playlist;
+
+    /// Reuse the navigation-test helper: build an n-track local playlist
+    /// backed by real temp files.
+    fn local_playlist(app: &mut PlayerApp, name: &str, n: usize, tag: &str) -> Vec<(String, Track)> {
+        let dir = std::env::temp_dir().join(format!(
+            "rustify_shufstart_{}_{}_{}",
+            name.replace(' ', "_"),
+            tag,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = Vec::new();
+        for i in 0..n {
+            let file = dir.join(format!("{tag}_{i}.mp3"));
+            std::fs::write(&file, b"x").unwrap();
+            let track = crate::library::Track {
+                id: crate::library::Track::stable_id(Some(&file), ""),
+                title: format!("{tag} Song {i}"),
+                artist: "A".to_owned(),
+                album: "Al".to_owned(),
+                duration_secs: 30,
+                path: Some(file.clone()),
+                source_id: 1,
+            };
+            app.library.tracks.push(track);
+            keys.push(file.to_string_lossy().to_lowercase());
+        }
+        app.library.playlists.push(Playlist {
+            name: name.to_owned(),
+            color: "#1DB954".to_owned(),
+            track_keys: keys.clone(),
+        });
+        app.library.playlists.last().unwrap().resolve_full(&app.library, &app.online_tracks)
+    }
+
+    /// Pressing the playlist header's `▶ Play` with Shuffle already ON must
+    /// pick a random start index across the FULL playlist (0..len), not
+    /// lock index 0 — and the chosen song must be the one the queue points
+    /// at, with the remaining tracks shuffled behind it.
+    #[test]
+    fn shuffle_play_picks_random_start_across_full_playlist() {
+        let mut app = PlayerApp::default();
+        let _guard = crate::persist::TestDataDirGuard::new();
+        app.shuffle = true;
+        let tracks = local_playlist(&mut app, "Big", 8, "rnd");
+        app.play_playlist_shuffled(&tracks, Some("Big"));
+
+        let start = app.queue_index.unwrap();
+        // The chosen start is a valid index in the full playlist range and
+        // the queue still holds ALL tracks (none lost by the shuffle).
+        assert!(start < tracks.len(), "start must be within 0..len");
+        assert_eq!(app.playback_queue.len(), tracks.len());
+        // The queue's current item is the playlist row at `start`
+        // (QueueItem::Local keys by numeric library id).
+        let expected_id = tracks[start].1.id;
+        assert!(
+            matches!(&app.playback_queue[start], QueueItem::Local(id) if *id == expected_id),
+            "queue[start] must be playlist row {start}"
+        );
+        // Pristine order captured for a later shuffle-off restore.
+        assert_eq!(app.pristine_queue.len(), tracks.len());
+        // Repeated invocations land on differing indices (a fixed index-0
+        // lock could never pass this).
+        let mut starts = std::collections::HashSet::new();
+        for n in 0..10 {
+            let name = format!("P{n}");
+            let ts = local_playlist(&mut app, &name, 5, &format!("r{n}"));
+            let idx = app.play_playlist_shuffled(&ts, Some(&name));
+            starts.insert(idx);
+            assert!(idx < 5);
+        }
+        assert!(
+            starts.len() > 1,
+            "random start must vary across runs, got {starts:?}"
+        );
     }
 }
