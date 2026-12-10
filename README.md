@@ -10,7 +10,7 @@ A lightweight, fast desktop music player for Windows built in Rust with `egui` a
 - **Ultra-Low Resource Usage:** Throttled repaint loop keeps steady background playback at ~1–2% CPU, ~0% GPU, and ~160 MB RAM, with automatic display/sleep wake lock during playback.
 
 ## Quick Start (Windows)
-1. Download the latest `Sonora-v1.1.0-win64.zip` from the [**Releases**](https://github.com/<your-username>/<repo-name>/releases) page.
+1. Download the latest `Sonora-v1.2.2-win64.zip` from the [**Releases**](https://github.com/<your-username>/<repo-name>/releases) page.
 2. *(Optional)* Before extracting, right-click the `.zip` file → **Properties** → check **Unblock** → **Apply** → **OK** to prevent the Windows SmartScreen prompt.
 3. Extract the folder and double-click `Sonora.exe` to run.
    - *If Windows SmartScreen appears, click **More info** → **Run anyway**.*
