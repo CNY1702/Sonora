@@ -246,6 +246,10 @@ pub struct PlayerApp {
     add_tracks_search: String,
     /// Playlist currently being renamed inline, with the live edit buffer.
     renaming_playlist: Option<(String, String)>,
+    /// Open "New playlist" name prompt (sidebar `+` / the Add-to-playlist
+    /// modal's `+ New Playlist`). Holds the pre-filled default name, an
+    /// auto-focus+select request, and the track key to add on confirm.
+    new_playlist_modal: Option<NewPlaylistModalState>,
     /// Playlist card to scroll into view on the Playlists page (set by a
     /// sidebar "Your Library" click); cleared after the jump.
     scroll_to_playlist_id: Option<String>,
@@ -571,6 +575,7 @@ impl Default for PlayerApp {
             add_tracks_playlist: None,
             add_tracks_search: String::new(),
             renaming_playlist: None,
+            new_playlist_modal: None,
             scroll_to_playlist_id: None,
             active_playlist_id: None,
             pristine_queue: Vec::new(),
@@ -778,6 +783,31 @@ impl PlayerApp {
     /// Kept for compatibility with earlier references.
     #[allow(dead_code)]
     const DEFAULT_UI_SCALE: f32 = Self::BASE_TEXT_SCALE;
+
+    /// Next available sequential default playlist name ("New Playlist 1",
+    /// "New Playlist 2", ...): the first number whose name is unused, so a
+    /// deleted "New Playlist 2" is re-offered before "New Playlist 3".
+    fn next_default_playlist_name(&self) -> String {
+        let base = "New Playlist";
+        let mut n = 1;
+        loop {
+            let name = format!("{base} {n}");
+            if !self.library.playlists.iter().any(|p| p.name == name) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    /// Open the "New playlist" name prompt. `pending_track_key` is the
+    /// track to add on confirm when raised from the Add-to-playlist modal.
+    fn open_new_playlist_modal(&mut self, pending_track_key: Option<String>) {
+        self.new_playlist_modal = Some(NewPlaylistModalState {
+            name_buf: self.next_default_playlist_name(),
+            focus_requested: true,
+            pending_track_key,
+        });
+    }
 
     fn next_playlist_color(&self) -> String {
         let idx = self.library.playlists.len() % 6;
@@ -3647,7 +3677,17 @@ impl PlayerApp {
 
     /// Play the first selected track and queue the rest right after it.
     fn context_play_selected(&mut self) {
-        let snapshot = self.selected_tracks_snapshot();
+        // Single row: play the EXACT captured right-clicked track (the
+        // selection snapshot can be empty or drift on Liked Songs, where
+        // the online rows' indices don't exist in the Search view). Batch:
+        // the selection snapshot.
+        let snapshot: Vec<(Option<Track>, Option<crate::youtube::OnlineTrack>)> =
+            match self.context_menu_track.clone() {
+                Some(captured) if self.selected_tracks_snapshot().len() <= 1 => {
+                    vec![captured]
+                }
+                _ => self.selected_tracks_snapshot(),
+            };
         if snapshot.is_empty() {
             return;
         }
@@ -3674,7 +3714,15 @@ impl PlayerApp {
     /// Insert the selected tracks right after `queue_index` in the unified
     /// playback queue (Spotify's "Add to Queue").
     fn context_add_selected_to_queue(&mut self) {
-        let snapshot = self.selected_tracks_snapshot();
+        // Single row: enqueue the EXACT captured right-clicked track;
+        // batch: the selection snapshot.
+        let snapshot: Vec<(Option<Track>, Option<crate::youtube::OnlineTrack>)> =
+            match self.context_menu_track.clone() {
+                Some(captured) if self.selected_tracks_snapshot().len() <= 1 => {
+                    vec![captured]
+                }
+                _ => self.selected_tracks_snapshot(),
+            };
         let insert_at = self.queue_index.map(|i| i + 1).unwrap_or(0);
         let mut offset = 0usize;
         for (local, online) in &snapshot {
@@ -3914,7 +3962,9 @@ impl PlayerApp {
     /// from the library and delete the source files from disk.
     fn context_delete_local_files(&mut self) {
         // Single row: the exact captured right-clicked track; batch: the
-        // selection snapshot.
+        // selection snapshot. Deletion is NOT immediate: the first local
+        // track routes through the shared "Delete song" confirmation popup,
+        // exactly like the row delete button on Tracks/Sources.
         let snapshot: Vec<(Option<Track>, Option<crate::youtube::OnlineTrack>)> =
             match self.context_menu_track.clone() {
                 Some(captured) if self.selected_tracks_snapshot().len() <= 1 => {
@@ -3922,17 +3972,11 @@ impl PlayerApp {
                 }
                 _ => self.selected_tracks_snapshot(),
             };
-        for (local, _) in snapshot {
-            if let Some(t) = local {
-                if let Some(path) = &t.path {
-                    let _ = std::fs::remove_file(path);
-                }
-                self.remove_track(t.id);
-            }
+        if let Some(local) = snapshot.iter().find_map(|(local, _)| local.clone()) {
+            self.confirm_delete_track = Some(local);
         }
         self.selected_indices.clear();
         self.selection_anchor = None;
-        self.save_state();
     }
 
     /// Delete the currently selected rows: Local Tracks removes tracks
@@ -3943,13 +3987,15 @@ impl PlayerApp {
         match self.page {
             Page::Tracks => {
                 let tracks = self.filtered_tracks();
-                let ids: Vec<u32> = self
+                // Route through the shared "Delete song" confirmation popup
+                // (the first selected track) instead of deleting outright —
+                // same dialog as the row delete button and the context menu.
+                if let Some(first) = self
                     .clamped_selection(tracks.len())
                     .into_iter()
-                    .filter_map(|i| tracks.get(i).map(|t| t.id))
-                    .collect();
-                for id in ids {
-                    self.remove_track(id);
+                    .find_map(|i| tracks.get(i).cloned())
+                {
+                    self.confirm_delete_track = Some(first);
                 }
                 self.selected_indices.clear();
                 self.selection_anchor = None;
@@ -4024,12 +4070,19 @@ impl PlayerApp {
         let Some(target) = self.open_track_context_menu.clone() else {
             return;
         };
+        let captured_present = self.context_menu_track.is_some();
         let count = self.selected_tracks_snapshot().len();
-        if count == 0 {
+        // A captured right-clicked track keeps the menu alive even when the
+        // selection snapshot resolves empty (e.g. Liked Songs' online rows
+        // target SearchOnline, whose indices only exist on the Search page;
+        // or a section-scoped selection was cleared between frames). The
+        // captured track is the menu content in that case.
+        if count == 0 && !captured_present {
             self.open_track_context_menu = None;
             self.context_menu_track = None;
             return;
         }
+        let count = count.max(if captured_present { 1 } else { 0 });
         let label = |base: &str| {
             if count > 1 {
                 format!("{base} ({count})")
@@ -4143,7 +4196,15 @@ impl PlayerApp {
                 // click — the old inline submenu inside the popup Area was
                 // unreliable). Every selected track is added at once.
                 if menu_item(ui, &label("Add to Playlist"), MenuIcon::Plus, TEXT, false) {
-                    self.add_menu_keys = snapshot
+                    // Single row: the exact captured right-clicked track;
+                    // batch: the selection snapshot.
+                    let keys_source: Vec<(Option<Track>, Option<crate::youtube::OnlineTrack>)> =
+                        if is_batch {
+                            snapshot.clone()
+                        } else {
+                            single.clone().into_iter().collect()
+                        };
+                    self.add_menu_keys = keys_source
                         .iter()
                         .filter_map(|(local, online)| {
                             if let Some(t) = local {
@@ -5405,6 +5466,7 @@ impl eframe::App for PlayerApp {
         self.draw_toast(ctx);
         self.draw_playlist_delete_modal(ctx);
         self.draw_track_delete_modal(ctx);
+        self.draw_new_playlist_modal(ctx);
         self.draw_online_add_menu(ctx);
         self.draw_add_tracks_modal(ctx);
 
@@ -5841,14 +5903,10 @@ ui.add_space(8.0);
                     ui.label(RichText::new("Your Library").color(TEXT).strong().size(15.0));
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         if add_playlist_button(ui) {
-                            let name = format!("New Playlist {}", self.library.playlists.len() + 1);
-                            let color = self.next_playlist_color();
-                            self.library.playlists.push(Playlist {
-                                name,
-                                color,
-                                track_keys: vec![],
-                            });
-                            self.save_state();
+                            // Open the name prompt (pre-filled with the next
+                            // sequential default) instead of creating a
+                            // "New Playlist X" silently.
+                            self.open_new_playlist_modal(None);
                         }
                     });
                 });
@@ -5880,9 +5938,33 @@ ui.add_space(8.0);
         let Some(track) = self.confirm_delete_track.clone() else {
             return;
         };
+        let content_rect = ctx.content_rect();
+        // Full-screen dimmed BACKDROP behind the card: any click on empty
+        // space outside the popup closes/cancels it (no delete). The card's
+        // own Area sits above the backdrop, so clicks inside it never reach
+        // the backdrop and can't dismiss the dialog.
+        let backdrop_closed = egui::Area::new(Id::new("track-delete-backdrop"))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .fixed_pos(content_rect.left_top())
+            .show(ctx, |ui| {
+                ui.set_min_size(content_rect.size());
+                ui.painter().add(Shape::rect_filled(
+                    content_rect,
+                    egui::CornerRadius::same(0),
+                    Color32::from_black_alpha(120),
+                ));
+                let resp = ui.allocate_rect(content_rect, egui::Sense::click());
+                resp.clicked()
+            })
+            .inner;
+        if backdrop_closed {
+            self.confirm_delete_track = None;
+            return;
+        }
         egui::Area::new(Id::new("track-delete-modal"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .interactable(true)
             .show(ctx, |ui| {
                 let frame = egui::Frame::new()
@@ -5921,6 +6003,8 @@ ui.add_space(8.0);
                     }
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
+                        // Light-gray Cancel pill: matches the Delete pill's
+                        // size/corner radius, brightens on hover, white text.
                         let yes_w = 96.0;
                         let (yes_rect, yes_resp) =
                             ui.allocate_exact_size(Vec2::new(yes_w, 34.0), Sense::click());
@@ -5928,14 +6012,18 @@ ui.add_space(8.0);
                         ui.painter().add(Shape::rect_filled(
                             yes_rect,
                             egui::CornerRadius::same(17),
-                            if yes_hover { CARD_HOVER } else { CARD_BG },
+                            if yes_hover {
+                                Color32::from_rgb(92, 92, 96)
+                            } else {
+                                Color32::from_rgb(72, 72, 76)
+                            },
                         ));
                         ui.painter().text(
                             yes_rect.center(),
                             Align2::CENTER_CENTER,
                             "Cancel",
                             FontId::proportional(14.0),
-                            if yes_hover { TEXT } else { TEXT_MUTED },
+                            Color32::WHITE,
                         );
                         if yes_resp.clicked() {
                             self.confirm_delete_track = None;
@@ -6008,9 +6096,33 @@ ui.add_space(8.0);
         let Some(name) = self.confirm_delete_playlist.clone() else {
             return;
         };
+        let content_rect = ctx.content_rect();
+        // Full-screen dimmed BACKDROP behind the card: any click on empty
+        // space outside the popup closes/cancels it (no delete). The card's
+        // own Area sits above the backdrop, so clicks inside it never reach
+        // the backdrop and can't dismiss the dialog.
+        let backdrop_closed = egui::Area::new(Id::new("playlist-delete-backdrop"))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .fixed_pos(content_rect.left_top())
+            .show(ctx, |ui| {
+                ui.set_min_size(content_rect.size());
+                ui.painter().add(Shape::rect_filled(
+                    content_rect,
+                    egui::CornerRadius::same(0),
+                    Color32::from_black_alpha(120),
+                ));
+                let resp = ui.allocate_rect(content_rect, egui::Sense::click());
+                resp.clicked()
+            })
+            .inner;
+        if backdrop_closed {
+            self.confirm_delete_playlist = None;
+            return;
+        }
         egui::Area::new(Id::new("playlist-delete-modal"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .interactable(true)
             .show(ctx, |ui| {
                 let frame = egui::Frame::new()
@@ -6038,7 +6150,9 @@ ui.add_space(8.0);
                     );
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
-                        // Muted neutral Yes button (performs the deletion).
+                        // Light-gray Yes pill (performs the deletion):
+                        // matches the No pill's size/corner radius, brightens
+                        // on hover, white text.
                         let yes_w = 96.0;
                         let (yes_rect, yes_resp) =
                             ui.allocate_exact_size(Vec2::new(yes_w, 34.0), Sense::click());
@@ -6046,14 +6160,18 @@ ui.add_space(8.0);
                         ui.painter().add(Shape::rect_filled(
                             yes_rect,
                             egui::CornerRadius::same(17),
-                            if yes_hover { CARD_HOVER } else { CARD_BG },
+                            if yes_hover {
+                                Color32::from_rgb(92, 92, 96)
+                            } else {
+                                Color32::from_rgb(72, 72, 76)
+                            },
                         ));
                         ui.painter().text(
                             yes_rect.center(),
                             Align2::CENTER_CENTER,
                             "Yes",
                             FontId::proportional(14.0),
-                            if yes_hover { TEXT } else { TEXT_MUTED },
+                            Color32::WHITE,
                         );
                         if yes_resp.clicked() {
                             self.library
@@ -6088,7 +6206,209 @@ ui.add_space(8.0);
         ctx.request_repaint();
     }
 
-    /// Centered "Add Tracks to [Playlist]" picker modal with a live search
+    /// Centered "New playlist" name prompt, raised by the sidebar `+`
+    /// button and the Add-to-playlist modal's `+ New Playlist`. Dark card
+    /// over a dimmed clickable backdrop (outside click / Esc cancels), a
+    /// padded auto-focused TextEdit with all text pre-selected, and
+    /// centered green Create / gray Cancel pills.
+    fn draw_new_playlist_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.new_playlist_modal.clone() else {
+            return;
+        };
+        let content_rect = ctx.content_rect();
+        // Dimmed full-screen backdrop: a click anywhere outside the card
+        // cancels without creating anything. The card Area sits above it,
+        // so clicks inside the card never bubble through.
+        let backdrop_closed = egui::Area::new(Id::new("new-playlist-backdrop"))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .fixed_pos(content_rect.left_top())
+            .show(ctx, |ui| {
+                ui.set_min_size(content_rect.size());
+                ui.painter().add(Shape::rect_filled(
+                    content_rect,
+                    egui::CornerRadius::same(0),
+                    Color32::from_black_alpha(120),
+                ));
+                ui.allocate_rect(content_rect, egui::Sense::click())
+                    .clicked()
+            })
+            .inner;
+        if backdrop_closed {
+            self.new_playlist_modal = None;
+            return;
+        }
+        egui::Area::new(Id::new("new-playlist-modal"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::new()
+                    .fill(CARD_BG)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(24, 20))
+                    .shadow(egui::Shadow {
+                        blur: 24,
+                        offset: [0, 8],
+                        color: Color32::from_black_alpha(160),
+                        ..Default::default()
+                    });
+                frame.show(ui, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.label(
+                        RichText::new("New playlist")
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Enter a name for the playlist").color(TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    let editor = ui.add_sized(
+                        [300.0, 36.0],
+                        egui::TextEdit::singleline(&mut modal.name_buf)
+                            .font(FontId::proportional(15.0))
+                            .text_color(TEXT)
+                            .margin(egui::Margin::symmetric(12, 8)),
+                    );
+                    // One-shot auto-focus with the pre-filled name fully
+                    // selected: typing replaces it, Enter confirms as-is.
+                    if modal.focus_requested {
+                        editor.request_focus();
+                        let len = modal.name_buf.chars().count();
+                        let end = egui::text::CCursor {
+                            index: len,
+                            prefer_next_row: false,
+                        };
+                        let mut state =
+                            egui::widgets::text_edit::TextEditState::default();
+                        state.cursor.set_char_range(Some(
+                            egui::text_selection::CCursorRange::two(end, end),
+                        ));
+                        ui.data_mut(|d| d.insert_temp(editor.id, state));
+                        modal.focus_requested = false;
+                    }
+                    ui.add_space(16.0);
+                    // Centered Create / Cancel pill row.
+                    let (create, cancel) = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(300.0, 32.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add_space((300.0 - 172.0) / 2.0);
+                                let (create_rect, create_resp) = ui
+                                    .allocate_exact_size(
+                                        egui::vec2(82.0, 32.0),
+                                        Sense::click(),
+                                    );
+                                let create_hover = create_resp.hovered()
+                                    || ui.rect_contains_pointer(create_rect);
+                                ui.painter().add(Shape::rect_filled(
+                                    create_rect,
+                                    egui::CornerRadius::same(16),
+                                    if create_hover {
+                                        Color32::from_rgb(30, 215, 96)
+                                    } else {
+                                        ACCENT
+                                    },
+                                ));
+                                ui.painter().text(
+                                    create_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Create",
+                                    FontId::proportional(12.5),
+                                    Color32::BLACK,
+                                );
+                                let (cancel_rect, cancel_resp) = ui
+                                    .allocate_exact_size(
+                                        egui::vec2(82.0, 32.0),
+                                        Sense::click(),
+                                    );
+                                let cancel_hover = cancel_resp.hovered()
+                                    || ui.rect_contains_pointer(cancel_rect);
+                                ui.painter().add(Shape::rect_filled(
+                                    cancel_rect,
+                                    egui::CornerRadius::same(16),
+                                    if cancel_hover {
+                                        Color32::from_rgb(58, 58, 58)
+                                    } else {
+                                        Color32::from_rgb(40, 40, 40)
+                                    },
+                                ));
+                                ui.painter().text(
+                                    cancel_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Cancel",
+                                    FontId::proportional(12.5),
+                                    Color32::WHITE,
+                                );
+                                (create_resp.clicked(), cancel_resp.clicked())
+                            },
+                        )
+                        .inner;
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if cancel || escape {
+                        self.new_playlist_modal = None;
+                    } else if create || enter {
+                        // Trim; fall back to the pre-filled default when the
+                        // field was left blank.
+                        let mut name = modal.name_buf.trim().to_owned();
+                        if name.is_empty() {
+                            name = self.next_default_playlist_name();
+                        }
+                        // Ensure uniqueness (typing over the default with an
+                        // existing name must not collide).
+                        let mut final_name = name.clone();
+                        let mut n = 1;
+                        while self
+                            .library
+                            .playlists
+                            .iter()
+                            .any(|p| p.name == final_name)
+                        {
+                            final_name = format!("{name} {n}");
+                            n += 1;
+                        }
+                        let from_sidebar = modal.pending_track_key.is_none();
+                        self.library.playlists.push(crate::library::Playlist {
+                            name: final_name.clone(),
+                            color: self.next_playlist_color(),
+                            track_keys: modal.pending_track_key.clone().into_iter().collect(),
+                        });
+                        if let Some(key) = &modal.pending_track_key {
+                            if let Some(pl) = self
+                                .library
+                                .playlists
+                                .iter_mut()
+                                .find(|p| p.name == final_name)
+                            {
+                                pl.push_key(key.clone());
+                            }
+                        }
+                        self.save_state();
+                        self.toast = Some((
+                            format!("Created '{}'", truncate(&final_name, 30.0)),
+                            std::time::Instant::now(),
+                        ));
+                        // Created from the sidebar: jump straight to the new
+                        // playlist's detail view.
+                        if from_sidebar {
+                            self.navigate_to(Page::Playlists);
+                            self.detail_playlist = Some(final_name);
+                        }
+                        self.new_playlist_modal = None;
+                    }
+                });
+            });
+        if self.new_playlist_modal.is_some() {
+            self.new_playlist_modal = Some(modal);
+            ctx.request_repaint();
+        }
+    }
     /// box, "+ Add" buttons per track, and "Added" checkmarks.
     fn draw_add_tracks_modal(&mut self, ctx: &egui::Context) {
         let Some(playlist_name) = self.add_tracks_playlist.clone() else {
@@ -8262,26 +8582,18 @@ impl PlayerApp {
                         }
                     }
                     ui.add_space(10.0);
-                    // "+ New Playlist": create a playlist and immediately
-                    // add the pending track(s) to it.
+                    // "+ New Playlist": open the name prompt (pre-filled
+                    // with the next sequential default) instead of creating
+                    // a "New Playlist X" silently. The pending track(s) are
+                    // added to the new playlist on confirm.
                     if ui.button("＋  New Playlist").clicked() {
-                        let base = "New Playlist";
-                        let mut name = base.to_owned();
-                        let mut n = 1;
-                        while self.library.playlists.iter().any(|p| p.name == name) {
-                            name = format!("{base} {n}");
-                            n += 1;
-                        }
-                        self.library.playlists.push(crate::library::Playlist {
-                            name: name.clone(),
-                            color: "#1DB954".to_owned(),
-                            track_keys: if batch {
-                                batch_keys.clone()
-                            } else {
-                                vec![key.clone()]
-                            },
-                        });
-                        added = true;
+                        let pending = if batch {
+                            batch_keys.first().cloned()
+                        } else {
+                            Some(key.clone())
+                        };
+                        self.open_new_playlist_modal(pending);
+                        close = true;
                     }
                     ui.add_space(10.0);
                     if ui.button("Close").clicked() {
@@ -8996,6 +9308,17 @@ pub enum ContextMenuTarget {
     Liked,
     SearchOnline,
     Playlist(String),
+}
+
+/// State of the open "New playlist" name prompt: the pre-filled editable
+/// name, a one-shot auto-focus+select request (so typing overwrites or
+/// Enter confirms immediately), and the track key to add to the playlist
+/// when it was raised from the Add-to-playlist modal (`None` = sidebar `+`).
+#[derive(Clone, Debug)]
+struct NewPlaylistModalState {
+    name_buf: String,
+    focus_requested: bool,
+    pending_track_key: Option<String>,
 }
 
 /// Which Search Results section owns the current selection. The local
@@ -10851,24 +11174,81 @@ fn playlist_detail_hero(
 
     let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(ART), Sense::hover());
     paint_playlist_collage(ui.painter(), art_rect, playlist, thumbnails, RADIUS);
-    ui.add_space(14.0);
+    // Extra breathing room below the 2x2 cover collage so the inline
+    // rename editor (and title) never crowd the artwork.
+    ui.add_space(if renaming { 24.0 } else { 14.0 });
 
     // Title / inline rename editor (centered by the column layout).
     if renaming {
         if let Some(buffer) = rename_buffer.as_deref_mut() {
+            // Comfortable internal padding so the text never touches the
+            // green focus border; extra breathing room below the collage.
             let editor = ui.add_sized(
-                [280.0, 32.0],
+                [280.0, 36.0],
                 egui::TextEdit::singleline(buffer)
                     .font(FontId::proportional(20.0))
-                    .text_color(TEXT),
+                    .text_color(TEXT)
+                    .margin(egui::Margin::symmetric(12, 8)),
             );
             editor.request_focus();
+            ui.add_space(10.0);
+            // Centered Save / Cancel pill row (matching the hero pill
+            // height and corner radius), not flush-left square boxes.
             let (commit, cancel) = ui
-                .horizontal(|ui| {
-                    let commit = ui.button("Save").clicked();
-                    let cancel = ui.button("Cancel").clicked();
-                    (commit, cancel)
-                })
+                .allocate_ui_with_layout(
+                    egui::vec2(240.0, 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_space((240.0 - 172.0) / 2.0);
+                        // Save pill (Spotify green, dark text).
+                        let (save_rect, save_resp) =
+                            ui.allocate_exact_size(egui::vec2(82.0, 32.0), Sense::click());
+                        let save_hover =
+                            save_resp.hovered() || ui.rect_contains_pointer(save_rect);
+                        ui.painter().add(Shape::rect_filled(
+                            save_rect,
+                            egui::CornerRadius::same(16),
+                            if save_hover {
+                                Color32::from_rgb(30, 215, 96)
+                            } else {
+                                ACCENT
+                            },
+                        ));
+                        ui.painter().text(
+                            save_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Save",
+                            FontId::proportional(12.5),
+                            Color32::BLACK,
+                        );
+                        // Cancel pill (dark surface gray, white text).
+                        let (cancel_rect, cancel_resp) =
+                            ui.allocate_exact_size(egui::vec2(82.0, 32.0), Sense::click());
+                        let cancel_hover =
+                            cancel_resp.hovered() || ui.rect_contains_pointer(cancel_rect);
+                        ui.painter().add(Shape::rect_filled(
+                            cancel_rect,
+                            egui::CornerRadius::same(16),
+                            if cancel_hover {
+                                Color32::from_rgb(58, 58, 58)
+                            } else {
+                                Color32::from_rgb(40, 40, 40)
+                            },
+                        ));
+                        ui.painter().text(
+                            cancel_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Cancel",
+                            FontId::proportional(12.5),
+                            Color32::WHITE,
+                        );
+                        (
+                            save_resp.clicked(),
+                            cancel_resp.clicked(),
+                        )
+                    },
+                )
                 .inner;
             let submitted = ui.input(|i| i.key_pressed(egui::Key::Enter));
             if commit || (submitted && !buffer.trim().is_empty()) {
