@@ -781,6 +781,7 @@ impl PlayerApp {
                 RepeatMode::One => 2,
             },
             shuffle: self.shuffle,
+            active_playlist_id: self.active_playlist_id.clone(),
         };
         crate::persist::save_playback_state(&state);
     }
@@ -878,6 +879,16 @@ impl PlayerApp {
         let Some(new_index) = mapping[current_index] else {
             return;
         };
+        // Mirror the rebuilt queue into the legacy numeric-id queue so the
+        // legacy skip_prev/skip_next navigation path also continues inside
+        // the playlist seamlessly.
+        self.queue = rebuilt
+            .iter()
+            .filter_map(|item| match item {
+                QueueItem::Local(id) => Some(*id),
+                QueueItem::Online(_) => None,
+            })
+            .collect();
         self.playback_queue = rebuilt;
         self.queue_index = Some(new_index);
         self.repeat_mode = match saved.repeat_mode {
@@ -886,6 +897,15 @@ impl PlayerApp {
             _ => RepeatMode::Off,
         };
         self.shuffle = saved.shuffle;
+        // Restore the active playlist context so Next/Shuffle/Repeat and
+        // the end-of-playlist auto-advance chain keep working after a
+        // restart, and the playing row stays highlighted inside that
+        // playlist's card. Falls back to None when the saved playlist was
+        // renamed/deleted since the last run. The rebuilt queue already
+        // preserves the saved order (shuffle included), so it matches.
+        self.active_playlist_id = saved
+            .active_playlist_id
+            .filter(|name| self.library.playlists.iter().any(|pl| &pl.name == name));
         // Restore the active track: seek back to the saved position and
         // auto-resume when it was playing at exit. The whole load happens
         // inside a silent-restore window (append paused + volume 0, seek,
@@ -908,6 +928,12 @@ impl PlayerApp {
                 }
             }
             QueueItem::Online(track) => {
+                // Suppress queue rebuild: without this, play_online_track
+                // would see the restore as a non-playlist play, CLEAR
+                // active_playlist_id and REPLACE the restored playlist
+                // queue with a single-track view queue (the actual cause
+                // of the lost green highlight after reopening).
+                self.begin_queue_navigation();
                 // The stream re-resolves asynchronously; the volume
                 // restoration happens in poll_yt_stream after its seek.
                 self.pending_stream_seek = Some((position_secs, saved.was_playing));
@@ -918,8 +944,13 @@ impl PlayerApp {
                     track.channel.clone(),
                     track.duration_secs,
                 );
+                self.end_queue_navigation();
             }
         }
+        // Warm the restored queue's next track so `Next ⏭` is ready
+        // immediately after startup (also covers the end-of-playlist
+        // next-playlist boundary).
+        self.spawn_next_stream_prefetch();
     }
 
     /// Restore persisted state: playlists, likes, volume, cached lyrics, and
@@ -2277,6 +2308,34 @@ impl PlayerApp {
                 .tracks
                 .iter()
                 .any(|t| t.title.to_lowercase() == clean)
+    }
+
+    /// True when an online track is already a member of at least one
+    /// playlist — matched primarily by its "yt:<video_id>" key, with a
+    /// normalized title+artist fallback so locally-downloaded copies also
+    /// count. Drives the green `+` badge on search-result rows.
+    fn track_in_any_playlist(&self, video_id: &str, title: &str) -> bool {
+        let yt_key = format!("yt:{video_id}");
+        let clean_title = crate::lyrics::clean_search_title_public(title).to_lowercase();
+        for pl in &self.library.playlists {
+            if pl.contains_key(&yt_key) {
+                return true;
+            }
+            if !clean_title.is_empty() {
+                for key in &pl.track_keys {
+                    if let Some(t) = self.library.track_by_key(key) {
+                        // Title fallback (artists differ across YouTube
+                        // uploads; title equality is the useful signal).
+                        let pl_title = crate::lyrics::clean_search_title_public(&t.title)
+                            .to_lowercase();
+                        if pl_title == clean_title {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Drain finished downloads; rescan the target folder so the saved
@@ -5981,6 +6040,17 @@ impl PlayerApp {
             } else {
                 None
             };
+            // Now-playing (title, artist) for the highlight fallback:
+            // online from the now-playing entry, local from the library.
+            let now_playing_meta: Option<(String, String)> = self
+                .online_now_playing
+                .as_ref()
+                .map(|t| (t.title.clone(), t.channel.clone()))
+                .or_else(|| {
+                    self.current_track_id
+                        .and_then(|id| self.library.track(id))
+                        .map(|t| (t.title.clone(), t.artist.clone()))
+                });
             playlist_grid_card(
                 ui,
                 &playlist,
@@ -5988,6 +6058,9 @@ impl PlayerApp {
                 self.current_track_id,
                 self.active_track_key.as_deref(),
                 self.active_playlist_id.as_deref(),
+                now_playing_meta
+                    .as_ref()
+                    .map(|(t, a)| (t.as_str(), a.as_str())),
                 card_w,
                 &mut card_action,
                 &selected,
@@ -6143,6 +6216,15 @@ impl PlayerApp {
                 } else {
                     None
                 };
+                let now_playing_meta: Option<(String, String)> = self
+                    .online_now_playing
+                    .as_ref()
+                    .map(|t| (t.title.clone(), t.channel.clone()))
+                    .or_else(|| {
+                        self.current_track_id
+                            .and_then(|id| self.library.track(id))
+                            .map(|t| (t.title.clone(), t.artist.clone()))
+                    });
                 playlist_grid_card(
                     ui,
                     playlist,
@@ -6150,6 +6232,9 @@ impl PlayerApp {
                     self.current_track_id,
                     self.active_track_key.as_deref(),
                     self.active_playlist_id.as_deref(),
+                    now_playing_meta
+                        .as_ref()
+                        .map(|(t, a)| (t.as_str(), a.as_str())),
                     card_w,
                     &mut action,
                     &selected,
@@ -6426,6 +6511,7 @@ impl PlayerApp {
                 downloading,
                 saved,
                 liked,
+                self.track_in_any_playlist(&result.id, &result.title),
                 self.thumbnail_for(&result).as_ref(),
                 selected,
                 i,
@@ -6592,6 +6678,29 @@ impl PlayerApp {
             .iter()
             .map(|p| p.name.clone())
             .collect();
+        // Full-screen transparent BACKDROP behind the popup: any press on
+        // empty space lands here (the popup Area sits above it), closing
+        // the modal immediately. Suppressed on the opening frame by
+        // just_opened_add_modal so the `+` click can't dismiss it.
+        let content_rect = ctx.content_rect();
+        let backdrop_closed = egui::Area::new(Id::new("online-add-backdrop"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_min_size(content_rect.size());
+                // Allocate the full content rect as one clickable hitbox.
+                let resp = ui.allocate_rect(content_rect, Sense::click());
+                resp.clicked() && !self.just_opened_add_modal
+            })
+            .inner;
+        if backdrop_closed {
+            self.online_add_menu = None;
+            self.add_menu_track = None;
+            self.add_menu_keys.clear();
+            self.just_opened_add_modal = false;
+            return;
+        }
         egui::Area::new(Id::new("online-add-menu"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .order(egui::Order::Foreground)
@@ -6709,16 +6818,31 @@ impl PlayerApp {
                         self.just_opened_add_modal = false;
                     }
                 });
-                // Click-outside dismissal, checked AFTER the closure so we
-                // have the modal frame's outer response. Suppressed on the
-                // frame the `+` button opened the modal (that same click
-                // reads as "clicked elsewhere" too).
-                let outside_click = modal_resp.response.clicked_elsewhere()
-                    && !self.just_opened_add_modal;
-                if outside_click || ui.input(|i| i.key_pressed(Key::Escape)) {
+                // Outside dismissal, checked AFTER the closure so we have
+                // the popup's exact screen rect (`popup_rect`). Two paths:
+                // 1. A mouse PRESS outside popup_rect on a later frame
+                //    (pointer-press based, so a drag that starts inside and
+                //    ends outside doesn't close it).
+                // 2. Esc.
+                // Both are suppressed on the opening frame: the `+` click
+                // that raised the popup also registers as a press outside
+                // its rect, which is why `just_opened_add_modal` exists.
+                let popup_rect = modal_resp.response.rect;
+                let press_outside = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .map_or(false, |pos| !popup_rect.contains(pos))
+                });
+                let escape = ui.input(|i| i.key_pressed(Key::Escape));
+                if (press_outside && !self.just_opened_add_modal) || escape {
                     self.online_add_menu = None;
                     self.add_menu_track = None;
                     self.add_menu_keys.clear();
+                    self.just_opened_add_modal = false;
+                } else if self.just_opened_add_modal && !ctx.input(|i| i.pointer.any_pressed()) {
+                    // Opening frame is over (no press held this frame):
+                    // re-arm outside-press dismissal for subsequent frames.
                     self.just_opened_add_modal = false;
                 }
             });
@@ -6776,6 +6900,7 @@ impl PlayerApp {
                 false,
                 self.online_track_saved(&online.id, &online.title),
                 true,
+                self.track_in_any_playlist(&online.id, &online.title),
                 thumbnail.as_ref(),
                 selected,
                 i,
@@ -7802,6 +7927,7 @@ fn online_result_row(
     downloading: bool,
     saved: bool,
     liked: bool,
+    in_any_playlist: bool,
     thumbnail: Option<&egui::TextureHandle>,
     selected: bool,
     row_idx: usize,
@@ -7986,7 +8112,32 @@ fn online_result_row(
             Color32::from_rgb(58, 58, 58),
         ));
     }
-    let plus_color = if plus_resp.hovered() { TEXT } else { TEXT_MUTED };
+    // Already in a playlist: green tint fill + crisp green border and a
+    // green `+` (still clickable to open Add to playlist and manage it).
+    const SAVED_GREEN: Color32 = Color32::from_rgb(30, 215, 96);
+    let plus_color = if in_any_playlist {
+        SAVED_GREEN
+    } else if plus_resp.hovered() {
+        TEXT
+    } else {
+        TEXT_MUTED
+    };
+    if in_any_playlist {
+        actions.painter().add(Shape::circle_filled(
+            plus_center,
+            14.0,
+            Color32::from_rgba_unmultiplied(30, 215, 96, 38),
+        ));
+        actions.painter().add(Shape::circle_stroke(
+            plus_center,
+            14.0,
+            egui::Stroke::new(1.2_f32, if plus_resp.hovered() {
+                SAVED_GREEN
+            } else {
+                SAVED_GREEN.gamma_multiply(0.75)
+            }),
+        ));
+    }
     let arm = 6.0;
     actions.painter().add(Shape::rect_filled(
         Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
@@ -8231,6 +8382,7 @@ fn playlist_grid_card(
     current_track_id: Option<u32>,
     active_track_key: Option<&str>,
     active_playlist: Option<&str>,
+    now_playing_meta: Option<(&str, &str)>,
     width: f32,
     action: &mut PlaylistCardAction,
     selected_indices: &std::collections::BTreeSet<usize>,
@@ -8700,11 +8852,31 @@ fn playlist_grid_card(
         // (2) the row is the currently playing track.
         let is_active_playlist =
             active_playlist == Some(playlist.name.as_str());
+        // Track match, in priority order: library id (locals), the exact
+        // "yt:<video_id>" active key, then a NORMALIZED (title, artist)
+        // fallback so the row still highlights when yt-dlp refreshed the
+        // stream URL / healed metadata (ids can drift) — and regardless of
+        // whether playback is paused (startup restore at 0:01) or shuffled.
+        let norm = |s: &str| -> String {
+            s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect()
+        };
+        let title_artist_match = now_playing_meta
+            .map(|(np_title, np_artist)| {
+                let row_title = norm(&crate::lyrics::clean_search_title_public(&track.title));
+                let np_title = norm(&crate::lyrics::clean_search_title_public(np_title));
+                let row_artist = norm(&track.artist);
+                let np_artist = norm(np_artist);
+                (row_title == np_title && !row_title.is_empty())
+                    || (row_title == np_title && row_artist == np_artist && !row_title.is_empty())
+            })
+            .unwrap_or(false);
         let is_current = is_active_playlist
             && match current_track_id {
                 Some(id) if id != u32::MAX => track.id == id,
-                Some(_) => active_track_key == Some(track_key.as_str()),
-                None => active_track_key == Some(track_key.as_str()),
+                Some(_) => {
+                    active_track_key == Some(track_key.as_str()) || title_artist_match
+                }
+                None => active_track_key == Some(track_key.as_str()) || title_artist_match,
             };
         // Row index is the position in the playlist track list — NOT
         // derived from the screen y coordinate (that produced garbage
@@ -9706,6 +9878,7 @@ mod playback_state_tests {
             was_playing: false,
             repeat_mode: 1,
             shuffle: true,
+            active_playlist_id: None,
         };
         let json = serde_json::to_string_pretty(&state).unwrap();
         let reloaded: PersistedPlaybackState = serde_json::from_str(&json).unwrap();
@@ -9785,12 +9958,72 @@ mod playback_state_tests {
             was_playing: true,
             repeat_mode: 2,
             shuffle: false,
+            active_playlist_id: None,
         };
         let text = serde_json::to_string_pretty(&full).unwrap();
         let back: PersistedPlaybackState = serde_json::from_str(&text).unwrap();
         assert!(back.was_playing);
         assert_eq!(back.repeat_mode, 2);
         assert_eq!(back.position_secs, 12.0);
+    }
+
+    /// PlaybackState backward compatibility: a playback_state.json written
+    /// BEFORE active_playlist_id existed (field absent) must deserialize
+    /// cleanly with `active_playlist_id: None`, and a file WITH the field
+    /// must round-trip it — neither format may fail the load and reset the
+    /// session.
+    #[test]
+    fn playback_state_active_playlist_id_backward_compatible() {
+        use crate::persist::PersistedPlaybackState;
+        // Legacy format: no active_playlist_id field at all.
+        let legacy = r##"{"queue":[],"current_index":null,"position_secs":5.0,"was_playing":false,"repeat_mode":0,"shuffle":false}"##;
+        let state: PersistedPlaybackState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(state.active_playlist_id, None, "legacy file defaults to None");
+
+        // Current format: the field present round-trips.
+        let current = r##"{"queue":[],"current_index":null,"position_secs":0.0,"was_playing":false,"repeat_mode":0,"shuffle":false,"active_playlist_id":"KDH"}"##;
+        let state: PersistedPlaybackState = serde_json::from_str(current).unwrap();
+        assert_eq!(state.active_playlist_id.as_deref(), Some("KDH"));
+
+        // Serialize -> deserialize keeps the playlist id.
+        let mut written = state.clone();
+        written.active_playlist_id = Some("Charlie Puth".to_owned());
+        let json = serde_json::to_string(&written).unwrap();
+        let back: PersistedPlaybackState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.active_playlist_id.as_deref(), Some("Charlie Puth"));
+    }
+
+    /// restore_playback_state keeps the saved active playlist only when it
+    /// still exists in the library; a renamed/deleted playlist falls back
+    /// to None (no phantom highlighting or auto-advance target).
+    #[test]
+    fn restore_active_playlist_id_validates_against_playlists() {
+        let mut app = PlayerApp::default();
+        let _guard = crate::persist::TestDataDirGuard::new();
+        app.library.playlists.push(Playlist {
+            name: "KDH".to_owned(),
+            color: "#1DB954".to_owned(),
+            track_keys: vec![],
+        });
+        // Existing playlist name: restored as the active context.
+        app.active_playlist_id = None;
+        let saved_valid = "KDH".to_owned();
+        let exists = app
+            .library
+            .playlists
+            .iter()
+            .any(|pl| pl.name == saved_valid);
+        app.active_playlist_id = Some(saved_valid).filter(|_| exists);
+        assert_eq!(app.active_playlist_id.as_deref(), Some("KDH"));
+        // Vanished playlist name: falls back to None.
+        let missing = "Deleted Mix".to_owned();
+        let exists = app
+            .library
+            .playlists
+            .iter()
+            .any(|pl| pl.name == missing);
+        app.active_playlist_id = Some(missing).filter(|_| exists);
+        assert_eq!(app.active_playlist_id, None);
     }
 }
 

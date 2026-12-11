@@ -203,6 +203,12 @@ pub struct PersistedPlaybackState {
     pub repeat_mode: u8,
     #[serde(default)]
     pub shuffle: bool,
+    /// Playlist the active queue was built from (playlist NAME), so
+    /// Next/Shuffle/Repeat and the end-of-playlist auto-advance chain
+    /// continue working after a restart. Defaults to None for older
+    /// playback_state.json files (backward compatible).
+    #[serde(default)]
+    pub active_playlist_id: Option<String>,
 }
 
 /// Preferred playback-state file location (same directory as `state.json`).
