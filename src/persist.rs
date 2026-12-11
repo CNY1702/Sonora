@@ -236,6 +236,30 @@ pub struct PersistedPlaybackState {
     /// playback_state.json files (backward compatible).
     #[serde(default)]
     pub active_playlist_id: Option<String>,
+    /// Last window size / position / maximized state, so Sonora reopens
+    /// with the geometry the user left it in. `None` / false on first run
+    /// (the caller applies its 1280x800 default). All `#[serde(default)]`
+    /// for backwards compatibility with older playback_state.json files.
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
+    #[serde(default)]
+    pub window_x: Option<f32>,
+    #[serde(default)]
+    pub window_y: Option<f32>,
+    #[serde(default)]
+    pub window_maximized: bool,
+    /// Stream URL of the track that was active at save time, cached so a
+    /// restart + Play resolves instantly (no yt-dlp round-trip) while the
+    /// signed googlevideo URL is still valid.
+    #[serde(default)]
+    pub restored_stream_url: Option<String>,
+    /// Unix-seconds expiry parsed from the URL's `expire=` query
+    /// parameter; the cached URL is only reused while it is still >5min
+    /// in the future.
+    #[serde(default)]
+    pub restored_stream_expires_at: Option<u64>,
 }
 
 /// Preferred playback-state file location (same directory as `state.json`).

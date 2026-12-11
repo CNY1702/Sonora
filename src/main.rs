@@ -12,12 +12,44 @@ use eframe::egui;
 use egui::{Color32, Pos2, Rect, Shape};
 
 fn main() -> eframe::Result {
+    // Restore the last window geometry saved in playback_state.json so
+    // Sonora reopens at the size/position the user left it (1280x800
+    // centered default on first run or when nothing was saved).
+    let saved = crate::persist::load_playback_state().unwrap_or_default();
+    // Min window size always applies (it does not constrain a maximized
+    // window; winit only uses it to clamp the RESTORED frame). Start
+    // HIDDEN and non-transparent: the window is only made visible (after
+    // 4 rendered frames, see PlayerApp::update) once the dark UI and
+    // maximized size are already painted, so Windows never shows a
+    // white/bright flash at the wrong size on launch. with_transparent(false)
+    // keeps the DWM surface opaque so no unpainted transparent frame can
+    // flash through either.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_visible(false)
+        .with_transparent(false)
+        .with_min_inner_size([820.0, 560.0])
+        .with_title("Sonora")
+        .with_icon(sonora_window_icon());
+    if saved.window_maximized {
+        // Maximized: ONLY set the flag. Passing with_inner_size alongside
+        // with_maximized makes winit on Windows constrain the client area
+        // to that size even though the titlebar shows the maximized state
+        // — with no inner size, Windows maximizes cleanly edge-to-edge
+        // across the entire work area. No position either: a saved
+        // restored position would offset the maximized frame.
+        viewport = viewport.with_maximized(true);
+    } else {
+        // Normal restore: saved size (1280x800 default) + position.
+        let width = saved.window_width.unwrap_or(1280.0).max(820.0);
+        let height = saved.window_height.unwrap_or(800.0).max(560.0);
+        viewport = viewport.with_inner_size([width, height]);
+        if let (Some(x), Some(y)) = (saved.window_x, saved.window_y) {
+            viewport = viewport.with_position(egui::pos2(x, y));
+        }
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([820.0, 560.0])
-            .with_title("Sonora")
-            .with_icon(sonora_window_icon()),
+        viewport,
         ..Default::default()
     };
 
@@ -25,6 +57,15 @@ fn main() -> eframe::Result {
         "rustify-player",
         options,
         Box::new(|cc| {
+            // Paint the dark background BEFORE the first frame (the window
+            // is spawned hidden, so these visuals are in place before
+            // anything is ever shown): dark theme with panel/window fill
+            // #121212 means the first shown frame is never bright/white.
+            cc.egui_ctx.style_mut(|s| {
+                s.visuals = egui::Visuals::dark();
+                s.visuals.panel_fill = egui::Color32::from_rgb(18, 18, 18);
+                s.visuals.window_fill = egui::Color32::from_rgb(18, 18, 18);
+            });
             install_fonts(&cc.egui_ctx);
             app::PlayerApp::configure_style(&cc.egui_ctx);
             Ok(Box::new(app::PlayerApp::new()))

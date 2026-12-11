@@ -824,6 +824,89 @@ pub fn download_audio(
     DownloadOutcome::Failed(last_err)
 }
 
+/// Download one online track's audio to an EXACT user-chosen path (the
+/// "Save Offline (.m4a)" save dialog). Same yt-dlp attempt chain as
+/// `download_audio`, but the output template uses the full chosen file
+/// path (extension stripped — yt-dlp appends the real container ext).
+pub fn download_audio_to_path(
+    cmd: &CommandTemplate,
+    video_id: &str,
+    path: &std::path::Path,
+    _artist: &str,
+    _title: &str,
+) -> DownloadOutcome {
+    let stem = path
+        .with_extension("")
+        .display()
+        .to_string();
+    download_audio_with_template(cmd, video_id, &format!("{stem}.%(ext)s"))
+}
+
+/// Run yt-dlp with an explicit output template through the standard
+/// attempt chain (broad formats, android_vr/web, then cookies.txt).
+fn download_audio_with_template(
+    cmd: &CommandTemplate,
+    video_id: &str,
+    output_template: &str,
+) -> DownloadOutcome {
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let mut attempts: Vec<Vec<String>> = Vec::new();
+    let build_attempt = |fmt: &str,
+                         extractor: Option<&str>,
+                         cookies: Option<&std::path::PathBuf>|
+     -> Vec<String> {
+        let mut args = common_ytdlp_args();
+        args.extend([
+            "-f".to_owned(),
+            fmt.to_owned(),
+            "--no-playlist".to_owned(),
+            "--windows-filenames".to_owned(),
+            "-o".to_owned(),
+            output_template.to_owned(),
+        ]);
+        if let Some(extractor) = extractor {
+            args.push("--extractor-args".to_owned());
+            args.push(extractor.to_owned());
+        }
+        if let Some(path) = cookies {
+            args.push("--cookies".to_owned());
+            args.push(path.display().to_string());
+        }
+        args.push(url.clone());
+        args
+    };
+    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, None, None));
+    attempts.push(build_attempt(FORMAT_BESTAUDIO, Some(CLIENT_ARGS_PRIMARY), None));
+    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, Some(CLIENT_ARGS_ANDROID), None));
+    if let Some(cookies_path) = find_cookies_file() {
+        attempts.push(build_attempt(
+            FORMAT_BESTAUDIO_M4A,
+            Some(CLIENT_ARGS_ANDROID),
+            Some(&cookies_path),
+        ));
+    }
+
+    let mut last_err = String::from("unknown yt-dlp error");
+    for args in &attempts {
+        let mut command = cmd.command();
+        for arg in args {
+            command.arg(arg);
+        }
+        let output = match command.output() {
+            Ok(o) => o,
+            Err(e) => return DownloadOutcome::Failed(format!("cannot run yt-dlp: {e}")),
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
+            last_err = clean_stream_error(first_line);
+            continue; // gated or failed: try the next attempt
+        }
+        return DownloadOutcome::Saved;
+    }
+    DownloadOutcome::Failed(last_err)
+}
+
 /// Strip characters Windows filenames reject, plus control glyphs.
 fn sanitize_filename_part(text: &str) -> String {
     let cleaned: String = text
@@ -1022,12 +1105,11 @@ pub fn open_stream_url_pub(
     open_stream_url(video_id, url, ua)
 }
 
-/// User-Agent for direct googlevideo fetches: yt-dlp signs URLs for a
-/// desktop web client, so a browser UA matches.
 /// User-Agent for direct googlevideo fetches: a full Chrome UA matching
 /// yt-dlp's web extractor — the CDN validates the UA family against the
-/// client that signed the URL, and a bare UA can draw 403s.
-const DESKTOP_STREAM_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+/// client that signed the URL, and a bare UA can draw 403s. Public so
+/// persisted-URL seeding reuses the exact same agent.
+pub const DESKTOP_STREAM_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 /// One video's stream ready for rodio: decoder built over the shared
 /// buffer plus its abort handle.
@@ -1876,6 +1958,33 @@ impl PrefetchCache {
         states.insert(
             video_id.to_owned(),
             PrefetchState::Ready(Ok(stream), std::time::Instant::now()),
+        );
+    }
+
+    /// Seed the cache with a stream URL saved from a previous session
+    /// (playback_state.json). `age_secs` is how long ago the URL was
+    /// resolved: if it is still inside the 4h freshness window, hitting
+    /// Play resolves instantly with zero yt-dlp delay.
+    pub fn seed(&self, video_id: &str, url: String, user_agent: String, age_secs: u64) {
+        if age_secs >= PREFETCH_FRESH.as_secs() {
+            return;
+        }
+        let mut states = self.inner.states.lock().unwrap();
+        // Only seed when there is nothing newer in the cache.
+        let already_fresh = matches!(
+            states.get(video_id),
+            Some(PrefetchState::Ready(Ok(_), at)) if at.elapsed() < PREFETCH_FRESH
+        );
+        if already_fresh {
+            return;
+        }
+        // Backdate the entry's timestamp by its age so `peek_fresh`'s
+        // remaining freshness reflects the saved expiry.
+        let age = std::time::Duration::from_secs(age_secs);
+        let at = std::time::Instant::now().checked_sub(age).unwrap_or_else(std::time::Instant::now);
+        states.insert(
+            video_id.to_owned(),
+            PrefetchState::Ready(Ok(ResolvedStream { url, user_agent }), at),
         );
     }
 
