@@ -1317,6 +1317,127 @@ fn is_googlevideo_url(url: &str) -> bool {
     url.contains("googlevideo.com")
 }
 
+/// True when this video's complete audio already sits in the on-disk stream
+/// cache, so a play can start with zero network AND zero yt-dlp work.
+pub fn has_cached_audio(video_id: &str) -> bool {
+    for ext in ["m4a", "webm"] {
+        let path = stream_cache_dir().join(format!("{video_id}.{ext}"));
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pre-buffer the next track's full audio into the on-disk stream cache so
+/// pressing `Next ⏭` (or auto-advancing) consumes a complete local file via
+/// `open_stream_url`'s cache short-circuit — no yt-dlp wait, no network wait.
+/// Blocks: background threads only. Returns the cached byte count, or skips
+/// instantly when the audio is already cached.
+pub fn prewarm_stream_audio(
+    cmd: &CommandTemplate,
+    video_id: &str,
+) -> Result<u64, String> {
+    if has_cached_audio(video_id) {
+        return Ok(0);
+    }
+    let resolved = resolve_stream_url(cmd, video_id)?;
+    download_to_cache(video_id, &resolved)
+}
+
+/// Download a resolved stream fully into the on-disk cache. googlevideo URLs
+/// fetch in 1 MB `&range=` chunks (same strategy as playback); other hosts
+/// use one streaming GET. Bytes land in a `.part` file and are renamed into
+/// place only when complete, so a partial download can never be mistaken for
+/// a full cached track.
+fn download_to_cache(video_id: &str, resolved: &ResolvedStream) -> Result<u64, String> {
+    use std::io::{Read as _, Write as _};
+
+    let cache_path = cached_audio_path(video_id, &resolved.url);
+    let agent = stream_agent(&resolved.user_agent);
+    let total = url_clen(&resolved.url);
+    let part_path = cache_path.with_extension("part");
+    let mut file = std::fs::File::create(&part_path)
+        .map_err(|e| format!("cache prewarm create failed: {e}"))?;
+    let mut received: u64 = 0;
+
+    if is_googlevideo_url(&resolved.url) {
+        let mut offset: u64 = 0;
+        loop {
+            if let Some(t) = total {
+                if offset >= t {
+                    break;
+                }
+            }
+            let end = offset + GOOGLEVIDEO_CHUNK - 1;
+            let end = total.map(|t| end.min(t - 1)).unwrap_or(end);
+            let chunk_url = url_with_range(&resolved.url, offset, end);
+            let want = (end - offset + 1) as usize;
+            let mut chunk_ok = None;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                if let Ok(mut res) = agent.get(&chunk_url).call() {
+                    let mut body = Vec::with_capacity(want);
+                    if let Ok(n) = res.body_mut().as_reader().read_to_end(&mut body) {
+                        chunk_ok = Some((n, body));
+                        break;
+                    }
+                }
+            }
+            match chunk_ok {
+                Some((0, _)) => break,
+                Some((n, body)) => {
+                    file.write_all(&body)
+                        .map_err(|e| format!("cache prewarm write failed: {e}"))?;
+                    offset += n as u64;
+                    received += n as u64;
+                    if total.is_some_and(|t| offset >= t) || n < want {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    } else {
+        let response = call_get_with_403_backoff(&agent, &resolved.url)?;
+        let mut reader = response.into_body().into_reader();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    file.write_all(&chunk[..n])
+                        .map_err(|e| format!("cache prewarm write failed: {e}"))?;
+                    received += n as u64;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    drop(file);
+
+    if received == 0 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("prewarm: stream was empty".to_owned());
+    }
+    if let Some(t) = total {
+        if received < t {
+            // Incomplete: drop the partial file (playback will stream live).
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!(
+                "prewarm: incomplete download ({received}/{t} bytes)"
+            ));
+        }
+    }
+    std::fs::rename(&part_path, &cache_path)
+        .map_err(|e| format!("cache prewarm rename failed: {e}"))?;
+    Ok(received)
+}
+
 /// Build the rodio decoder over a shared stream buffer. With a known total
 /// length symphonia sees a normal seekable file; without one it still
 /// plays (just no seek/duration). On success the buffer's probe guard is

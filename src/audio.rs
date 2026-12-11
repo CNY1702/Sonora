@@ -297,9 +297,11 @@ impl fmt::Display for Transport {
 }
 
 enum Backend {
-    /// Real rodio output.
+    /// Real rodio output. The Player sits in an Arc (every rodio method
+    /// takes &self) so a cloneable handle can be shared with the
+    /// minimized-playback monitor thread.
     Live {
-        player: Player,
+        player: std::sync::Arc<Player>,
         _sink: rodio::MixerDeviceSink,
     },
     /// No audio device or initialization failed; fall back to a wall-clock
@@ -360,7 +362,7 @@ impl AudioPlayer {
     pub fn new() -> Self {
         let backend = match DeviceSinkBuilder::open_default_sink() {
             Ok(sink) => {
-                let player = Player::connect_new(sink.mixer());
+                let player = std::sync::Arc::new(Player::connect_new(sink.mixer()));
                 Backend::Live {
                     player,
                     _sink: sink,
@@ -470,7 +472,7 @@ impl AudioPlayer {
         // the stream pump and let the caller re-resolve the track.
         let was_streaming = self.source == PlaybackSource::OnlineBytes;
         self.abort_current_stream();
-        let new_player = Player::connect_new(new_sink.mixer());
+        let new_player = std::sync::Arc::new(Player::connect_new(new_sink.mixer()));
         self.backend = Backend::Live {
             player: new_player,
             _sink: new_sink,
@@ -530,7 +532,17 @@ impl AudioPlayer {
 
     fn live_player(&self) -> Option<&Player> {
         match &self.backend {
-            Backend::Live { player, .. } => Some(player),
+            Backend::Live { player, .. } => Some(player.as_ref()),
+            Backend::Simulated => None,
+        }
+    }
+
+    /// Cloneable handle to the live rodio player for the minimized-playback
+    /// monitor thread. `None` under the simulated backend. All rodio
+    /// methods take `&self`, so the Arc can be polled from any thread.
+    pub fn monitor_handle(&self) -> Option<std::sync::Arc<Player>> {
+        match &self.backend {
+            Backend::Live { player, .. } => Some(player.clone()),
             Backend::Simulated => None,
         }
     }

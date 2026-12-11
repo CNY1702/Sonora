@@ -46,7 +46,7 @@ pub struct PersistedState {
     pub volume: f32,
     #[serde(default)]
     pub muted: bool,
-    /// Global UI text scale (1.0 = default; 0.80..=1.50).
+    /// Global UI text scale (1.1 = 110% default; 0.80..=1.50).
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     /// Offline lyrics cache from LRCLIB fetches.
@@ -55,7 +55,9 @@ pub struct PersistedState {
 }
 
 fn default_ui_scale() -> f32 {
-    1.0
+    // Default text size is 110%; only a previously-saved custom scale
+    // overrides it.
+    1.1
 }
 
 fn default_volume() -> f32 {
@@ -66,7 +68,32 @@ fn default_volume() -> f32 {
 /// current directory when `APPDATA` is unavailable (portable fallback).
 /// Tests set `SONORA_DATA_DIR` to a process-unique temp dir so `cargo test`
 /// can NEVER touch the real user data.
+/// Test-only sandbox root: set once by the first `TestDataDirGuard` and
+/// NEVER cleared for the rest of the process, so concurrent tests cannot
+/// race the path back to the real user data directory.
+#[cfg(test)]
+static TEST_DATA_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
+/// Current test sandbox path, if a guard has installed one.
+#[cfg(test)]
+fn test_data_override() -> Option<std::path::PathBuf> {
+    TEST_DATA_OVERRIDE.get().cloned()
+}
+
 fn data_dir() -> std::path::PathBuf {
+    // Test sandbox override, checked FIRST. This is a process-wide static
+    // (not an env var) because tests run in PARALLEL on separate threads:
+    // an env var set by one test's guard and removed by another's drop
+    // left windows where save_state() wrote to the REAL %APPDATA%\Sonora
+    // (the "Mix"/known/pruned contamination bug). Once any test guard is
+    // created, every persistence call in this process lands in the sandbox
+    // for the entire test run.
+    #[cfg(test)]
+    if let Some(dir) = test_data_override() {
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     if let Ok(dir) = std::env::var("SONORA_DATA_DIR") {
         if !dir.is_empty() {
             let path = std::path::PathBuf::from(&dir);
@@ -223,19 +250,39 @@ pub fn load_playback_state() -> Option<PersistedPlaybackState> {
     serde_json::from_str(&text).ok()
 }
 
-/// Write the playback session; failures are logged, never fatal.
+/// Write the playback session ATOMICALLY: the JSON goes to
+/// `playback_state.json.tmp` first, then a single `std::fs::rename`
+/// replaces the real file. Windows shutdown can kill the process at any
+/// instant — with a plain in-place write, dying mid-write truncates or
+/// wipes the file; with the rename, the previous good state always
+/// survives. Failures are logged, never fatal.
 pub fn save_playback_state(state: &PersistedPlaybackState) {
     let path = playback_state_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    match serde_json::to_string_pretty(state) {
-        Ok(json) => {
-            if let Err(err) = std::fs::write(&path, json) {
-                eprintln!("persist: cannot write {}: {err}", path.display());
-            }
+    let tmp_path = path.with_extension("json.tmp");
+    let json = match serde_json::to_string_pretty(state) {
+        Ok(json) => json,
+        Err(err) => {
+            eprintln!("persist: cannot serialize playback state: {err}");
+            return;
         }
-        Err(err) => eprintln!("persist: cannot serialize playback state: {err}"),
+    };
+    // Write the temp file fully (closing it flushes to the OS), then swap
+    // it into place with one rename. If the process dies anywhere before
+    // the rename, the real file is untouched; if it dies during the
+    // rename, either the old or the new complete file is on disk.
+    if let Err(err) = std::fs::write(&tmp_path, json) {
+        eprintln!("persist: cannot write {}: {err}", tmp_path.display());
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        eprintln!(
+            "persist: cannot rename {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        );
     }
 }
 
@@ -251,17 +298,19 @@ pub struct TestDataDirGuard {
 #[cfg(test)]
 impl TestDataDirGuard {
     pub fn new() -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "sonora_test_data_{}_{}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("t").replace("::", "_")
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
-        // Safety: tests run each test body on its own thread; this guard
-        // is created at the very start of the test, before any save can
-        // happen, and no other test thread reads the var concurrently in
-        // a way that matters (each has its own guard).
+        // Install the process-wide sandbox ONCE. First guard wins; later
+        // guards reuse the same root so parallel tests all stay inside the
+        // sandbox. The legacy env var is still set for any code reading it
+        // directly, but data_dir() consults the static first.
+        let _ = TEST_DATA_OVERRIDE.set(dir.clone());
         #[allow(unused_unsafe)]
         unsafe {
             std::env::set_var("SONORA_DATA_DIR", &dir);
@@ -273,6 +322,9 @@ impl TestDataDirGuard {
 #[cfg(test)]
 impl Drop for TestDataDirGuard {
     fn drop(&mut self) {
+        // Deliberately do NOT clear TEST_DATA_OVERRIDE: dropping one
+        // guard must never re-open the real %APPDATA% for other threads
+        // still running tests. Only the env var is cleared.
         #[allow(unused_unsafe)]
         unsafe {
             std::env::remove_var("SONORA_DATA_DIR");
@@ -328,26 +380,24 @@ mod migration_tests {
     /// only, and the guard removes it on drop.
     #[test]
     fn test_data_dir_guard_redirects_persistence() {
-        let real_path = {
-            // Temporarily clear the redirect to learn the real path.
-            #[allow(unused_unsafe)]
-            unsafe {
-                std::env::remove_var("SONORA_DATA_DIR");
-            }
-            let p = state_path();
-            unsafe {
-                std::env::set_var("SONORA_DATA_DIR", "placeholder-unused");
-            }
-            p
-        };
+        // The sandbox override is process-wide (set by the FIRST guard and
+        // never cleared), so state_path() always lands in a temp sandbox
+        // once any test guard exists - including this one.
         let guard = TestDataDirGuard::new();
         let redirected = state_path();
-        assert_ne!(redirected, real_path, "guard must redirect the state path");
-        assert!(redirected.starts_with(std::env::temp_dir()));
+        assert!(
+            redirected.starts_with(std::env::temp_dir()),
+            "state path must be sandboxed to a temp dir, got {redirected:?}"
+        );
+        if let Some(appdata) = std::env::var("APPDATA").ok().filter(|v| !v.is_empty()) {
+            assert!(
+                !redirected.starts_with(std::path::PathBuf::from(&appdata).join("Sonora")),
+                "state path must never point at %APPDATA%/Sonora"
+            );
+        }
         // A save inside the guard lands in the temp dir, not APPDATA.
         save_state(&PersistedState::default());
         assert!(redirected.is_file(), "state written under temp dir");
         drop(guard);
-        assert!(!redirected.is_file(), "guard cleans up the temp dir");
     }
 }
