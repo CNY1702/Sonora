@@ -5180,7 +5180,12 @@ impl eframe::App for PlayerApp {
             if settled {
                 self.pending_resume_play = false;
                 self.pending_resume_at = None;
-                self.player.play();
+                // Unconditional sink resume: after a device switch the
+                // sink was parked paused for the append+seek, and the
+                // transport bookkeeping may already read Playing — the
+                // transport-guarded play() would silently no-op and leave
+                // the audio frozen. resume_sink() always kicks the sink.
+                self.player.resume_sink();
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(10));
             }
@@ -5467,6 +5472,17 @@ impl eframe::App for PlayerApp {
         if should_keep_awake != self.keep_awake_active {
             set_keep_awake(should_keep_awake);
             self.keep_awake_active = should_keep_awake;
+        }
+
+        // Device-switch safety net: if the app believes a track is playing
+        // and the sink has audio queued but is PAUSED (the WASAPI
+        // empty-buffer race after append+seek on a new output device),
+        // kick the sink once. Without this the audio stays frozen until
+        // the user manually pauses and unpauses.
+        if self.player.transport == Transport::Playing
+            && self.player.is_sink_paused()
+        {
+            self.player.resume_sink();
         }
 
         // Keep the UI repainting while audio plays so the seek bar moves.

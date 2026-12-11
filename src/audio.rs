@@ -478,24 +478,34 @@ impl AudioPlayer {
             _sink: new_sink,
         };
         self.selected_output = device_name;
+        // Re-apply the saved volume + mute on the NEW sink immediately:
+        // a freshly constructed Player starts at rodio's default volume,
+        // which would either blare or go silent until the source reloads.
+        if let Some(player) = self.live_player() {
+            player.set_volume(self.effective_volume());
+            // Park the new sink PAUSED before anything is appended, so no
+            // sample can escape while the source reloads and seeks.
+            player.pause();
+        }
         // Resume the loaded track on the new device.
         let is_local_file = matches!(self.source, PlaybackSource::File(_))
             && self.current_path.is_some()
             && !was_streaming;
         if is_local_file {
             let path = self.current_path.clone().unwrap();
+            // Silent-restore window: play_file appends the decoder PAUSED
+            // and muted, then finish_silent_restore seeks (while still
+            // muted) and restores the volume — a sample-perfect transfer
+            // with no audible blip and no 0:00 reset.
+            self.begin_silent_restore();
             self.play_file(&path, duration);
-            if !was_playing {
-                self.pause();
-            }
-            // play_file restarts at 0:00; restore the exact position.
-            let fraction = if duration.is_zero() {
-                0.0
+            // Seek to the EXACT elapsed position (absolute, not a
+            // fraction) so the resume point is sample-accurate.
+            self.finish_silent_restore(pos);
+            if was_playing {
+                self.play();
             } else {
-                pos.as_secs_f32() / duration.as_secs_f32()
-            };
-            if fraction > 0.001 {
-                self.seek(fraction);
+                self.pause();
             }
         } else if was_streaming {
             // Online streams hold a decoder wired to the old mixer: the
@@ -551,6 +561,32 @@ impl AudioPlayer {
     /// an initial volume/mute level right after restoring persisted state.
     pub fn live_player_pub(&self) -> Option<&Player> {
         self.live_player()
+    }
+
+    /// Whether the live rodio sink is currently PAUSED while the app
+    /// believes a track is loaded (transport != Stopped). Used by the UI
+    /// loop as a device-switch safety net: a sink that ended up paused
+    /// after a source append + seek (the WASAPI empty-buffer race) is
+    /// resumed by `resume_sink_if_paused`.
+    pub fn is_sink_paused(&self) -> bool {
+        match &self.backend {
+            Backend::Live { player, .. } => {
+                self.transport != Transport::Stopped && player.is_paused()
+            }
+            Backend::Simulated => false,
+        }
+    }
+
+    /// Explicitly resume the live sink (sink.play()). No-ops on the
+    /// simulated backend. Called by the UI loop's paused-safety check.
+    pub fn resume_sink(&mut self) {
+        if let Some(player) = self.live_player() {
+            player.play();
+        }
+        if self.transport == Transport::Paused {
+            self.transport = Transport::Playing;
+            self.last_tick = Some(Instant::now());
+        }
     }
 
     /// Load and immediately play a file. Falls back to simulation timing if
@@ -927,9 +963,14 @@ impl AudioPlayer {
                 // `pos >= duration` requirement — metadata durations can
                 // overshoot the real audio by a second or so, and requiring
                 // it strands the player in a permanent stall.
-                if (player.empty() && near_end && !self.duration.is_zero())
-                    || (player.empty() && self.duration.is_zero())
-                    || (player.empty() && stream_ended)
+                // Device switch in flight: the new sink is empty by
+                // definition until the caller re-resolves and re-dispatches
+                // the stream — an empty sink here is NOT end-of-track.
+                let switching = self.pending_online_resume.is_some();
+                if !switching
+                    && ((player.empty() && near_end && !self.duration.is_zero())
+                        || (player.empty() && self.duration.is_zero())
+                        || (player.empty() && stream_ended))
                 {
                     self.transport = Transport::Stopped;
                     return true;
