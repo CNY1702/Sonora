@@ -242,8 +242,26 @@ pub struct PlayerApp {
     confirm_delete_playlist: Option<String>,
     /// Open "Add Tracks" picker for this playlist name, if any.
     add_tracks_playlist: Option<String>,
-    /// Live search text inside the add-tracks picker.
+    /// Frame the Add-Tracks picker was opened on: the outside-click close
+    /// check ignores a primary click on this same frame (the `+ Track`
+    /// click that raised the modal must not immediately dismiss it).
+    add_tracks_opened_frame: Option<u64>,
+    /// Current page (0-based) of the Add-Tracks picker's paginated online
+    /// results (10 items per page, sliced from the shared online_results).
+    add_tracks_page: usize,
+    /// Live search text inside the add-tracks picker (fully independent
+    /// of the top bar's `search_text` so the background page is never
+    /// navigated or its query overwritten while the modal is open).
     add_tracks_search: String,
+    /// Debounce anchor for the picker's automatic online search (450ms
+    /// after the last keystroke), keyed to add_tracks_search only.
+    add_tracks_last_search_input_at: Option<std::time::Instant>,
+    /// Query the picker last auto-searched (so the tick only fires when
+    /// the text actually changed).
+    add_tracks_last_auto_searched_query: String,
+    /// Raw text last seen in the picker's search box (re-anchors the
+    /// debounce timer on ANY change, even back to a searched query).
+    add_tracks_last_seen_text: String,
     /// Playlist currently being renamed inline, with the live edit buffer.
     renaming_playlist: Option<(String, String)>,
     /// Open "New playlist" name prompt (sidebar `+` / the Add-to-playlist
@@ -270,13 +288,24 @@ pub struct PlayerApp {
     online_error: Option<String>,
     /// Query the displayed `online_results` belong to.
     online_results_for: String,
-    /// Incoming completed yt-dlp searches: (query, result).
+    /// Incoming completed yt-dlp searches: (query, generation, result).
     yt_search_rx: std::sync::mpsc::Receiver<
-        (String, Result<(Vec<Vec<crate::youtube::OnlineTrack>>, Option<String>), String>),
+        (String, u64, Result<(Vec<Vec<crate::youtube::OnlineTrack>>, Option<String>), String>),
     >,
     yt_search_tx: std::sync::mpsc::Sender<
-        (String, Result<(Vec<Vec<crate::youtube::OnlineTrack>>, Option<String>), String>),
+        (String, u64, Result<(Vec<Vec<crate::youtube::OnlineTrack>>, Option<String>), String>),
     >,
+    /// Generation counter guarding online search results: a result
+    /// carrying an older generation than the current one is dropped, so a
+    /// slow response from an earlier keystroke can never overwrite a
+    /// newer search's results.
+    search_generation: u64,
+    /// When the top search bar's text last changed (its debounce already
+    /// existed via `last_search_edit`; this mirrors it for the shared
+    /// auto-search bookkeeping).
+    last_search_input_at: Option<std::time::Instant>,
+    /// Query the top search bar last auto-searched.
+    last_auto_searched_query: String,
     /// Incoming next-page continuation results: (token used, result).
     search_page_rx: std::sync::mpsc::Receiver<
         (String, Result<crate::youtube::SongSearchPage, String>),
@@ -479,6 +508,10 @@ pub struct PlayerApp {
     /// and is made visible only after 2 frames have painted, so the dark
     /// UI and maximized size are already in place — no white startup flash.
     startup_frames_rendered: u32,
+    /// Monotonic frame counter (incremented in update()); used to stamp
+    /// when modal-style overlays opened so a same-frame click can never
+    /// both raise and dismiss them.
+    frame_counter: u64,
     /// Live window geometry, persisted through every playback-state save.
     /// Seeded from the saved file on startup so nothing is ever lost.
     saved_window_size: (Option<f32>, Option<f32>),
@@ -573,7 +606,12 @@ impl Default for PlayerApp {
             expanded_sources: std::collections::HashSet::new(),
             confirm_delete_playlist: None,
             add_tracks_playlist: None,
+            add_tracks_opened_frame: None,
+            add_tracks_page: 0,
             add_tracks_search: String::new(),
+            add_tracks_last_search_input_at: None,
+            add_tracks_last_auto_searched_query: String::new(),
+            add_tracks_last_seen_text: String::new(),
             renaming_playlist: None,
             new_playlist_modal: None,
             scroll_to_playlist_id: None,
@@ -584,6 +622,9 @@ impl Default for PlayerApp {
             online_error: None,
             online_results_for: String::new(),
             yt_search_rx,
+            search_generation: 0,
+            last_search_input_at: None,
+            last_auto_searched_query: String::new(),
             search_page_rx,
             search_page_tx,
             yt_search_tx,
@@ -650,6 +691,7 @@ impl Default for PlayerApp {
             window_geom_sig: String::new(),
             last_window_geom_save: None,
             startup_frames_rendered: 0,
+            frame_counter: 0,
             saved_window_size: (saved_window_width, saved_window_height),
             saved_window_pos: (saved_window_x, saved_window_y),
             saved_window_maximized: saved_window_maximized,
@@ -1982,16 +2024,30 @@ impl PlayerApp {
         // query for both the cache and the in-flight guard.
         self.last_dispatched_query = query.trim().to_lowercase();
         let query = query.trim().to_owned();
-        // A history restore re-armed this dispatch: swap the view in place
-        // (already sitting on its own history entry) — pushing would
-        // truncate the forward stack the user just navigated into.
-        let suppress = std::mem::take(&mut self.suppress_next_nav_push);
-        if suppress {
-            self.page = Page::Search;
-            self.search_text = query.clone();
-        } else {
-            // Searching navigates: record it explicitly in history.
-            self.navigate_to_search(query.clone());
+        // Add-Tracks picker open: run the EXACT same background search into
+        // the shared results buffer, but do NOT navigate the main page, do
+        // NOT touch the top bar's search_text, and do NOT clear the
+        // selection/context menu the user is looking at behind the modal.
+        let modal_searching = self.add_tracks_playlist.is_some();
+        if !modal_searching {
+            // A new search invalidates the current multi-selection and
+            // closes any open context menu (main Search view only).
+            self.selected_indices.clear();
+            self.selection_anchor = None;
+            self.context_menu_open = false;
+            self.open_track_context_menu = None;
+            self.context_menu_track = None;
+            // A history restore re-armed this dispatch: swap the view in
+            // place (already sitting on its own history entry) — pushing
+            // would truncate the forward stack the user just navigated into.
+            let suppress = std::mem::take(&mut self.suppress_next_nav_push);
+            if suppress {
+                self.page = Page::Search;
+                self.search_text = query.clone();
+            } else {
+                // Searching navigates: record it explicitly in history.
+                self.navigate_to_search(query.clone());
+            }
         }
         // Cache hit: show results immediately, no yt-dlp round-trip.
         // Entries expire after 15 minutes so repeated searches don't serve
@@ -2020,6 +2076,11 @@ impl PlayerApp {
         let tx = self.yt_search_tx.clone();
         let q = query.clone();
         self.yt_search_in_flight = true;
+        // Generation stamp: poll_yt_search drops any result whose
+        // generation is older than the current one, so a slow response
+        // from an earlier keystroke can never clobber newer results.
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
         std::thread::spawn(move || {
             // Primary: InnerTube Songs filter over HTTPS — exact official
             // studio songs, real artists/durations, no yt-dlp process.
@@ -2031,7 +2092,7 @@ impl PlayerApp {
                 }
                 _ => crate::youtube::search(&cmd, &q, 10).map(|pages| (pages, None)),
             };
-            let _ = tx.send((q, result));
+            let _ = tx.send((q, generation, result));
         });
     }
 
@@ -2039,9 +2100,23 @@ impl PlayerApp {
     /// query, refresh the Online Results list and prefetch the top result's
     /// stream URL so clicking the first match starts without yt-dlp wait.
     fn poll_yt_search(&mut self) {
-        let query = self.search_text.trim().to_lowercase();
+        // Live query: the top bar's search_text normally, but when the
+        // Add-Tracks picker is open its own query drives the matching (the
+        // dispatch skipped page navigation, so search_text is untouched).
+        let query = if self.add_tracks_playlist.is_some() {
+            self.add_tracks_search.trim().to_lowercase()
+        } else {
+            self.search_text.trim().to_lowercase()
+        };
+        let current_generation = self.search_generation;
         let mut completed = false;
-        while let Ok((q, result)) = self.yt_search_rx.try_recv() {
+        while let Ok((q, result_generation, result)) = self.yt_search_rx.try_recv() {
+            // A result from an older search generation (superseded
+            // keystroke) is dropped — never allowed to overwrite a
+            // newer search's results.
+            if result_generation != current_generation {
+                continue;
+            }
             completed = true;
             match result {
                 Ok((pages, continuation)) => {
@@ -2214,9 +2289,24 @@ impl PlayerApp {
                 resp.clicked() && enabled
             };
 
-            if page_button(ui, "\u{25c0} Prev", prev_enabled) {
-                let idx = self.search_page_index - 1;
-                self.go_to_search_page(idx);
+            // Standard pagination order: [ ◀ Prev ]  Page X / Y  [ Next ▶ ].
+            // The bottom pagination row uses a plain left-to-right layout, so
+            // Prev must be added FIRST; the header row wraps this in a
+            // right-to-left layout (so the controls hug the right edge),
+            // where the same draw order renders Prev rightmost visually —
+            // inside an RTL container we therefore draw Next first so the
+            // pair still reads [◀ Prev | Page | Next ▶] on screen.
+            let rtl = ui.layout().prefer_right_to_left();
+            if (!rtl && page_button(ui, "\u{25c0} Prev", prev_enabled))
+                || (rtl && page_button(ui, "Next \u{25b6}", next_enabled))
+            {
+                if rtl {
+                    let idx = self.search_page_index + 1;
+                    self.go_to_search_page(idx);
+                } else {
+                    let idx = self.search_page_index - 1;
+                    self.go_to_search_page(idx);
+                }
             }
             let more_pages = self.search_continuation.is_some();
             ui.label(
@@ -2228,9 +2318,16 @@ impl PlayerApp {
                 .size(12.5)
                 .color(TEXT_MUTED),
             );
-            if page_button(ui, "Next \u{25b6}", next_enabled) {
-                let idx = self.search_page_index + 1;
-                self.go_to_search_page(idx);
+            if (!rtl && page_button(ui, "Next \u{25b6}", next_enabled))
+                || (rtl && page_button(ui, "\u{25c0} Prev", prev_enabled))
+            {
+                if rtl {
+                    let idx = self.search_page_index - 1;
+                    self.go_to_search_page(idx);
+                } else {
+                    let idx = self.search_page_index + 1;
+                    self.go_to_search_page(idx);
+                }
             }
             if self.search_page_loading {
                 ui.label(
@@ -4991,6 +5088,7 @@ impl eframe::App for PlayerApp {
         // Reveal only after 4 frames — the Maximized(true) resize and the
         // initial dark-frame swap have both completed by then — so Windows
         // never shows a white 1-frame flash at the wrong size on launch.
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         self.startup_frames_rendered = self.startup_frames_rendered.saturating_add(1);
         if self.startup_frames_rendered == 4 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -5425,7 +5523,7 @@ impl eframe::App for PlayerApp {
             }
         }
 
-        // --- Online search dispatch (Enter / button, or 600ms debounce) ---
+        // --- Online search dispatch (Enter / button, or 450ms debounce) ---
         let query = self.search_text.trim().to_owned();
         // Enter during IME composition commits a candidate, not a search —
         // never force-dispatch a partial query on it.
@@ -5433,14 +5531,40 @@ impl eframe::App for PlayerApp {
             ctx.input(|i| i.key_pressed(Key::Enter)) && !ime_active(ctx);
         let force_search = enter_pressed || self.force_search_now;
         self.force_search_now = false;
+        // Cleared input: immediately drop the online results + reset the
+        // auto-search bookkeeping (local filtering keeps working live).
+        if query.is_empty() && !self.last_auto_searched_query.is_empty() {
+            self.online_results.clear();
+            self.search_pages.clear();
+            self.online_results_for.clear();
+            self.yt_search_in_flight = false;
+            self.last_auto_searched_query.clear();
+            self.last_search_input_at = None;
+        }
+        // Automatic 450ms-debounced search: fires when the text has >= 2
+        // non-whitespace chars, 450ms have passed since the last
+        // keystroke, and this query hasn't been auto-searched yet.
+        let non_ws = query.chars().filter(|c| !c.is_whitespace()).count();
+        let debounce_due = self
+            .last_search_input_at
+            .map(|t| t.elapsed() >= std::time::Duration::from_millis(450))
+            .unwrap_or(false);
+        let auto_due = non_ws >= 2
+            && debounce_due
+            && query != self.last_auto_searched_query;
         if !query.is_empty() && self.ytdlp.is_some() {
             let debounced = self
                 .last_search_edit
                 .map(|t| t.elapsed() >= std::time::Duration::from_millis(600))
                 .unwrap_or(false);
-            if force_search || debounced {
+            if force_search || debounced || auto_due {
                 self.last_search_edit = None;
+                self.last_auto_searched_query = query.clone();
                 self.dispatch_online_search(query);
+            } else if non_ws >= 2 && !debounce_due {
+                // Inside the debounce window: keep waking so the tick
+                // fires on time even with no mouse/keyboard input.
+                ctx.request_repaint_after(std::time::Duration::from_millis(450));
             }
         }
 
@@ -5566,6 +5690,20 @@ impl PlayerApp {
             if search_changed {
                 self.last_search_edit = Some(std::time::Instant::now());
                 self.last_dispatched_query.clear();
+                // Debounce bookkeeping for the automatic online search:
+                // anchor the timer. The 450ms repaint wake-up is scheduled
+                // in update()'s dispatch block (ctx lives there).
+                self.last_search_input_at = Some(std::time::Instant::now());
+                let top_query = self.search_text.trim().to_owned();
+                if top_query.is_empty() {
+                    // Cleared: drop the online results + reset bookkeeping
+                    // immediately (local filtering keeps working live).
+                    self.online_results.clear();
+                    self.search_pages.clear();
+                    self.online_results_for.clear();
+                    self.yt_search_in_flight = false;
+                    self.last_auto_searched_query.clear();
+                }
             }
             if !self.search_text.trim().is_empty() && self.ytdlp.is_some() {
                 ui.add_space(12.0);
@@ -6410,6 +6548,7 @@ ui.add_space(8.0);
         }
     }
     /// box, "+ Add" buttons per track, and "Added" checkmarks.
+    #[allow(deprecated)] // allocate_new_ui is the requested API here
     fn draw_add_tracks_modal(&mut self, ctx: &egui::Context) {
         let Some(playlist_name) = self.add_tracks_playlist.clone() else {
             return;
@@ -6421,6 +6560,9 @@ ui.add_space(8.0);
             .find(|p| p.name == playlist_name)
             .map(|p| p.track_keys.clone())
             .unwrap_or_default();
+        // Local filtering keys off the modal's OWN search text (independent
+        // of the top bar), so typing filters locals live while the same
+        // text drives the shared online search pipeline.
         let query = self.add_tracks_search.trim().to_lowercase();
         let matches: Vec<Track> = self
             .library
@@ -6438,10 +6580,74 @@ ui.add_space(8.0);
             .order(egui::Order::Foreground)
             .interactable(true)
             .show(ctx, |ui| {
+                // HARD FIXED modal rect: neither width NOR height ever
+                // depends on the content. Auto-sizing the card to its rows
+                // made every local-filter keystroke change the outer
+                // container size, which re-centered the anchored Area and
+                // re-tessellated the whole panel each frame. A static rect
+                // means adding/removing rows can never resize the card.
+                let screen_rect = ui.ctx().content_rect();
+                let modal_size = egui::vec2(
+                    760.0_f32.min(screen_rect.width() - 64.0).max(320.0),
+                    640.0_f32.min(screen_rect.height() - 80.0).max(240.0),
+                );
+                let modal_rect =
+                    egui::Rect::from_center_size(screen_rect.center(), modal_size);
+                // Dimmed background painted directly (NO interactive
+                // backdrop widget): a separate Sense::click() full-screen
+                // Area fought the search TextEdit for focus each frame and
+                // froze the UI. A primary click anywhere outside the modal
+                // rect still closes the picker via a plain input check.
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    egui::Color32::from_black_alpha(150),
+                );
+                let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
+                let click_pos = ui.input(|i| i.pointer.interact_pos());
+                let just_opened =
+                    self.add_tracks_opened_frame == Some(self.frame_counter);
+                let clicked_outside = primary_clicked
+                    && !just_opened
+                    && click_pos
+                        .map(|pos| !modal_rect.contains(pos))
+                        .unwrap_or(false);
+                if clicked_outside {
+                    self.add_tracks_playlist = None;
+                    self.add_tracks_opened_frame = None;
+                    self.add_tracks_search.clear();
+                    self.add_tracks_last_search_input_at = None;
+                    self.add_tracks_last_auto_searched_query.clear();
+                    self.add_tracks_last_seen_text.clear();
+                    return;
+                }
+                // Esc key dismissal.
+                let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if esc_pressed {
+                    self.add_tracks_playlist = None;
+                    self.add_tracks_opened_frame = None;
+                    self.add_tracks_search.clear();
+                    self.add_tracks_last_search_input_at = None;
+                    self.add_tracks_last_auto_searched_query.clear();
+                    self.add_tracks_last_seen_text.clear();
+                    return;
+                }
+                // Paint the dark rounded card EXACTLY at modal_rect (never
+                // at the Area's drifting cursor), then let a real Frame with
+                // a 24px inner margin on ALL FOUR SIDES provide the padding:
+                // the child Ui's max_rect automatically starts at
+                // modal_rect.min + (24,24) and ends at
+                // modal_rect.max - (24,24) — no hardcoded left/top coords.
+                ui.painter().rect_filled(modal_rect, 10.0, CARD_BG);
+                ui.painter().rect_stroke(
+                    modal_rect,
+                    10.0,
+                    egui::Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
+                    egui::StrokeKind::Outside,
+                );
                 let frame = egui::Frame::new()
-                    .fill(CARD_BG)
+                    .inner_margin(egui::Margin::same(24))
                     .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(24, 20))
                     .shadow(egui::Shadow {
                         blur: 24,
                         offset: [0, 8],
@@ -6449,43 +6655,238 @@ ui.add_space(8.0);
                         ..Default::default()
                     });
                 frame.show(ui, |ui| {
-                    ui.set_min_width(420.0);
-                    ui.set_min_height(60.0);
-                    ui.label(
-                        RichText::new(format!("Add Tracks to {playlist_name}"))
-                            .size(18.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.add_space(12.0);
+                    // Reserve exactly the card rect so the padded frame's
+                    // content area is modal_rect.shrink(24) every frame.
+                    ui.allocate_rect(modal_rect, egui::Sense::hover());
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(modal_rect.shrink(24.0)),
+                        |ui| {
+                            ui.set_clip_rect(modal_rect.shrink(24.0));
+                            // Padded content rect (card minus 24px margin
+                            // on all four sides) — the width source for
+                            // the TextEdit and result rows below.
+                            let inner_rect = modal_rect.shrink(24.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Add Tracks to {playlist_name}"
+                                    ))
+                                    .size(18.0)
+                                    .strong()
+                                    .color(TEXT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (close_rect, close_resp) = ui
+                                            .allocate_exact_size(
+                                                Vec2::splat(30.0),
+                                                Sense::click(),
+                                            );
+                                        let close_center = close_rect.center();
+                                        let close_resp =
+                                            close_resp.on_hover_text("Close");
+                                        let close_color = if close_resp.hovered() {
+                                            Color32::from_rgb(235, 90, 120)
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        paint_x(ui, close_center, 7.0, close_color);
+                                        if close_resp.clicked() {
+                                            // X close: dismiss the picker and
+                                            // reset its query/debounce state.
+                                            self.add_tracks_playlist = None;
+                                            self.add_tracks_search.clear();
+                                            self.add_tracks_last_search_input_at = None;
+                                            self.add_tracks_last_auto_searched_query.clear();
+                                            self.add_tracks_last_seen_text.clear();
+                                            self.add_tracks_page = 0;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(12.0);
                     // Live search box (egui's built-in singleline text edit,
-                    // styled dark by our global style).
+                    // styled dark by our global style). Enter triggers the
+                    // online search, exactly like the top search bar.
+                    // The modal's box is bound to its OWN add_tracks_search
+                    // string (the top bar's search_text stays untouched).
+                    // Online search still uses the shared
+                    // dispatch_online_search pipeline + results buffer.
+                    let online_query = self.add_tracks_search.trim().to_owned();
+                    let can_search = !online_query.is_empty() && self.ytdlp.is_some();
+                    let mut search_now = false;
+                    // Editor width sized from the REMAINING space in
+                    // inner_rect next to the Search Online pill (118px) and
+                    // the 6px gap — both always fit with zero right-edge
+                    // clipping. Bounded (never f32::INFINITY), so the layout
+                    // cannot loop.
+                    // Reserve 2px before the box so its left green focus
+                    // stroke is never clipped at the margin (the space is
+                    // subtracted from the width).
+                    let search_width = (ui.available_width() - 148.0).max(200.0) - 2.0;
                     let search = egui::TextEdit::singleline(&mut self.add_tracks_search)
-                        .hint_text("Search tracks by title or artist...")
-                        .desired_width(ui.available_width() - 90.0);
+                        .hint_text("Search local or online tracks...")
+                        .desired_width(search_width.max(120.0));
+                    let enter_pressed = ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter) && !ime_active(ctx)
+                    });
+                    let mut search_focused = false;
+                    let mut search_lost_focus = false;
                     ui.horizontal(|ui| {
-                        ui.add(search);
-                        // Close button.
-                        let (close_rect, close_resp) =
-                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                        let close_center = close_rect.center();
-                        let close_resp = close_resp.on_hover_text("Close");
-                        let close_color = if close_resp.hovered() {
-                            Color32::from_rgb(235, 90, 120)
-                        } else {
-                            TEXT_MUTED
-                        };
-                        paint_x(ui, close_center, 7.0, close_color);
-                        if close_resp.clicked() {
-                            self.add_tracks_playlist = None;
+                        ui.add_space(2.0);
+                        let search_resp = ui.add(search);
+                        search_focused = search_resp.has_focus();
+                        search_lost_focus = search_resp.lost_focus();
+                        ui.add_space(6.0);
+                        // Green "🌐 Search Online" pill next to the box.
+                        let (pill_rect, pill_resp) = ui.allocate_exact_size(
+                            egui::vec2(118.0, 28.0),
+                            Sense::click(),
+                        );
+                        let pill_hover = pill_resp.hovered()
+                            || ui.rect_contains_pointer(pill_rect);
+                        ui.painter().add(Shape::rect_filled(
+                            pill_rect,
+                            egui::CornerRadius::same(14),
+                            if !can_search {
+                                Color32::from_rgb(40, 60, 46)
+                            } else if pill_hover {
+                                ACCENT_HOVER_BTN
+                            } else {
+                                ACCENT
+                            },
+                        ));
+                        ui.painter().text(
+                            pill_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "\u{1f310} Search Online",
+                            FontId::proportional(11.5),
+                            if can_search {
+                                Color32::BLACK
+                            } else {
+                                TEXT_FAINT
+                            },
+                        );
+                        if pill_resp.clicked() && can_search {
+                            search_now = true;
                         }
                     });
+                    // Enter inside the modal's search box fires the SAME
+                    // shared dispatch_online_search pipeline (suppressed
+                    // during IME composition) — triggered on Enter whether
+                    // or not the box still holds focus (the
+                    // lost_focus() || has_focus() combination also commits
+                    // an Enter pressed in the same frame focus was lost).
+                    // While the modal is open the dispatch skips page
+                    // navigation and leaves the top bar's search_text
+                    // untouched.
+                    if (search_now
+                        || ((search_lost_focus || search_focused) && enter_pressed))
+                        && can_search
+                    {
+                        self.last_dispatched_query.clear();
+                        self.dispatch_online_search(online_query.clone());
+                    }
+                    // --- Debounced AUTOMATIC online search (modal-local) ---
+                    // ANY text change (even back to an already-searched
+                    // query) re-anchors the 450ms timer, so editing after a
+                    // search always waits for fresh quiet before firing.
+                    if online_query != self.add_tracks_last_seen_text {
+                        self.add_tracks_last_seen_text = online_query.clone();
+                        self.add_tracks_last_search_input_at =
+                            Some(std::time::Instant::now());
+                        // New query: pagination restarts at page 1.
+                        self.add_tracks_page = 0;
+                        if online_query.chars().filter(|c| !c.is_whitespace()).count() >= 2 {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(450));
+                        }
+                    }
+                    let modal_non_ws =
+                        online_query.chars().filter(|c| !c.is_whitespace()).count();
+                    let modal_debounce_due = self
+                        .add_tracks_last_search_input_at
+                        .map(|t| t.elapsed() >= std::time::Duration::from_millis(450))
+                        .unwrap_or(false);
+                    if online_query.is_empty() {
+                        // Cleared: drop the picker's query bookkeeping AND
+                        // any previous online results so the list stays
+                        // empty until the user types a query.
+                        self.add_tracks_last_search_input_at = None;
+                        self.add_tracks_last_auto_searched_query.clear();
+                        self.add_tracks_last_seen_text.clear();
+                        self.add_tracks_page = 0;
+                        self.online_results.clear();
+                    } else if modal_non_ws >= 2
+                        && modal_debounce_due
+                        && online_query != self.add_tracks_last_auto_searched_query
+                    {
+                        self.add_tracks_last_auto_searched_query = online_query.clone();
+                        if can_search {
+                            self.last_dispatched_query.clear();
+                            self.dispatch_online_search(online_query.clone());
+                        }
+                        // Keep ticking until the next change arrives.
+                        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+                    } else if modal_non_ws >= 2 && !modal_debounce_due && can_search {
+                        // Still inside the debounce window: keep waking so
+                        // the tick fires on time even with no mouse input.
+                        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+                    }
                     ui.add_space(10.0);
                     egui::ScrollArea::vertical()
-                        .max_height(320.0)
+                        .id_salt("add_tracks_modal_scroll")
+                        // Fill exactly the remaining vertical space inside
+                        // the fixed card (180px floor): the scroll extent
+                        // absorbs any row-count change, so the outer
+                        // container can never resize with the content and
+                        // ALL results scroll cleanly above the bottom edge.
+                        .max_height(
+                            // Stop the viewport above the pagination
+                            // footer (36px) + the 24px bottom padding so
+                            // the last row never clips against the
+                            // rounded border or the footer bar.
+                            ((inner_rect.bottom() - 24.0 - 36.0)
+                                - ui.cursor().top())
+                            .max(180.0),
+                        )
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            if matches.is_empty() {
+                            // Rows use the FIXED modal width, never an
+                            // unbounded available_width (the card is
+                            // width-clamped, so this is stable across frames).
+                            let row_w = (inner_rect.width() - 8.0).max(200.0);
+                            // Empty query: show NOTHING but a subtle hint —
+                            // no local rows, no stale Online Results. Also
+                            // drop any previous online results right here so
+                            // they only ever appear once the user types.
+                            // Paginated view of the shared online results:
+                            // 10 items per page, sliced from the CURRENT
+                            // page (the same search_pages set the main
+                            // Search Results page paginates over).
+                            const MODAL_PAGE_SIZE: usize = 10;
+                            let online_all = self.online_results.clone();
+                            let total_pages =
+                                (online_all.len() + MODAL_PAGE_SIZE - 1) / MODAL_PAGE_SIZE;
+                            let total_pages = total_pages.max(1);
+                            let modal_page = self.add_tracks_page.min(total_pages - 1);
+                            let online: Vec<crate::youtube::OnlineTrack> = online_all
+                                [modal_page * MODAL_PAGE_SIZE
+                                    ..((modal_page + 1) * MODAL_PAGE_SIZE)
+                                        .min(online_all.len())]
+                                .to_vec();
+                            let online_in_flight = self.yt_search_in_flight
+                                && self.online_results_for == online_query.to_lowercase();
+                            if online_query.is_empty() {
+                                ui.add_space(24.0);
+                                ui.label(
+                                    RichText::new("Type to search local or online tracks")
+                                        .size(13.0)
+                                        .color(TEXT_FAINT),
+                                );
+                                return;
+                            }
+                            if matches.is_empty() && online.is_empty() {
                                 ui.label(
                                     RichText::new("No tracks match your search")
                                         .color(TEXT_FAINT),
@@ -6494,7 +6895,7 @@ ui.add_space(8.0);
                             for track in &matches {
                                 let row_h = 40.0;
                                 let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                                    ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
                                 if rect_contains_pointer(ui, rect) {
                                     ui.painter().add(Shape::rect_filled(
                                         rect,
@@ -6582,9 +6983,254 @@ ui.add_space(8.0);
                                     }
                                 }
                             }
+                            // --- Online results (the SHARED search
+                            // pipeline: self.online_results, filled by
+                            // dispatch_online_search on Enter / pill click /
+                            // the shared 450ms auto-search) ---
+                            if online_in_flight {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("\u{1f310} Searching online...")
+                                        .size(12.5)
+                                        .color(TEXT_FAINT),
+                                );
+                            } else if !online.is_empty() {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("Online Results")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                for result in &online {
+                                    let row_h = 40.0;
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(row_w, row_h),
+                                        Sense::hover(),
+                                    );
+                                    if rect_contains_pointer(ui, rect) {
+                                        ui.painter().add(Shape::rect_filled(
+                                            rect,
+                                            egui::CornerRadius::same(5),
+                                            CARD_HOVER,
+                                        ));
+                                    }
+                                    // Thumbnail (36x36, lazily loaded).
+                                    let thumb = self.thumbnail_for(result);
+                                    let art_rect = Rect::from_min_size(
+                                        Pos2::new(rect.left() + 6.0, rect.center().y - 18.0),
+                                        Vec2::splat(36.0),
+                                    );
+                                    draw_track_art(
+                                        ui.painter(),
+                                        art_rect,
+                                        &result.title,
+                                        thumb.as_ref(),
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(art_rect.right() + 10.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        truncate(
+                                            &format!(
+                                                "{} — {} • {}",
+                                                result.title,
+                                                result.channel,
+                                                crate::youtube::format_online_duration(
+                                                    result.duration_secs
+                                                )
+                                            ),
+                                            (rect.width() - 160.0).max(60.0) / 6.3,
+                                        ),
+                                        FontId::proportional(14.0),
+                                        TEXT,
+                                    );
+                                    // Right side: "+ Add" pill or "✓ Added".
+                                    let key = format!("yt:{}", result.id);
+                                    let btn_w = 84.0;
+                                    let btn_rect = Rect::from_min_size(
+                                        Pos2::new(
+                                            rect.right() - btn_w - 8.0,
+                                            rect.center().y - 14.0,
+                                        ),
+                                        Vec2::new(btn_w, 28.0),
+                                    );
+                                    let already = playlist_tracks.contains(&key);
+                                    if already {
+                                        ui.painter().text(
+                                            btn_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            "✓ Added",
+                                            FontId::proportional(13.0),
+                                            ACCENT,
+                                        );
+                                    } else {
+                                        let add_resp = ui
+                                            .interact(
+                                                btn_rect,
+                                                Id::new("picker-online-add")
+                                                    .with(&result.id),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_text(format!("Add {}", result.title));
+                                        let bg = if add_resp.hovered() {
+                                            ACCENT_HOVER_BTN
+                                        } else {
+                                            ACCENT
+                                        };
+                                        ui.painter().add(Shape::rect_filled(
+                                            btn_rect,
+                                            egui::CornerRadius::same(14),
+                                            bg,
+                                        ));
+                                        let plus_center = Pos2::new(
+                                            btn_rect.left() + 16.0,
+                                            btn_rect.center().y,
+                                        );
+                                        let arm = 3.5;
+                                        ui.painter().add(Shape::rect_filled(
+                                            Rect::from_center_size(
+                                                plus_center,
+                                                Vec2::new(arm * 2.0, 1.6),
+                                            ),
+                                            egui::CornerRadius::same(1),
+                                            Color32::BLACK,
+                                        ));
+                                        ui.painter().add(Shape::rect_filled(
+                                            Rect::from_center_size(
+                                                plus_center,
+                                                Vec2::new(1.6, arm * 2.0),
+                                            ),
+                                            egui::CornerRadius::same(1),
+                                            Color32::BLACK,
+                                        ));
+                                        ui.painter().text(
+                                            Pos2::new(
+                                                btn_rect.left() + 26.0,
+                                                btn_rect.center().y,
+                                            ),
+                                            Align2::LEFT_CENTER,
+                                            "Add",
+                                            FontId::proportional(13.0),
+                                            Color32::BLACK,
+                                        );
+                                        if add_resp.clicked() {
+                                            // Cache the track metadata so the
+                                            // yt:<id> key resolves everywhere,
+                                            // then append it to the playlist.
+                                            self.online_tracks
+                                                .insert(key.clone(), result.clone());
+                                            if let Some(pl) = self
+                                                .library
+                                                .playlists
+                                                .iter_mut()
+                                                .find(|p| p.name == playlist_name)
+                                            {
+                                                pl.push_key(key);
+                                            }
+                                            self.save_state();
+                                        }
+                                    }
+                                }
+                            }
+                            // --- Pagination footer: Prev | Page X / Y+ |
+                            // Next --- identical order/style to the main
+                            // Search Results page. Prev flips through cached
+                            // pages instantly; Next past the last loaded
+                            // page fetches the next batch through the SAME
+                            // non-blocking go_to_search_page machinery
+                            // (background thread + search_page channel).
+                            let has_results = !self.online_results.is_empty();
+                            if has_results {
+                                ui.add_space(8.0);
+                                let prev_enabled = modal_page > 0;
+                                let next_cached = (modal_page + 1) < total_pages;
+                                let more_pages = self.search_continuation.is_some();
+                                let next_enabled =
+                                    (next_cached || more_pages)
+                                        && !self.search_page_loading;
+                                ui.horizontal(|ui| {
+                                    let page_button =
+                                        |ui: &mut Ui, label: &str, enabled: bool| -> bool {
+                                            let text_size = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    label.to_owned(),
+                                                    FontId::proportional(12.5),
+                                                    Color32::TRANSPARENT,
+                                                )
+                                                .size();
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                text_size + egui::vec2(24.0, 8.0),
+                                                Sense::click(),
+                                            );
+                                            let bg = if enabled && resp.hovered() {
+                                                Color32::from_rgb(62, 62, 62)
+                                            } else if enabled {
+                                                Color32::from_rgb(44, 44, 44)
+                                            } else {
+                                                Color32::from_rgb(36, 36, 36)
+                                            };
+                                            ui.painter().add(Shape::rect_filled(
+                                                rect,
+                                                egui::CornerRadius::same(6),
+                                                bg,
+                                            ));
+                                            ui.painter().text(
+                                                rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                label,
+                                                FontId::proportional(12.5),
+                                                if enabled { ACCENT } else { TEXT_FAINT },
+                                            );
+                                            resp.clicked() && enabled
+                                        };
+                                    ui.add_space(12.0);
+                                    if page_button(ui, "◀ Prev", prev_enabled) {
+                                        self.add_tracks_page = modal_page - 1;
+                                    }
+                                    ui.label(
+                                        RichText::new(if more_pages {
+                                            format!(
+                                                "Page {} / {}+",
+                                                modal_page + 1,
+                                                total_pages
+                                            )
+                                        } else {
+                                            format!(
+                                                "Page {} / {}",
+                                                modal_page + 1,
+                                                total_pages
+                                            )
+                                        })
+                                        .size(12.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                    if page_button(ui, "Next ▶", next_enabled) {
+                                        if next_cached {
+                                            // Within loaded pages: instant.
+                                            self.add_tracks_page = modal_page + 1;
+                                        } else if more_pages {
+                                            // Past the last loaded page:
+                                            // fetch the next batch via the
+                                            // SAME shared continuation
+                                            // machinery (background thread).
+                                            self.go_to_search_page(total_pages);
+                                        }
+                                    }
+                                    if self.search_page_loading {
+                                        ui.label(
+                                            RichText::new("Loading next page...")
+                                                .size(12.0)
+                                                .color(TEXT_FAINT),
+                                        );
+                                    }
+                                });
+                            }
                         });
-                });
-            });
+                        }); // allocate_new_ui (fixed inner rect)
+                }); // frame.show
+            }); // Area
         ctx.request_repaint();
     }
 
@@ -7717,7 +8363,16 @@ impl PlayerApp {
             }
             PlaylistDetailHeroAction::AddTrack => {
                 self.add_tracks_playlist = Some(playlist.name.clone());
+                // Remember the opening frame so the same-click dismiss check
+                // inside the modal ignores this frame.
+                self.add_tracks_opened_frame =
+                    Some(self.frame_counter);
+                // Fresh picker: empty modal query; the top bar's
+                // search_text is left untouched.
                 self.add_tracks_search.clear();
+                self.online_results.clear();
+                self.add_tracks_page = 0;
+                self.last_dispatched_query.clear();
             }
             PlaylistDetailHeroAction::Delete => {
                 self.confirm_delete_playlist = Some(playlist.name.clone());
@@ -7895,7 +8550,16 @@ impl PlayerApp {
                 PlaylistCardAction::AddTrack => {
                     // Open the searchable Add Tracks picker for this playlist.
                     self.add_tracks_playlist = Some(playlist.name.clone());
+                    // Remember the opening frame so the same-click dismiss check
+                    // inside the modal ignores this frame.
+                    self.add_tracks_opened_frame =
+                        Some(self.frame_counter);
+                    // Fresh picker: empty modal query; the top bar's
+                    // search_text is left untouched.
                     self.add_tracks_search.clear();
+                    self.online_results.clear();
+                    self.add_tracks_page = 0;
+                    self.last_dispatched_query.clear();
                 }
                 PlaylistCardAction::Rename => {
                     // Inline editor pre-filled with the current name.
@@ -8062,7 +8726,16 @@ impl PlayerApp {
                     }
                     PlaylistCardAction::AddTrack => {
                         self.add_tracks_playlist = Some(playlist.name.clone());
+                        // Remember the opening frame so the same-click dismiss check
+                        // inside the modal ignores this frame.
+                        self.add_tracks_opened_frame =
+                            Some(self.frame_counter);
+                        // Fresh picker: empty modal query; the top bar's
+                        // search_text is left untouched.
                         self.add_tracks_search.clear();
+                        self.online_results.clear();
+                        self.add_tracks_page = 0;
+                        self.last_dispatched_query.clear();
                     }
                     PlaylistCardAction::Rename => {
                         self.renaming_playlist =
