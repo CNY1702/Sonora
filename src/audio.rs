@@ -350,6 +350,10 @@ pub struct AudioPlayer {
     /// Reported audio format of the active track (sample rate Hz,
     /// channel count, container/codec label) for the stats overlay.
     pub active_format: Option<(u32, u16, String)>,
+    /// Set by `tick()` when the online stream's sink emptied far short of
+    /// the expected duration (mid-stream decode/read error). Consumed by
+    /// the app to surface an error instead of silently auto-skipping.
+    pub stream_premature_end: bool,
     last_tick: Option<Instant>,
     /// Currently selected output device name; `None` = OS default.
     selected_output: Option<String>,
@@ -398,6 +402,7 @@ impl AudioPlayer {
             streaming: false,
             stream_abort: None,
             active_format: None,
+            stream_premature_end: false,
             last_tick: None,
             selected_output: None,
             pending_online_resume: None,
@@ -749,6 +754,8 @@ impl AudioPlayer {
         match &self.backend {
             Backend::Live { player, .. } => {
                 let reported = decoder.total_duration().unwrap_or(Duration::ZERO);
+                // New stream: clear any previous track's premature-end flag.
+                self.stream_premature_end = false;
                 // Reported audio format for the stats overlay: streams are
                 // m4a (YouTube bestaudio) or webm/opus containers.
                 self.active_format = Some((
@@ -841,6 +848,7 @@ impl AudioPlayer {
         self.sim_position = Duration::ZERO;
         self.last_tick = None;
         self.duration = duration;
+        self.stream_premature_end = false;
     }
 
     pub fn play(&mut self) {
@@ -925,6 +933,7 @@ impl AudioPlayer {
         self.sim_position = Duration::ZERO;
         self.last_tick = None;
         self.active_format = None;
+        self.stream_premature_end = false;
     }
 
     fn effective_volume(&self) -> f32 {
@@ -1033,6 +1042,23 @@ impl AudioPlayer {
                 let stream_ended = streamed && self.stream_finished();
                 let near_end = !streamed || self.duration.is_zero()
                     || pos >= self.duration.saturating_sub(Duration::from_secs(3));
+                // Premature-skip guard: a mid-stream decode/read error makes
+                // rodio's iterator return None, emptying the sink while the
+                // position is far short of the expected duration. That is a
+                // failure, not a finished track — flag it so the caller
+                // surfaces an error instead of silently auto-advancing.
+                if streamed
+                    && player.empty()
+                    && !stream_ended
+                    && !self.duration.is_zero()
+                    && pos + Duration::from_secs(10) < self.duration
+                {
+                    eprintln!(
+                        "audio: stream ended prematurely at {pos:?} of {:?} (decode/read error)",
+                        self.duration
+                    );
+                    self.stream_premature_end = true;
+                }
                 // Sink exhausted within the final seconds (or the buffer has
                 // already delivered everything): the track is done. No exact
                 // `pos >= duration` requirement — metadata durations can

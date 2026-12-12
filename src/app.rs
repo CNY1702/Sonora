@@ -286,6 +286,18 @@ pub struct PlayerApp {
     /// playback queue is built. Toggling shuffle OFF restores this order
     /// from the current track onward.
     pristine_queue: Vec<QueueItem>,
+    /// Deterministic shuffle play order: a permutation of playback_queue
+    /// indices with the currently playing track at position 0. Rebuilt
+    /// whenever shuffle turns ON or a new queue starts under shuffle; the
+    /// single source of truth for advance_queue AND the next-track
+    /// prewarmer, so "Stats for Nerds" always shows the track that
+    /// actually plays next. Empty when shuffle is OFF.
+    shuffle_order: Vec<usize>,
+    /// Actually-played queue indices, most recent first: one entry pushed
+    /// whenever a new song starts via play_queue_item. Backs the Previous
+    /// (|<) button so it returns to the real previous song under shuffle
+    /// instead of queue_index - 1 in the unshuffled list. Capped at 100.
+    play_history: Vec<usize>,
     // --- Online (yt-dlp / YouTube) state ---
     /// Resolved yt-dlp command template + where it was found (None = absent).
     ytdlp: Option<(crate::youtube::CommandTemplate, crate::youtube::YtDlpSource)>,
@@ -635,6 +647,8 @@ impl Default for PlayerApp {
             scroll_to_playlist_id: None,
             active_playlist_id: None,
             pristine_queue: Vec::new(),
+            shuffle_order: Vec::new(),
+            play_history: Vec::new(),
             ytdlp: crate::youtube::locate_ytdlp(),
             online_results: Vec::new(),
             online_error: None,
@@ -1393,6 +1407,11 @@ impl PlayerApp {
         if stale.is_file() {
             let _ = std::fs::remove_file(&stale);
         }
+        // Startup cache-cap enforcement: trim the YouTube audio cache to
+        // 500 MB (LRU). Runs on a background thread so a large cache scan
+        // never delays the first paint; the persisted session's track may
+        // not be open yet, so nothing needs protecting here.
+        std::thread::spawn(|| crate::youtube::enforce_stream_cache_limit(&[]));
         let Some(mut saved) = crate::persist::load_state() else {
             // First run (no saved state): default to the user's Music
             // folder so the library starts from real local files.
@@ -2693,53 +2712,38 @@ impl PlayerApp {
         let next_item: Option<QueueItem> = if self.playback_queue.is_empty() {
             None
         } else {
-            let current = self.queue_index.unwrap_or(0);
-            let len = self.playback_queue.len();
-            // Mirror advance_queue's ordering: RepeatOne => the current
-            // track itself (already resolved, skip); shuffle => any other
-            // index is possible, prefetch the immediate successor as the
-            // best guess plus the current as fallback below; sequential =>
-            // i+1, wrapping to 0 on Repeat All.
-            if self.repeat_mode == RepeatMode::One {
-                None // the same track re-plays: nothing new to warm
-            } else if self.shuffle && len > 1 {
-                // Shuffle picks a random other index; prefetching the
-                // immediate successor keeps the common sequential-ish case
-                // fast, and the random-advance path is best-effort.
-                self.playback_queue
-                    .get((current + 1) % len)
-                    .cloned()
-            } else if current + 1 < len {
-                self.playback_queue.get(current + 1).cloned()
-            } else if self.repeat_mode == RepeatMode::All {
-                self.playback_queue.first().cloned()
-            } else if self.active_playlist_id.is_some() {
-                // End of the playlist with Repeat Off: the auto-advance
-                // chain loads track 0 of the NEXT non-empty playlist.
-                let current_name = self.active_playlist_id.clone();
-                let start_idx = current_name
-                    .as_deref()
-                    .and_then(|name| {
-                        self.library
-                            .playlists
-                            .iter()
-                            .position(|pl| pl.name == name)
-                    })
-                    .map(|i| i + 1)
-                    .unwrap_or(self.library.playlists.len());
-                self.library
-                    .playlists
-                    .iter()
-                    .skip(start_idx)
-                    .find(|pl| !pl.track_keys.is_empty())
-                    .and_then(|pl| {
-                        pl.track_keys
-                            .iter()
-                            .find_map(|key| self.online_tracks.get(key).cloned())
-                    })
-                    .map(QueueItem::Online)
-            } else {
-                None
+            // Single source of truth: the exact index advance_queue will
+            // play (deterministic shuffle order / sequential). When the
+            // peek returns None at the end of a playlist queue (Repeat
+            // Off), the auto-advance chain loads track 0 of the NEXT
+            // non-empty playlist — warm that track as the best guess.
+            match self.peek_next_queue_index() {
+                Some(idx) => self.playback_queue.get(idx).cloned(),
+                None if self.repeat_mode != RepeatMode::One && self.active_playlist_id.is_some() => {
+                    let current_name = self.active_playlist_id.clone();
+                    let start_idx = current_name
+                        .as_deref()
+                        .and_then(|name| {
+                            self.library
+                                .playlists
+                                .iter()
+                                .position(|pl| pl.name == name)
+                        })
+                        .map(|i| i + 1)
+                        .unwrap_or(self.library.playlists.len());
+                    self.library
+                        .playlists
+                        .iter()
+                        .skip(start_idx)
+                        .find(|pl| !pl.track_keys.is_empty())
+                        .and_then(|pl| {
+                            pl.track_keys
+                                .iter()
+                                .find_map(|key| self.online_tracks.get(key).cloned())
+                        })
+                        .map(QueueItem::Online)
+                }
+                None => None,
             }
         };
         if let Some(QueueItem::Online(track)) = next_item {
@@ -3323,8 +3327,10 @@ impl PlayerApp {
                 }
             }
         }
-        // Remember the original order so shuffle-OFF can restore it.
+        // Remember the original order so shuffle-OFF can restore it,
+        // and rebuild the deterministic shuffle order when shuffle is ON.
         self.pristine_queue = self.playback_queue.clone();
+        self.rebuild_shuffle_order();
     }
 
     /// Play a whole playlist in order, starting at `start` (an index into
@@ -3362,6 +3368,7 @@ impl PlayerApp {
             let queue: Vec<QueueItem> = tracks.iter().map(|(_k, t)| QueueItem::Local(t.id)).collect();
             self.playback_queue = queue;
             self.pristine_queue = self.playback_queue.clone();
+            self.rebuild_shuffle_order();
             self.queue_index = Some(start);
             self.begin_queue_navigation();
             let first = tracks[start].1.id;
@@ -3383,8 +3390,10 @@ impl PlayerApp {
             .collect();
         // The start index is the clicked/first row, by construction.
         self.playback_queue = queue;
-        // Remember the original order so shuffle-OFF can restore it.
+        // Remember the original order so shuffle-OFF can restore it,
+        // and rebuild the deterministic shuffle order when shuffle is ON.
         self.pristine_queue = self.playback_queue.clone();
+        self.rebuild_shuffle_order();
         self.queue_index = Some(start);
         self.begin_queue_navigation();
         match self.playback_queue[start].clone() {
@@ -3466,8 +3475,10 @@ impl PlayerApp {
                 },
             })
             .collect();
-        // Remember the original order so shuffle-OFF can restore it.
+        // Remember the original order so shuffle-OFF can restore it,
+        // and rebuild the deterministic shuffle order when shuffle is ON.
         self.pristine_queue = self.playback_queue.clone();
+        self.rebuild_shuffle_order();
         self.queue_index = Some(start.min(self.playback_queue.len().saturating_sub(1)));
     }
 
@@ -3476,6 +3487,17 @@ impl PlayerApp {
         let Some(item) = self.playback_queue.get(index).cloned() else {
             return;
         };
+        // Played-history: record where we are BEFORE jumping, so Previous
+        // (|<) can return to the actual previous song under shuffle.
+        // Consecutive repeats are deduped; capped at 100 entries.
+        if let Some(cur) = self.queue_index {
+            if self.play_history.last() != Some(&cur) {
+                self.play_history.push(cur);
+                if self.play_history.len() > 100 {
+                    self.play_history.remove(0);
+                }
+            }
+        }
         self.queue_index = Some(index);
         self.begin_queue_navigation();
         match item {
@@ -3521,6 +3543,78 @@ impl PlayerApp {
         start
     }
 
+    /// Rebuild `shuffle_order`: a Fisher-Yates permutation of the active
+    /// playback queue's indices with the currently playing track pinned at
+    /// position 0. std-only entropy (nanos-seeded multiplicative mix).
+    fn rebuild_shuffle_order(&mut self) {
+        self.shuffle_order.clear();
+        if !self.shuffle || self.playback_queue.is_empty() {
+            return;
+        }
+        let len = self.playback_queue.len();
+        let current = self.queue_index.unwrap_or(0).min(len.saturating_sub(1));
+        let mut order: Vec<usize> = (0..len).collect();
+        // Pin the current track at position 0.
+        order.swap(0, current);
+        // Fisher-Yates over the rest.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64 ^ (d.as_secs() << 20))
+            .unwrap_or(0x9E3779B97F4A7C15);
+        for i in (1..len).rev() {
+            let j = 1 + ((seed.wrapping_mul((i as u64) + 2654435761).rotate_left(17)) as usize
+                % i);
+            order.swap(i, j);
+        }
+        self.shuffle_order = order;
+    }
+
+    /// The single source of truth for "which queue index plays next",
+    /// used by BOTH `advance_queue` and the next-track prewarmer (and the
+    /// Stats-for-Nerds panel) so the prewarmed track is guaranteed to be
+    /// the exact track that plays next.
+    /// - Repeat One: None (the same track replays; nothing new to warm).
+    /// - Shuffle ON: the next position in `shuffle_order`, wrapping to
+    ///   position 1's successor chain under Repeat All; None at the end
+    ///   under Repeat Off.
+    /// - Shuffle OFF: `current + 1`, wrapping to 0 under Repeat All.
+    /// (End-of-playlist chaining / radio extension stay in advance_queue —
+    /// they append to the queue, and the prewarmer's None simply means
+    /// "nothing deterministic to warm yet".)
+    fn peek_next_queue_index(&self) -> Option<usize> {
+        if self.playback_queue.is_empty() || self.repeat_mode == RepeatMode::One {
+            return None;
+        }
+        let len = self.playback_queue.len();
+        if self.shuffle {
+            if self.shuffle_order.is_empty() || self.shuffle_order.len() != len {
+                return None;
+            }
+            let current = self.queue_index.unwrap_or(0);
+            // Find where the currently playing track sits in the order.
+            let pos = self.shuffle_order.iter().position(|&i| i == current)?;
+            let next_pos = if pos + 1 < len {
+                Some(pos + 1)
+            } else if self.repeat_mode == RepeatMode::All {
+                // Wrap: after the last shuffled track, continue from the
+                // track after position 0 (position 0 itself just played).
+                if len > 1 { Some(1) } else { None }
+            } else {
+                None
+            };
+            next_pos.map(|p| self.shuffle_order[p])
+        } else {
+            let current = self.queue_index.unwrap_or(0);
+            if current + 1 < len {
+                Some(current + 1)
+            } else if self.repeat_mode == RepeatMode::All {
+                Some(0)
+            } else {
+                None
+            }
+        }
+    }
+
     /// Apply the shuffle toggle to the unified queue immediately:
     /// - ON: shuffle the upcoming tracks (after the current one), keeping
     ///   the currently playing track at its position.
@@ -3534,6 +3628,11 @@ impl PlayerApp {
         let Some(current) = self.playback_queue.get(current_idx).cloned() else {
             return;
         };
+        // The play order is changing: any in-flight prewarm for the OLD
+        // next track is now wasted — cancel its slot so the NEW next track
+        // can warm immediately.
+        let had_in_flight = !self.audio_prewarming.is_empty();
+        self.audio_prewarming.clear();
         if self.shuffle {
             // Fisher-Yates over the upcoming slice with std-only entropy.
             let mut upcoming: Vec<QueueItem> =
@@ -3549,6 +3648,9 @@ impl PlayerApp {
             }
             self.playback_queue.truncate(current_idx + 1);
             self.playback_queue.extend(upcoming);
+            // Rebuild the deterministic play order anchored on the current
+            // track (position 0) over the NEW queue order.
+            self.rebuild_shuffle_order();
         } else {
             // Restore the original order from the current track onward.
             let current_key = current.key();
@@ -3564,6 +3666,17 @@ impl PlayerApp {
             }
             self.playback_queue.truncate(current_idx);
             self.playback_queue.extend(restored);
+            // Shuffle OFF: the deterministic order is the queue order.
+            self.shuffle_order.clear();
+        }
+        // Re-synchronize queue_index: truncate/extend kept the current
+        // track at current_idx in both branches, so it is unchanged — but
+        // re-assert defensively in case callers pass a stale index.
+        self.queue_index = Some(current_idx);
+        if had_in_flight || self.shuffle {
+            // Immediately warm the NEW next track (URL + audio prewarm) so
+            // the first advance under the new mode is instant.
+            self.spawn_next_stream_prefetch();
         }
     }
 
@@ -3581,31 +3694,16 @@ impl PlayerApp {
             self.play_queue_item(current);
             return true;
         }
-        // Shuffle: random index, avoiding the current one when possible.
-        if self.shuffle && self.playback_queue.len() > 1 {
-            let mut next = current;
-            while next == current {
-                // std-only randomness: nanos mixed into a wide range.
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as usize ^ d.as_secs() as usize)
-                    .unwrap_or(0);
-                next = (nanos.wrapping_mul(2654435761)) % self.playback_queue.len();
-            }
+        // Single source of truth: the same peek the prewarmer uses, so the
+        // deterministic shuffle order (or sequential order) always matches
+        // what "Stats for Nerds" prewarmed.
+        if let Some(next) = self.peek_next_queue_index() {
             self.play_queue_item(next);
             return true;
         }
-        // Sequential advance.
-        let next = current + 1;
-        if next < self.playback_queue.len() {
-            self.play_queue_item(next);
-            return true;
-        }
-        // End of queue.
-        if self.repeat_mode == RepeatMode::All {
-            self.play_queue_item(0);
-            return true;
-        }
+        // Peek returned None: either the queue is exhausted (Repeat Off) or
+        // the shuffle order is missing. Fall through to the chain/extend
+        // paths, which append to the queue and retry the peek.
         // Playlist playback with Repeat Off: chain into the next non-empty
         // playlist (skipping 0-track ones); stop cleanly when none remain.
         if self.active_playlist_id.is_some() && self.try_advance_to_next_playlist() {
@@ -3614,6 +3712,7 @@ impl PlayerApp {
         // Online queues: fetch YouTube Music radio recommendations, then
         // continue into them. Returns true once recommendations for this
         // anchor are already appended.
+        let next = current + 1;
         if self.try_extend_queue_with_radio() && next < self.playback_queue.len() {
             self.play_queue_item(next);
             return true;
@@ -4642,30 +4741,54 @@ impl PlayerApp {
             self.player.seek(0.0);
             return;
         }
-        if self.playback_queue.is_empty() || self.queue_index.is_none() {
-            let ids = self.queue_ids();
-            if ids.is_empty() {
-                return;
-            }
-            let prev = match self.current_track_id {
-                Some(id) if ids.contains(&id) => {
-                    let pos = ids.iter().position(|&x| x == id).unwrap();
-                    ids[(pos + ids.len() - 1) % ids.len()]
+        // Within 3 seconds: go to the ACTUAL previous song. Under shuffle
+        // that's the previous entry of the deterministic shuffle order (or
+        // the popped play history); sequentially it's queue_index - 1.
+        let prev_index = if self.shuffle {
+            // Prefer the played-history stack: it reflects what ACTUALLY
+            // played (radio extensions, playlist chains, manual jumps).
+            if let Some(prev) = self.play_history.pop() {
+                if self.playback_queue.get(prev).is_some() && prev != self.queue_index.unwrap_or(usize::MAX) {
+                    Some(prev)
+                } else {
+                    None
                 }
-                _ => ids[0],
-            };
-            self.play_track(prev);
-            return;
-        }
-        let current = self.queue_index.unwrap_or(0);
-        let prev = if current > 0 {
-            current - 1
-        } else if self.repeat_mode == RepeatMode::All {
-            self.playback_queue.len() - 1
+            } else {
+                // No history (e.g. first track after launch): step backward
+                // through the deterministic shuffle order.
+                let current = self.queue_index.unwrap_or(0);
+                self.shuffle_order
+                    .iter()
+                    .position(|&i| i == current)
+                    .and_then(|pos| if pos > 0 { Some(pos - 1) } else { None })
+                    .map(|p| self.shuffle_order[p])
+            }
         } else {
-            current
+            // Sequential: history stack first (handles radio/chain jumps),
+            // falling back to the raw previous index.
+            match self.play_history.pop() {
+                Some(prev)
+                    if self.playback_queue.get(prev).is_some()
+                        && Some(prev) != self.queue_index =>
+                {
+                    Some(prev)
+                }
+                _ => {
+                    self.play_history.clear();
+                    let current = self.queue_index.unwrap_or(0);
+                    if current > 0 {
+                        Some(current - 1)
+                    } else if self.repeat_mode == RepeatMode::All && self.playback_queue.len() > 1 {
+                        Some(self.playback_queue.len() - 1)
+                    } else {
+                        None
+                    }
+                }
+            }
         };
-        self.play_queue_item(prev);
+        if let Some(prev) = prev_index {
+            self.play_queue_item(prev);
+        }
     }
 }
 
@@ -4931,28 +5054,49 @@ fn bar_fraction_from_response(ui: &Ui, response: &Response, rect: Rect) -> Optio
     None
 }
 
-/// Rounded navigation chevron button (`‹` / `›`); `enabled=false` dims it
-/// at the start/end of the navigation history.
+/// Rounded navigation chevron button (`‹` / `›`) with clearly distinct
+/// enabled vs. disabled states: enabled buttons get an elevated #282828
+/// fill (brightening to #363636 on hover), a bright white bold chevron,
+/// and a pointing-hand cursor; disabled buttons get a recessed #141414
+/// fill, a dimmed #525252 chevron, and the default cursor.
 fn nav_button(ui: &mut Ui, dir: &str, enabled: bool) -> bool {
     let size = 34.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = response.hovered() && enabled;
+    let fill = if enabled {
+        if hovered {
+            Color32::from_rgb(54, 54, 54) // #363636
+        } else {
+            Color32::from_rgb(40, 40, 40) // #282828
+        }
+    } else {
+        Color32::from_rgb(20, 20, 20) // #141414 (recessed, no hover change)
+    };
     ui.painter().add(Shape::rect_filled(
         rect,
         egui::CornerRadius::same((size / 2.0) as u8),
-        if hovered { CARD_HOVER } else { CARD_BG },
+        fill,
     ));
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        dir,
-        FontId::proportional(19.0),
-        if enabled {
-            if hovered { TEXT } else { TEXT_MUTED }
-        } else {
-            Color32::from_rgb(70, 70, 70)
-        },
-    );
+    let color = if enabled {
+        TEXT // #FFFFFF
+    } else {
+        Color32::from_rgb(82, 82, 82) // #525252
+    };
+    // Chevron geometry: ~15px tall, 2.4px bold stroke, rounded caps/joins.
+    // `‹` points left, `›` points right; the tip is nudged 0.5px toward the
+    // point direction so the glyph sits optically centered.
+    let c = rect.center();
+    let tip_dx = if dir == "›" { 0.5 } else { -0.5 };
+    let tip = Pos2::new(c.x + tip_dx + if dir == "›" { 4.0 } else { -4.0 }, c.y);
+    let top = Pos2::new(tip.x - if dir == "›" { 6.5 } else { -6.5 }, c.y - 7.5);
+    let bottom = Pos2::new(top.x, c.y + 7.5);
+    let stroke = Stroke::new(2.4_f32, color);
+    ui.painter().add(Shape::line(vec![top, tip, bottom], stroke));
+    if enabled {
+        response.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        response.clone().on_hover_cursor(egui::CursorIcon::Default);
+    }
     enabled && response.clicked()
 }
 
@@ -5001,61 +5145,79 @@ fn sidebar_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> bool {
 /// text changed this frame (debounce timer).
 fn search_pill(ui: &mut Ui, search_text: &mut String) -> bool {
     let mut edit_changed = false;
-    // Fixed-size container: one 280x34 layout child, guaranteed geometry
-    // inside — the × never leaves the pill, and the next widget flows
-    // strictly after it.
+    // Fixed-size container: one 520x41 layout child (responsive: capped to
+    // the available width on narrow windows), guaranteed geometry inside —
+    // the × never leaves the pill, and the next widget flows strictly
+    // after it.
+    let pill_w = ui.available_width().min(520.0).max(220.0);
     let (pill_rect, _) =
-        ui.allocate_exact_size(egui::vec2(280.0, 34.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(pill_w, 41.0), egui::Sense::hover());
     let height = pill_rect.height();
     let edit_id = Id::new("top-search");
     let focused = ui.memory(|m| m.has_focus(edit_id));
-    // Focused pills lighten (#2A2A2A) and gain a subtle border; typed queries
-    // keep the card background; idle pills stay dark (#1A1A1A).
+    // Visually distinct against the dark header: #242424 resting fill with
+    // a subtle #3A3A3A border, brightening to #2C2C2C on hover, and
+    // #6A6A6A border while focused. Typed queries keep the resting fill.
+    let hovered_pill = pill_rect
+        .contains(ui.input(|i| i.pointer.hover_pos().unwrap_or_default()));
     let (bg, border) = if focused {
         (
-            Color32::from_rgb(42, 42, 42),   // #2A2A2A
-            Stroke::new(1.0_f32, Color32::from_rgb(85, 85, 85)), // #555555
+            Color32::from_rgb(44, 44, 44),   // #2C2C2C
+            Stroke::new(1.0_f32, Color32::from_rgb(106, 106, 106)), // #6A6A6A
         )
-    } else if !search_text.is_empty() {
-        (CARD_BG, Stroke::NONE)
+    } else if hovered_pill {
+        (
+            Color32::from_rgb(44, 44, 44),   // #2C2C2C
+            Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)), // #3A3A3A
+        )
     } else {
-        (Color32::from_rgb(26, 26, 26), Stroke::NONE) // #1A1A1A
+        (
+            Color32::from_rgb(36, 36, 36),   // #242424
+            Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)), // #3A3A3A
+        )
     };
     ui.painter().add(Shape::rect_filled(
         pill_rect,
         egui::CornerRadius::same((height / 2.0) as u8),
         bg,
     ));
-    if border != Stroke::NONE {
-        ui.painter().add(Shape::rect_stroke(
-            pill_rect,
-            egui::CornerRadius::same((height / 2.0) as u8),
-            border,
-            egui::StrokeKind::Inside,
-        ));
-    }
-    // Magnifier icon at the left edge (12px in).
+    ui.painter().add(Shape::rect_stroke(
+        pill_rect,
+        egui::CornerRadius::same((height / 2.0) as u8),
+        border,
+        egui::StrokeKind::Inside,
+    ));
+    // Magnifier icon at the left edge (14px in): 16-17px, muted gray
+    // resting, bright white while focused.
     ui.painter().text(
-        Pos2::new(pill_rect.left() + 12.0, pill_rect.center().y),
+        Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y),
         Align2::LEFT_CENTER,
         "🔍",
-        FontId::proportional(14.0),
+        FontId::proportional(16.5),
         if focused { TEXT } else { TEXT_MUTED },
     );
 
     // TextEdit body: from just past the icon to just before the × zone.
     let edit_rect = Rect::from_min_max(
-        Pos2::new(pill_rect.left() + 32.0, pill_rect.top() + 4.0),
-        Pos2::new(pill_rect.right() - 28.0, pill_rect.bottom() - 4.0),
+        Pos2::new(pill_rect.left() + 38.0, pill_rect.top() + 5.0),
+        Pos2::new(pill_rect.right() - 30.0, pill_rect.bottom() - 5.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
         let before = search_text.clone();
+        // Placeholder #A7A7A7 vs. typed #FFFFFF is decided before the
+        // builder borrows the string mutably.
+        let text_color = if search_text.is_empty() {
+            Color32::from_rgb(167, 167, 167) // #A7A7A7 placeholder
+        } else {
+            TEXT // #FFFFFF typed text
+        };
         let edit = egui::TextEdit::singleline(search_text)
             .id(edit_id)
             .frame(false)
             .hint_text("What do you want to play?")
-            .desired_width(215.0)
-            .font(FontId::proportional(13.5));
+            .desired_width(pill_w - 70.0)
+            .font(FontId::proportional(14.5))
+            .text_color(text_color);
         ui.add(edit);
         if ui.memory(|m| m.has_focus(edit_id)) && *search_text != before {
             edit_changed = true;
@@ -5193,7 +5355,20 @@ impl eframe::App for PlayerApp {
         // "track finished".
         let stream_pending = self.stream_buffering;
         if self.player.tick() && !stream_pending {
-            self.advance_queue();
+            // A stream that died far short of its expected duration is a
+            // decode/read failure, not a finished track: surface an error
+            // (and offer the same track via the red banner) instead of
+            // silently skipping to the next song.
+            if self.player.stream_premature_end {
+                self.player.stream_premature_end = false;
+                self.online_error = Some(
+                    "Playback failed mid-stream (audio error) — try again or skip manually"
+                        .to_owned(),
+                );
+                self.online_now_playing = None;
+            } else {
+                self.advance_queue();
+            }
         }
 
         // Minimized-playback monitor wake-up: the background thread saw the
@@ -5744,7 +5919,7 @@ impl PlayerApp {
             });
     }
 
-    const BAR_HEIGHT: f32 = 104.0;
+    const BAR_HEIGHT: f32 = 74.0;
 
     /// The shared top navigation bar: `<` `>` history circles + the
     /// "What do you want to play?" search pill (+ Search Online when a
@@ -5762,6 +5937,32 @@ impl PlayerApp {
                 self.nav_forward();
             }
             ui.add_space(12.0);
+            // Center the search group in the space remaining after the left
+            // nav buttons and before the right-side fullscreen toggle: the
+            // lead spacer balances the right block against the left one.
+            let nav_block_w = 34.0 + 4.0 + 34.0 + 12.0; // two buttons + gap + spacing
+            let bar_w = ui.available_width();
+            // The online trigger shows only when there's a query; measure
+            // its exact width with the same galley layout the button uses
+            // so the (pill + trigger) group stays truly centered. The two
+            // pills are separated by an explicit 10px gap (no overlapping
+            // rounded borders at any window width).
+            let trigger_shown = !self.search_text.trim().is_empty() && self.ytdlp.is_some();
+            let trigger_w = if trigger_shown {
+                let galley = ui.painter().layout_no_wrap(
+                    "🌐 Search Online".to_owned(),
+                    FontId::proportional(13.0),
+                    Color32::BLACK,
+                );
+                galley.size().x + 14.0 * 2.0
+            } else {
+                0.0
+            };
+            const TRIGGER_GAP: f32 = 10.0;
+            let group_w = 520.0 + if trigger_shown { TRIGGER_GAP + trigger_w } else { 0.0 };
+            let right_block_w = 30.0; // fullscreen toggle
+            let lead = (((bar_w - nav_block_w - right_block_w) - group_w) / 2.0).max(0.0);
+            ui.add_space(lead);
             let search_changed = search_pill(ui, &mut self.search_text);
             if search_changed {
                 self.last_search_edit = Some(std::time::Instant::now());
@@ -5782,7 +5983,7 @@ impl PlayerApp {
                 }
             }
             if !self.search_text.trim().is_empty() && self.ytdlp.is_some() {
-                ui.add_space(12.0);
+                ui.add_space(TRIGGER_GAP);
                 if search_online_button(ui) {
                     self.force_search_now = true;
                 }
@@ -6128,8 +6329,26 @@ ui.add_space(8.0);
 
                 for i in 0..self.library.playlists.len() {
                     let playlist = self.library.playlists[i].clone();
+                    // Preload the first 4 unique track covers for the 2x2
+                    // sidebar collage (async cache; None = not loaded yet,
+                    // which falls back to the colored initial badge).
+                    let ctx = ui.ctx().clone();
+                    let resolved = playlist.resolve_full(&self.library, &self.online_tracks);
+                    let mut collage_thumbs: Vec<Option<egui::TextureHandle>> = Vec::new();
+                    for (key, track) in resolved.iter().take(4) {
+                        let url = self.showcase_thumbnail_url(key, track);
+                        collage_thumbs.push(match url {
+                            Some(u) => self.thumbnail_texture(&ctx, &u, &track.title),
+                            None => None,
+                        });
+                    }
                     let mut delete_requested = false;
-                    if sidebar_playlist_card(ui, &playlist, &mut delete_requested) {
+                    if sidebar_playlist_card(
+                        ui,
+                        &playlist,
+                        &collage_thumbs,
+                        &mut delete_requested,
+                    ) {
                         // Open this playlist in the full-page Playlist Detail
                         // two-column view (the sidebar stays visible for
                         // seamless switching between playlists).
@@ -7576,7 +7795,7 @@ ui.add_space(8.0);
                 egui::Frame::new()
                     .fill(BOTTOM_BG)
                     .stroke(Stroke::new(1.0_f32, BAR_BORDER))
-                    .inner_margin(egui::Margin::symmetric(24, 14)),
+                    .inner_margin(egui::Margin::symmetric(24, 8)),
             )
             .exact_height(Self::BAR_HEIGHT)
             .show(ctx, |ui| {
@@ -7584,15 +7803,15 @@ ui.add_space(8.0);
                     let total = ui.available_width();
                     let left_w = (total * 0.30).max(200.0);
                     let right_w = (total * 0.30).max(190.0);
-                    let zone_h = Self::BAR_HEIGHT - 30.0;
+                    let zone_h = Self::BAR_HEIGHT - 16.0;
 
                     // ---- LEFT (30%): now playing ----
                     let (lrect, _) =
                         ui.allocate_exact_size(Vec2::new(left_w, zone_h), Sense::hover());
                     if let Some(track) = &now_playing {
-                        let badge = Rect::from_min_size(
-                            Pos2::new(lrect.left() + 6.0, lrect.center().y - 24.0),
-                            Vec2::splat(48.0),
+                        let badge = Rect::from_center_size(
+                            Pos2::new(lrect.left() + 6.0 + 25.0, lrect.center().y),
+                            Vec2::splat(50.0),
                         );
                         let thumb = self
                             .online_now_playing
@@ -7619,21 +7838,31 @@ ui.add_space(8.0);
                             TEXT,
                             f32::INFINITY,
                         );
-                        ui.painter().galley(
-                            Pos2::new(text_x, lrect.center().y - 14.0),
-                            title_galley.clone(),
-                            TEXT,
-                        );
                         let subtitle = if online_buffering {
                             "Loading stream..."
                         } else {
                             &track.artist
                         };
-                        ui.painter().text(
-                            Pos2::new(text_x, lrect.center().y + 12.0),
-                            Align2::LEFT_CENTER,
+                        let artist_galley = ui.painter().layout_no_wrap(
                             truncate(subtitle, title_w / 6.8),
                             FontId::proportional(13.5),
+                            if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
+                        );
+                        // Vertically center the combined two-line text block
+                        // (title + 3px gap + artist) against the artwork's
+                        // center — and the heart/+ icons, which share the
+                        // zone's center line.
+                        const TEXT_GAP: f32 = 3.0;
+                        let block_h = title_galley.size().y + TEXT_GAP + artist_galley.size().y;
+                        let block_top = lrect.center().y - block_h / 2.0;
+                        ui.painter().galley(
+                            Pos2::new(text_x, block_top),
+                            title_galley.clone(),
+                            TEXT,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(text_x, block_top + title_galley.size().y + TEXT_GAP),
+                            artist_galley.clone(),
                             if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
                         );
                         // Heart toggle: 32x32 hitbox vertically centered,
@@ -7726,11 +7955,11 @@ ui.add_space(8.0);
                         }
                         self.bar_add_button_rect = Some(add_rect);
                     } else {
-                        // Idle placeholder: muted 64x64 rounded square with a
+                        // Idle placeholder: muted 50x50 rounded square with a
                         // music note, mirroring the active-layout geometry.
-                        let badge = Rect::from_min_size(
-                            Pos2::new(lrect.left() + 6.0, lrect.center().y - 32.0),
-                            Vec2::splat(64.0),
+                        let badge = Rect::from_center_size(
+                            Pos2::new(lrect.left() + 6.0 + 25.0, lrect.center().y),
+                            Vec2::splat(50.0),
                         );
                         ui.painter().add(Shape::rect_filled(
                             badge,
@@ -7746,14 +7975,14 @@ ui.add_space(8.0);
                         );
                         let text_x = badge.right() + 14.0;
                         ui.painter().text(
-                            Pos2::new(text_x, lrect.center().y - 14.0),
+                            Pos2::new(text_x, lrect.center().y - 13.0),
                             Align2::LEFT_CENTER,
                             "Ready to play",
                             FontId::proportional(16.0),
                             TEXT_MUTED,
                         );
                         ui.painter().text(
-                            Pos2::new(text_x, lrect.center().y + 12.0),
+                            Pos2::new(text_x, lrect.center().y + 11.0),
                             Align2::LEFT_CENTER,
                             "Select any track",
                             FontId::proportional(13.5),
@@ -7765,24 +7994,24 @@ ui.add_space(8.0);
                     let (crect, _) =
                         ui.allocate_exact_size(Vec2::new(total - left_w - right_w, zone_h), Sense::hover());
                     let ccy = crect.center().y;
-                    // Control row, centered. Icons 18px, play 46px, 22px gaps.
+                    // Control row, centered. Icons 18px, play 33px, 18px gaps.
                     let icons: [(&str, f32); 5] = [
                         ("🔀", 18.0),
                         ("⏮", 18.0),
-                        ("PLAY", 46.0),
+                        ("PLAY", 33.0),
                         ("⏭", 18.0),
                         ("🔁", 18.0),
                     ];
-                    let gaps = [22.0_f32; 5];
+                    let gaps = [18.0_f32; 5];
                     let icons_w: f32 = icons.iter().map(|i| i.1).sum::<f32>() + gaps.iter().sum::<f32>() - 4.0;
                     let mut x = crect.center().x - icons_w / 2.0;
                     let mut play_clicked = false;
                     for (idx, (icon, size)) in icons.iter().enumerate() {
                         let (icon, size) = (*icon, *size);
-                        let gap = if idx < gaps.len() { gaps[idx] } else { 22.0 };
+                        let gap = if idx < gaps.len() { gaps[idx] } else { 18.0 };
                         if icon == "PLAY" {
                             let btn_rect = Rect::from_center_size(
-                                Pos2::new(x + size / 2.0, ccy - 12.0),
+                                Pos2::new(x + size / 2.0, ccy - 10.0),
                                 Vec2::splat(size),
                             );
                             let resp = ui.interact(btn_rect, Id::new("play-pause"), Sense::click());
@@ -7795,20 +8024,21 @@ ui.add_space(8.0);
                             let glyph = if playing { "⏸" } else { "▶" };
                             ui.painter().text(
                                 Pos2 {
-                                    // Nudge the play triangle 1.5px right so it
+                                    // Nudge the play triangle ~1px right so it
                                     // sits optically centered in the circle.
-                                    x: btn_rect.center().x + if playing { 0.0 } else { 1.5 },
+                                    x: btn_rect.center().x + if playing { 0.0 } else { 1.0 },
                                     y: btn_rect.center().y,
                                 },
                                 Align2::CENTER_CENTER,
                                 glyph,
-                                FontId::proportional(if playing { 20.0 } else { 18.0 }),
+                                // Triangle ~46-50% of the 33px circle.
+                                FontId::proportional(if playing { 16.0 } else { 15.0 }),
                                 Color32::from_rgb(12, 12, 12),
                             );
                             play_clicked = resp.clicked();
                         } else {
                             let btn_rect = Rect::from_center_size(
-                                Pos2::new(x + size / 2.0, ccy - 12.0),
+                                Pos2::new(x + size / 2.0, ccy - 10.0),
                                 Vec2::splat(size + 10.0),
                             );
                             let id = match icon {
@@ -7888,7 +8118,7 @@ ui.add_space(8.0);
                     // Seek bar flanked by timestamps: 6px tall, up to 620px
                     // wide, comfortably filling the center column.
                     let time_font = FontId::proportional(12.5);
-                    let bar_y = ccy + 26.0;
+                    let bar_y = ccy + 20.0;
                     let bar_w = (crect.width() - 110.0).max(60.0).min(620.0);
                     let bar_left = crect.center().x - (bar_w + 100.0) / 2.0 + 44.0;
                     ui.painter().text(
@@ -8331,15 +8561,6 @@ impl PlayerApp {
         // scroll closure so `self` stays free for the action handlers.
         let favorites = self.favorites.clone();
         let online_liked = self.online_liked.clone();
-        let now_playing_meta: Option<(String, String)> = self
-            .online_now_playing
-            .as_ref()
-            .map(|t| (t.title.clone(), t.channel.clone()))
-            .or_else(|| {
-                self.current_track_id
-                    .and_then(|id| self.library.track(id))
-                    .map(|t| (t.title.clone(), t.artist.clone()))
-            });
         let active_track_key = self.active_track_key.clone();
         let active_playlist = name.to_owned();
         let current_track_id = self.current_track_id;
@@ -8389,28 +8610,18 @@ impl PlayerApp {
                                     favorites.contains(&track.id)
                                 };
                                 // Active-track highlight: gated on THIS
-                                // playlist being active + id / yt key /
-                                // normalized title+artist match.
-                                let norm = |s: &str| -> String {
-                                    s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect()
-                                };
-                                let title_artist_match = now_playing_meta
-                                    .as_ref()
-                                    .map(|(np_title, _np_artist)| {
-                                        let row_title = norm(&crate::lyrics::clean_search_title_public(&track.title));
-                                        let np_title = norm(&crate::lyrics::clean_search_title_public(np_title));
-                                        row_title == np_title && !row_title.is_empty()
-                                    })
-                                    .unwrap_or(false);
+                                // playlist being active + EXACT identity
+                                // match (library id / "yt:<video_id>" active
+                                // key). No normalized-title fallback: titles
+                                // differing only by a parenthetical qualifier
+                                // ("... (Alternate Lyrics)") must never
+                                // highlight together.
                                 let is_current = self.active_playlist_id.as_deref()
                                     == Some(active_playlist.as_str())
                                     && (match current_track_id {
                                         Some(id) if id != u32::MAX => track.id == id,
-                                        _ => {
-                                            active_track_key.as_deref()
-                                                == Some(track_key.as_str())
-                                                || title_artist_match
-                                        }
+                                        _ => active_track_key.as_deref()
+                                            == Some(track_key.as_str()),
                                     });
                                 let row = playlist_detail_track_row(
                                     ui,
@@ -8570,17 +8781,6 @@ impl PlayerApp {
             } else {
                 None
             };
-            // Now-playing (title, artist) for the highlight fallback:
-            // online from the now-playing entry, local from the library.
-            let now_playing_meta: Option<(String, String)> = self
-                .online_now_playing
-                .as_ref()
-                .map(|t| (t.title.clone(), t.channel.clone()))
-                .or_else(|| {
-                    self.current_track_id
-                        .and_then(|id| self.library.track(id))
-                        .map(|t| (t.title.clone(), t.artist.clone()))
-                });
             playlist_grid_card(
                 ui,
                 &playlist,
@@ -8588,9 +8788,6 @@ impl PlayerApp {
                 self.current_track_id,
                 self.active_track_key.as_deref(),
                 self.active_playlist_id.as_deref(),
-                now_playing_meta
-                    .as_ref()
-                    .map(|(t, a)| (t.as_str(), a.as_str())),
                 card_w,
                 &mut card_action,
                 &selected,
@@ -8768,15 +8965,6 @@ impl PlayerApp {
                 } else {
                     None
                 };
-                let now_playing_meta: Option<(String, String)> = self
-                    .online_now_playing
-                    .as_ref()
-                    .map(|t| (t.title.clone(), t.channel.clone()))
-                    .or_else(|| {
-                        self.current_track_id
-                            .and_then(|id| self.library.track(id))
-                            .map(|t| (t.title.clone(), t.artist.clone()))
-                    });
                 playlist_grid_card(
                     ui,
                     playlist,
@@ -8784,9 +8972,6 @@ impl PlayerApp {
                     self.current_track_id,
                     self.active_track_key.as_deref(),
                     self.active_playlist_id.as_deref(),
-                    now_playing_meta
-                        .as_ref()
-                        .map(|(t, a)| (t.as_str(), a.as_str())),
                     card_w,
                     &mut action,
                     &selected,
@@ -9711,21 +9896,11 @@ impl PlayerApp {
     /// Video id (yt:…) of the track the queue will play next, mirroring
     /// spawn_next_stream_prefetch's ordering, for the stats overlay.
     fn next_queue_item_id(&self) -> Option<String> {
-        let next_item: Option<QueueItem> = if self.playback_queue.is_empty() {
-            None
-        } else {
-            let current = self.queue_index.unwrap_or(0);
-            let len = self.playback_queue.len();
-            if self.repeat_mode == RepeatMode::One {
-                None
-            } else if current + 1 < len {
-                self.playback_queue.get(current + 1).cloned()
-            } else if self.repeat_mode == RepeatMode::All {
-                self.playback_queue.first().cloned()
-            } else {
-                None
-            }
-        };
+        // Same peek as advance_queue / the prewarmer: the stats overlay
+        // must show exactly the track that will play next.
+        let next_item = self
+            .peek_next_queue_index()
+            .and_then(|idx| self.playback_queue.get(idx).cloned());
         match next_item {
             Some(QueueItem::Online(t)) => Some(t.id),
             _ => None,
@@ -11242,7 +11417,12 @@ fn online_result_row(
 /// All drawing and interaction happens inside it, and the × is positioned
 /// at an explicit coordinate anchored to `row_rect.right() - 14.0` — not
 /// flowed after text — so every × lands on the same X for every playlist.
-fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist, delete_requested: &mut bool) -> bool {
+fn sidebar_playlist_card(
+    ui: &mut Ui,
+    playlist: &Playlist,
+    collage_thumbs: &[Option<egui::TextureHandle>],
+    delete_requested: &mut bool,
+) -> bool {
     let mut row_clicked = false;
     let height = 46.0;
     let row_rect = Rect::from_min_size(
@@ -11276,32 +11456,10 @@ fn sidebar_playlist_card(ui: &mut Ui, playlist: &Playlist, delete_requested: &mu
             Pos2::new(row_rect.left() + 8.0, row_rect.center().y - 18.0),
             Vec2::splat(36.0),
         );
-        // Playlist badge filled with its persisted accent color; initials on top.
-        let color = playlist_color(playlist);
-        ui.painter().add(Shape::rect_filled(
-            badge,
-            egui::CornerRadius::same(6),
-            color,
-        ));
-        ui.painter().text(
-            badge.center(),
-            Align2::CENTER_CENTER,
-            {
-                let words: Vec<&str> = playlist.name.split_whitespace().collect();
-                let initials: String = words
-                    .iter()
-                    .filter_map(|w| w.chars().next())
-                    .take(2)
-                    .collect();
-                if initials.is_empty() {
-                    "♪".to_owned()
-                } else {
-                    initials.to_uppercase()
-                }
-            },
-            FontId::proportional(14.0),
-            Color32::WHITE,
-        );
+        // Cover art: the same 2x2 collage renderer the playlist detail
+        // hero uses (unique track covers in quadrants; with 0 loaded
+        // covers it falls back to the colored initial badge).
+        paint_playlist_collage(ui.painter(), badge, playlist, collage_thumbs, 6.0);
         ui.painter().text(
             Pos2::new(badge.right() + 10.0, row_rect.center().y - 9.0),
             Align2::LEFT_CENTER,
@@ -11391,7 +11549,6 @@ fn playlist_grid_card(
     current_track_id: Option<u32>,
     active_track_key: Option<&str>,
     active_playlist: Option<&str>,
-    now_playing_meta: Option<(&str, &str)>,
     width: f32,
     action: &mut PlaylistCardAction,
     selected_indices: &std::collections::BTreeSet<usize>,
@@ -11861,31 +12018,17 @@ fn playlist_grid_card(
         // (2) the row is the currently playing track.
         let is_active_playlist =
             active_playlist == Some(playlist.name.as_str());
-        // Track match, in priority order: library id (locals), the exact
-        // "yt:<video_id>" active key, then a NORMALIZED (title, artist)
-        // fallback so the row still highlights when yt-dlp refreshed the
-        // stream URL / healed metadata (ids can drift) — and regardless of
-        // whether playback is paused (startup restore at 0:01) or shuffled.
-        let norm = |s: &str| -> String {
-            s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect()
-        };
-        let title_artist_match = now_playing_meta
-            .map(|(np_title, np_artist)| {
-                let row_title = norm(&crate::lyrics::clean_search_title_public(&track.title));
-                let np_title = norm(&crate::lyrics::clean_search_title_public(np_title));
-                let row_artist = norm(&track.artist);
-                let np_artist = norm(np_artist);
-                (row_title == np_title && !row_title.is_empty())
-                    || (row_title == np_title && row_artist == np_artist && !row_title.is_empty())
-            })
-            .unwrap_or(false);
+        // Track match, in priority order: library id (locals), then the
+        // exact "yt:<video_id>" active key. NO normalized (title, artist)
+        // fallback — titles differing only by a parenthetical qualifier
+        // ("... (Alternate Lyrics)") normalize identically after junk-tag
+        // stripping and would highlight together. The exact key covers the
+        // healed-URL case because active_track_key is stamped from the
+        // played video id, not from mutable metadata.
         let is_current = is_active_playlist
             && match current_track_id {
                 Some(id) if id != u32::MAX => track.id == id,
-                Some(_) => {
-                    active_track_key == Some(track_key.as_str()) || title_artist_match
-                }
-                None => active_track_key == Some(track_key.as_str()) || title_artist_match,
+                _ => active_track_key == Some(track_key.as_str()),
             };
         // Row index is the position in the playlist track list — NOT
         // derived from the screen y coordinate (that produced garbage

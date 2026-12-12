@@ -1167,6 +1167,8 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
     let cache_path = cached_audio_path(video_id, url);
     if let Ok(meta) = std::fs::metadata(&cache_path) {
         if meta.len() > 0 {
+            // LRU: mark this track as recently used.
+            touch_cache_file(&cache_path);
             let bytes = std::fs::read(&cache_path)
                 .map_err(|e| format!("cache read failed: {e}"))?;
             buffer.push(bytes);
@@ -1249,6 +1251,8 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
         if complete && !buffer_for_pump.is_aborted() {
             if let Err(e) = std::fs::write(&cache_path_for_pump, buffer_for_pump.snapshot()) {
                 eprintln!("stream: cache write failed: {e}");
+            } else {
+                enforce_stream_cache_limit(&[cache_path_for_pump.clone()]);
             }
         }
     });
@@ -1275,9 +1279,12 @@ fn open_stream_url_chunked(
 
     let total = url_clen(url);
 
-    // Initial fetch: first 1 MB chunk for the format probe plus enough
-    // audio that M4A headers and `moov` metadata buffer cleanly.
-    let first_end = GOOGLEVIDEO_CHUNK.min(total.unwrap_or(GOOGLEVIDEO_CHUNK)).saturating_sub(1);
+    // Initial fetch: first 256 KB chunk for the format probe plus enough
+    // audio that M4A headers and `moov` metadata buffer cleanly. Smaller
+    // than the background 1 MB chunks so playback starts sooner; the pump
+    // loop resumes from wherever the initial fetch ended.
+    const INITIAL_CHUNK: u64 = 256 * 1024;
+    let first_end = INITIAL_CHUNK.min(total.unwrap_or(INITIAL_CHUNK)).saturating_sub(1);
     let mut initial = Vec::new();
     let first_url = url_with_range(url, 0, first_end);
     call_get_with_403_backoff(agent, &first_url)?
@@ -1363,6 +1370,8 @@ fn open_stream_url_chunked(
         {
             if let Err(e) = std::fs::write(&cache_path, buffer_for_pump.snapshot()) {
                 eprintln!("stream: cache write failed: {e}");
+            } else {
+                enforce_stream_cache_limit(&[cache_path.clone()]);
             }
         }
     });
@@ -1548,32 +1557,56 @@ fn download_to_cache(video_id: &str, resolved: &ResolvedStream) -> Result<u64, S
     }
     std::fs::rename(&part_path, &cache_path)
         .map_err(|e| format!("cache prewarm rename failed: {e}"))?;
+    enforce_stream_cache_limit(&[cache_path.clone()]);
     Ok(received)
 }
 
-/// Build the rodio decoder over a shared stream buffer. With a known total
-/// length symphonia sees a normal seekable file; without one it still
-/// plays (just no seek/duration). On success the buffer's probe guard is
-/// disarmed — `Decoder::new` was able to identify and set up the format.
+/// Build the rodio decoder over a shared stream buffer. The stream is
+/// marked non-seekable first: rodio's `with_byte_len` implicitly sets
+/// `is_seekable = true`, and a seekable source makes symphonia's isomp4
+/// `try_new` scan every top-level atom to EOF (skipping all moof/mdat
+/// fragment pairs through `ignore_bytes`), which blocks `Decoder::new`
+/// until the whole file has downloaded. Non-seekable, `try_new` stops at
+/// the first moof+mdat pair so playback starts after the initial chunk
+/// while the background thread keeps filling the buffer. If the
+/// non-seekable init fails on a particular container (e.g. an MP4 whose
+/// first fragment's sample table references data before the first moof,
+/// or a WebM variant), fall back to the seekable byte-len build so the
+/// track still plays. On success the buffer's probe guard is disarmed —
+/// the format was identified.
 fn decoder_over(
     buffer: std::sync::Arc<crate::audio::StreamBuffer>,
     total: Option<u64>,
 ) -> Result<rodio::Decoder<crate::audio::StreamCursor>, String> {
     let len = total.unwrap_or(u64::MAX);
     let cursor = crate::audio::StreamCursor::new(buffer.clone(), len);
-    let mut builder = rodio::Decoder::builder().with_data(cursor);
-    match total {
-        // Known length: a fully seekable file.
-        Some(total) => builder = builder.with_byte_len(total),
-        // Unknown length: mark non-seekable so symphonia never attempts an
-        // end-of-stream seek (which would hit the u64::MAX sentinel).
-        None => builder = builder.with_seekable(false),
-    }
+    let builder = rodio::Decoder::builder()
+        .with_data(cursor)
+        .with_seekable(false);
     let decoder = match builder.build() {
         Ok(d) => d,
         Err(e) => {
-            buffer.abort();
-            return Err(format!("cannot decode online stream: {e}"));
+            // Fallback: some containers need random access during init.
+            // Rebuild from scratch — the failed decoder aborted its cursor
+            // state, but the shared buffer is untouched and reusable.
+            // Note: with_byte_len flips seekable on; the explicit
+            // with_seekable(true) documents intent. Unknown-length streams
+            // fall back to seekable-without-length instead of failing.
+            let mut fb = rodio::Decoder::builder()
+                .with_data(crate::audio::StreamCursor::new(buffer.clone(), len))
+                .with_seekable(true);
+            if let Some(t) = total {
+                fb = fb.with_byte_len(t);
+            }
+            match fb.build() {
+                Ok(d) => d,
+                Err(e2) => {
+                    buffer.abort();
+                    return Err(format!(
+                        "cannot decode online stream: progressive: {e}; seekable: {e2}"
+                    ));
+                }
+            }
         }
     };
     // Format identified: reads during playback are normal consumption, not
@@ -1692,39 +1725,12 @@ fn is_hls_stream_url(url: &str) -> bool {
 /// the strict chain can match).
 const FORMAT_BESTAUDIO: &str = "bestaudio/best";
 
-/// Locate the bundled Deno runtime (`deno.exe`): next to the running
-/// executable first, then the current working directory. yt-dlp uses it via
-/// `--js-runtimes` to solve YouTube's JavaScript challenges without a
-/// browser. Fallback when no `qjs.exe` is bundled — see
-/// `js_runtime_args`. None = not bundled.
-pub fn find_deno_runtime() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("deno.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    for candidate in [
-        std::path::PathBuf::from("deno.exe"),
-        std::path::PathBuf::from("dist/Sonora/deno.exe"),
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deno.exe"),
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/Sonora/deno.exe"),
-    ] {
-        if candidate.is_file() {
-            return Some(resolve_absolute(candidate));
-        }
-    }
-    None
-}
-
 /// Locate the bundled QuickJS runtime (`qjs.exe`): next to the running
 /// executable first, then the current working directory. QuickJS cold-starts
-/// dramatically faster than Deno (a few ms vs ~1s+ process spin-up), which
-/// matters because every stream-URL resolve spawns a fresh JS challenge
-/// process. Requires QuickJS-NG >= 0.12.0 (older builds solve challenges
-/// in minutes); the bundled build is checked at startup by callers.
+/// in a few ms, which matters because every stream-URL resolve spawns a
+/// fresh JS challenge process. Requires QuickJS-NG >= 0.12.0 (older builds
+/// solve challenges in minutes); the bundled build is checked at startup
+/// by callers.
 pub fn find_quickjs_runtime() -> Option<std::path::PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1747,31 +1753,24 @@ pub fn find_quickjs_runtime() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The `--js-runtimes` flag pair for the fastest available bundled runtime:
-/// QuickJS (`qjs.exe`) when present, else Deno (`deno.exe`). yt-dlp itself
-/// prefers deno over quickjs when both are installed globally, so selecting
-/// quickjs requires `--no-js-runtimes` first (which disables the automatic
-/// PATH search) followed by an explicit `quickjs:<path>` entry.
+/// The `--js-runtimes` flags pinning the bundled QuickJS runtime. yt-dlp's
+/// own runtime auto-detection prefers other JS runtimes over quickjs when
+/// both are installed globally, so selecting quickjs requires
+/// `--no-js-runtimes` first (which disables the automatic PATH search)
+/// followed by an explicit `quickjs:<path>` entry.
 fn js_runtime_args() -> Vec<String> {
-    if let Some(qjs) = find_quickjs_runtime() {
-        return vec![
+    match find_quickjs_runtime() {
+        Some(qjs) => vec![
             "--no-js-runtimes".to_owned(),
             "--js-runtimes".to_owned(),
             format!("quickjs:{}", qjs.display()),
-        ];
+        ],
+        None => Vec::new(),
     }
-    if let Some(deno) = find_deno_runtime() {
-        return vec![
-            "--js-runtimes".to_owned(),
-            format!("deno:{}", deno.display()),
-        ];
-    }
-    Vec::new()
 }
 
 /// Common yt-dlp argument prefix applied to EVERY invocation: force IPv4
-/// (`-4`), and the fastest bundled JS runtime (QuickJS preferred, Deno
-/// fallback) when available.
+/// (`-4`), and the bundled QuickJS runtime when available.
 fn common_ytdlp_args() -> Vec<String> {
     let mut args = vec!["-4".to_owned()];
     args.extend(js_runtime_args());
@@ -2118,13 +2117,13 @@ fn parse_resolved_stream_line(line: &str) -> Option<ResolvedStream> {
     Some(ResolvedStream { url, user_agent })
 }
 
-/// Resolve a video's direct stream URL via yt-dlp using Deno
-/// (`--js-runtimes deno:<path>`). Never uses `player_client=mweb`
-/// (which returns HTTP 403 without a PO token).
+/// Resolve a video's direct stream URL via yt-dlp using the bundled
+/// QuickJS runtime (`--js-runtimes quickjs:<path>`). Never uses
+/// `player_client=mweb` (which returns HTTP 403 without a PO token).
 /// Attempt list:
-/// 1. `player_client=visionos` + Deno + `FORMAT_AUDIO_ONLY_NON_HLS`
+/// 1. `player_client=visionos` + QuickJS + `FORMAT_AUDIO_ONLY_NON_HLS`
 ///    (bypasses the `tv_samsung` ad-lock HTTP 403).
-/// 2. Default clients + Deno + `FORMAT_AUDIO_ONLY_NON_HLS` (runs only
+/// 2. Default clients + QuickJS + `FORMAT_AUDIO_ONLY_NON_HLS` (runs only
 ///    when attempt 1 fails or resolves an HLS manifest).
 /// 3. Same as 2 with `cookies.txt` from disk, if present.
 /// 4. Fallback `FORMAT_BESTAUDIO_M4A` (still rejecting HLS manifests).
@@ -2245,6 +2244,70 @@ fn cached_audio_path(video_id: &str, url: &str) -> std::path::PathBuf {
         "m4a"
     };
     stream_cache_dir().join(format!("{video_id}.{ext}"))
+}
+
+/// Disk-cache size cap: when the cached-audio folder exceeds this, the
+/// oldest-accessed files are deleted until it fits.
+pub const MAX_STREAM_CACHE_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Enforce the disk-cache cap: delete `.m4a`/`.webm` cache files — oldest
+/// last-access time first — until the folder is at or under
+/// `MAX_STREAM_CACHE_BYTES`. `protect` lists absolute paths to skip
+/// (files currently open for playback must not be deleted). Cache files
+/// carry an LRU access timestamp in their mtime (touched on open), so
+/// mtime order = least-recently-used order. Cheap; called on startup and
+/// after a new track is cached.
+pub fn enforce_stream_cache_limit(protect: &[std::path::PathBuf]) {
+    let dir = stream_cache_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".m4a") || name.ends_with(".webm")
+        })
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((
+                e.path(),
+                meta.len(),
+                meta.accessed().or_else(|_| meta.modified()).ok()?,
+            ))
+        })
+        .collect();
+    let total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    if total <= MAX_STREAM_CACHE_BYTES {
+        return;
+    }
+    // Oldest access first.
+    files.sort_by_key(|(_, _, at)| *at);
+    let mut remaining = total;
+    for (path, len, _) in &files {
+        if remaining <= MAX_STREAM_CACHE_BYTES {
+            break;
+        }
+        if protect.iter().any(|p| p == path) {
+            continue;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            remaining = remaining.saturating_sub(*len);
+        }
+    }
+}
+
+/// Touch a cache file's access time so the LRU eviction keeps recently
+/// played tracks. Best-effort: failures are harmless (the file just ages
+/// out slightly earlier).
+fn touch_cache_file(path: &std::path::Path) {
+    if let Ok(file) = std::fs::File::options().append(true).open(path) {
+        let _ = file.set_times(std::fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
+    }
 }
 
 /// Format seconds as `m:ss` (or `h:mm:ss` for long videos).
