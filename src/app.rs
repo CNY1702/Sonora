@@ -1745,7 +1745,8 @@ impl PlayerApp {
         let request_id = self.lyrics_request_id;
         if is_online {
             self.lyrics_fetch_key = Some(format!("yt:{}", self.online_now_playing.as_ref().unwrap().id));
-            self.spawn_direct_lyrics_fetch(&title, &artist, duration_secs, request_id);
+            let video_id = self.online_now_playing.as_ref().unwrap().id.clone();
+            self.spawn_direct_lyrics_fetch(&title, &artist, duration_secs, request_id, &video_id);
         } else {
             let stable = self.current_track().map(|t| t.stable_key());
             self.lyrics_fetch_key = stable;
@@ -1933,7 +1934,7 @@ impl PlayerApp {
         let artist = track.artist.clone();
         let duration = std::time::Duration::from_secs(u64::from(track.duration_secs));
         std::thread::spawn(move || {
-            let outcome = crate::lyrics::fetch_online(&title, &artist, duration);
+            let outcome = crate::lyrics::fetch_online(&title, &artist, duration, None, None);
             // Always send a completion message so Searching never hangs.
             let _ = tx.send((id, request_id, outcome));
             // Wake the UI thread right away — don't wait for mouse input.
@@ -2560,7 +2561,14 @@ impl PlayerApp {
     /// tracks have no library entry, so no caching by stable key). Returns
     /// false when no UI context exists yet (startup session restore) so
     /// the caller can re-dispatch once the first frame runs.
-    fn spawn_direct_lyrics_fetch(&self, title: &str, artist: &str, duration_secs: u32, request_id: u64) -> bool {
+    fn spawn_direct_lyrics_fetch(
+        &self,
+        title: &str,
+        artist: &str,
+        duration_secs: u32,
+        request_id: u64,
+        video_id: &str,
+    ) -> bool {
         // No UI context yet (headless/test run): defer the fetch — without
         // the context the thread could not wake the UI, and the lyrics
         // panel would stay stuck on "Searching online lyrics..." forever.
@@ -2568,6 +2576,9 @@ impl PlayerApp {
             return false;
         };
         let tx = self.lyrics_tx.clone();
+        // yt-dlp handle for the YouTube-subtitles lyrics tier (cloned: the
+        // background thread outlives &self).
+        let ytdlp = self.ytdlp.clone();
         // u32::MAX is reserved for online playback: the poll handler applies
         // these results whenever an online track is active.
         let id = u32::MAX;
@@ -2580,8 +2591,15 @@ impl PlayerApp {
                 None => (title.to_owned(), artist.to_owned()),
             };
         let duration = std::time::Duration::from_secs(u64::from(duration_secs));
+        let video_id = video_id.to_owned();
         std::thread::spawn(move || {
-            let outcome = crate::lyrics::fetch_online(&clean_title, &clean_artist, duration);
+            let outcome = crate::lyrics::fetch_online(
+                &clean_title,
+                &clean_artist,
+                duration,
+                Some(&video_id),
+                ytdlp.as_ref().map(|(cmd, _)| cmd),
+            );
             let _ = tx.send((id, request_id, outcome));
             // Wake the UI immediately so the panel stops showing
             // "Searching online lyrics..." the instant lyrics arrive,
@@ -5063,19 +5081,40 @@ fn nav_button(ui: &mut Ui, dir: &str, enabled: bool) -> bool {
     let size = 34.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = response.hovered() && enabled;
+    // Same elevated surface/border palette as the top search pill: #242424
+    // fill brightening to #2A2A2A on hover when active, slightly muted
+    // #1C1C1C when disabled (no hover brightening), crisp 1px #383838
+    // border (#2B2B2B disabled), plus the pill's faint drop shadow.
     let fill = if enabled {
         if hovered {
-            Color32::from_rgb(54, 54, 54) // #363636
+            Color32::from_rgb(42, 42, 42) // #2A2A2A
         } else {
-            Color32::from_rgb(40, 40, 40) // #282828
+            Color32::from_rgb(36, 36, 36) // #242424
         }
     } else {
-        Color32::from_rgb(20, 20, 20) // #141414 (recessed, no hover change)
+        Color32::from_rgb(28, 28, 28) // #1C1C1C (recessed, no hover change)
     };
+    let border = if enabled {
+        Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)) // #383838
+    } else {
+        Stroke::new(1.0_f32, Color32::from_rgb(43, 43, 43)) // #2B2B2B
+    };
+    // Faint drop shadow for depth, matching the search pill.
+    ui.painter().add(Shape::rect_filled(
+        rect.translate(egui::vec2(-0.0, 2.0)).expand(1.0),
+        egui::CornerRadius::same((size / 2.0) as u8),
+        Color32::from_black_alpha(60),
+    ));
     ui.painter().add(Shape::rect_filled(
         rect,
         egui::CornerRadius::same((size / 2.0) as u8),
         fill,
+    ));
+    ui.painter().add(Shape::rect_stroke(
+        rect,
+        egui::CornerRadius::same((size / 2.0) as u8),
+        border,
+        egui::StrokeKind::Inside,
     ));
     let color = if enabled {
         TEXT // #FFFFFF
@@ -5143,39 +5182,41 @@ fn sidebar_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> bool {
 /// fixed-size layout child (320x34) so the next widget in the parent's
 /// `ui.horizontal` flows cleanly to its right. Returns true when the query
 /// text changed this frame (debounce timer).
-fn search_pill(ui: &mut Ui, search_text: &mut String) -> bool {
+fn search_pill(ui: &mut Ui, search_text: &mut String, max_width: f32) -> bool {
     let mut edit_changed = false;
-    // Fixed-size container: one 520x41 layout child (responsive: capped to
-    // the available width on narrow windows), guaranteed geometry inside —
-    // the × never leaves the pill, and the next widget flows strictly
-    // after it.
-    let pill_w = ui.available_width().min(520.0).max(220.0);
+    // Layout-advancing rounded pill: one exact 41px-tall allocation whose
+    // rect IS the pill's full rounded width (responsive clamp(320, 560)
+    // computed by the caller). Guaranteed geometry inside - the clear
+    // button never leaves the pill - and the following widget flows
+    // strictly after it.
+    let pill_w = ui.available_width().min(max_width).clamp(320.0, 560.0);
     let (pill_rect, _) =
         ui.allocate_exact_size(egui::vec2(pill_w, 41.0), egui::Sense::hover());
     let height = pill_rect.height();
     let edit_id = Id::new("top-search");
     let focused = ui.memory(|m| m.has_focus(edit_id));
-    // Visually distinct against the dark header: #242424 resting fill with
-    // a subtle #3A3A3A border, brightening to #2C2C2C on hover, and
-    // #6A6A6A border while focused. Typed queries keep the resting fill.
+    // Polished, elevated surface: #242424 fill brightening to #2A2A2A on
+    // hover/focus, crisp #383838 resting border transitioning to a soft
+    // emerald #1DB954 while focused, plus a faint drop shadow separating
+    // the pill from the header background.
     let hovered_pill = pill_rect
         .contains(ui.input(|i| i.pointer.hover_pos().unwrap_or_default()));
-    let (bg, border) = if focused {
-        (
-            Color32::from_rgb(44, 44, 44),   // #2C2C2C
-            Stroke::new(1.0_f32, Color32::from_rgb(106, 106, 106)), // #6A6A6A
-        )
-    } else if hovered_pill {
-        (
-            Color32::from_rgb(44, 44, 44),   // #2C2C2C
-            Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)), // #3A3A3A
-        )
+    let bg = if focused || hovered_pill {
+        Color32::from_rgb(42, 42, 42) // #2A2A2A
     } else {
-        (
-            Color32::from_rgb(36, 36, 36),   // #242424
-            Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)), // #3A3A3A
-        )
+        Color32::from_rgb(36, 36, 36) // #242424
     };
+    let border = if focused {
+        Stroke::new(1.0_f32, ACCENT) // #1DB954
+    } else {
+        Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)) // #383838
+    };
+    // Faint drop shadow for depth against the header.
+    ui.painter().add(Shape::rect_filled(
+        pill_rect.translate(egui::vec2(-0.0, 2.0)).expand(1.0),
+        egui::CornerRadius::same((height / 2.0) as u8),
+        Color32::from_black_alpha(60),
+    ));
     ui.painter().add(Shape::rect_filled(
         pill_rect,
         egui::CornerRadius::same((height / 2.0) as u8),
@@ -5187,20 +5228,21 @@ fn search_pill(ui: &mut Ui, search_text: &mut String) -> bool {
         border,
         egui::StrokeKind::Inside,
     ));
-    // Magnifier icon at the left edge (14px in): 16-17px, muted gray
+    // Crisp 16px magnifier icon, 14px from the left edge; muted gray
     // resting, bright white while focused.
     ui.painter().text(
-        Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y),
-        Align2::LEFT_CENTER,
-        "🔍",
-        FontId::proportional(16.5),
+        Pos2::new(pill_rect.left() + 22.0, pill_rect.center().y),
+        Align2::CENTER_CENTER,
+        "\u{1f50d}",
+        FontId::proportional(16.0),
         if focused { TEXT } else { TEXT_MUTED },
     );
 
-    // TextEdit body: from just past the icon to just before the × zone.
+    // TextEdit body: from just past the icon to just before the clear
+    // button zone on the right.
     let edit_rect = Rect::from_min_max(
-        Pos2::new(pill_rect.left() + 38.0, pill_rect.top() + 5.0),
-        Pos2::new(pill_rect.right() - 30.0, pill_rect.bottom() - 5.0),
+        Pos2::new(pill_rect.left() + 38.0, pill_rect.top() + 4.0),
+        Pos2::new(pill_rect.right() - 30.0, pill_rect.bottom() - 4.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
         let before = search_text.clone();
@@ -5215,7 +5257,7 @@ fn search_pill(ui: &mut Ui, search_text: &mut String) -> bool {
             .id(edit_id)
             .frame(false)
             .hint_text("What do you want to play?")
-            .desired_width(pill_w - 70.0)
+            .desired_width(pill_w - 76.0)
             .font(FontId::proportional(14.5))
             .text_color(text_color);
         ui.add(edit);
@@ -5234,18 +5276,28 @@ fn search_pill(ui: &mut Ui, search_text: &mut String) -> bool {
         ui.memory_mut(|m| m.surrender_focus(edit_id));
     }
 
-    // Clear button pinned inside the pill's right edge (query only).
+    // Right-side inner zone: a circular hover-highlighted clear (x)
+    // button when a query is entered. Enter stays wired to dispatch the
+    // online search.
     if !search_text.is_empty() {
-        let clear_center = Pos2::new(pill_rect.right() - 22.0, pill_rect.center().y);
-        let clear_rect = Rect::from_center_size(clear_center, Vec2::splat(24.0));
+        let clear_center = Pos2::new(pill_rect.right() - 24.0, pill_rect.center().y);
+        let clear_rect = Rect::from_center_size(clear_center, Vec2::splat(26.0));
         let clear_resp = ui
             .interact(clear_rect, Id::new("search-clear"), Sense::click())
             .on_hover_text("Clear search");
+        let clear_hovered = clear_resp.hovered();
+        if clear_hovered {
+            ui.painter().add(Shape::circle_filled(
+                clear_center,
+                12.0,
+                Color32::from_rgb(58, 58, 58),
+            ));
+        }
         paint_x(
             ui,
             clear_center,
             5.0,
-            if clear_resp.hovered() { TEXT } else { TEXT_MUTED },
+            if clear_hovered { TEXT } else { TEXT_MUTED },
         );
         if clear_resp.clicked() {
             search_text.clear();
@@ -5253,33 +5305,6 @@ fn search_pill(ui: &mut Ui, search_text: &mut String) -> bool {
         }
     }
     edit_changed
-}
-
-/// Rounded "Search Online" pill next to the top search bar: an explicit
-/// zero-debounce trigger for the yt-dlp YouTube search.
-fn search_online_button(ui: &mut Ui) -> bool {
-    let label = "🌐 Search Online";
-    let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        font,
-        Color32::BLACK,
-    );
-    let pad = Vec2::new(14.0, 7.0);
-    let size = galley.size() + pad * 2.0;
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let bg = if response.is_pointer_button_down_on() || response.hovered() {
-        ACCENT_HOVER_BTN
-    } else {
-        ACCENT
-    };
-    ui.painter().add(Shape::rect_filled(
-        rect,
-        egui::CornerRadius::same((size.y / 2.0) as u8),
-        bg,
-    ));
-    ui.painter().galley(rect.min + pad, galley, Color32::BLACK);
-    response.clicked()
 }
 
 /// Horizontal divider in the sidebar/border color.
@@ -5937,33 +5962,16 @@ impl PlayerApp {
                 self.nav_forward();
             }
             ui.add_space(12.0);
-            // Center the search group in the space remaining after the left
+            // Center the single pill in the space remaining after the left
             // nav buttons and before the right-side fullscreen toggle: the
             // lead spacer balances the right block against the left one.
             let nav_block_w = 34.0 + 4.0 + 34.0 + 12.0; // two buttons + gap + spacing
             let bar_w = ui.available_width();
-            // The online trigger shows only when there's a query; measure
-            // its exact width with the same galley layout the button uses
-            // so the (pill + trigger) group stays truly centered. The two
-            // pills are separated by an explicit 10px gap (no overlapping
-            // rounded borders at any window width).
-            let trigger_shown = !self.search_text.trim().is_empty() && self.ytdlp.is_some();
-            let trigger_w = if trigger_shown {
-                let galley = ui.painter().layout_no_wrap(
-                    "🌐 Search Online".to_owned(),
-                    FontId::proportional(13.0),
-                    Color32::BLACK,
-                );
-                galley.size().x + 14.0 * 2.0
-            } else {
-                0.0
-            };
-            const TRIGGER_GAP: f32 = 10.0;
-            let group_w = 520.0 + if trigger_shown { TRIGGER_GAP + trigger_w } else { 0.0 };
             let right_block_w = 30.0; // fullscreen toggle
-            let lead = (((bar_w - nav_block_w - right_block_w) - group_w) / 2.0).max(0.0);
+            let pill_max = (bar_w - 140.0).clamp(320.0, 560.0);
+            let lead = (((bar_w - nav_block_w - right_block_w) - pill_max) / 2.0).max(0.0);
             ui.add_space(lead);
-            let search_changed = search_pill(ui, &mut self.search_text);
+            let search_changed = search_pill(ui, &mut self.search_text, pill_max);
             if search_changed {
                 self.last_search_edit = Some(std::time::Instant::now());
                 self.last_dispatched_query.clear();
@@ -5980,12 +5988,6 @@ impl PlayerApp {
                     self.online_results_for.clear();
                     self.yt_search_in_flight = false;
                     self.last_auto_searched_query.clear();
-                }
-            }
-            if !self.search_text.trim().is_empty() && self.ytdlp.is_some() {
-                ui.add_space(TRIGGER_GAP);
-                if search_online_button(ui) {
-                    self.force_search_now = true;
                 }
             }
             // Subtle fullscreen toggle pinned to the right end of the bar:
@@ -9268,6 +9270,11 @@ impl PlayerApp {
             return;
         }
         for (i, result) in results.iter().enumerate() {
+            // 7px dark padding between consecutive rows so album covers
+            // never touch edge-to-edge.
+            if i > 0 {
+                ui.add_space(7.0);
+            }
             let loading = self.yt_loading.contains(&result.id);
             let downloading = self.yt_downloading.contains(&result.id);
             let saved = self.online_track_saved(&result.id, &result.title);
@@ -9943,6 +9950,9 @@ impl PlayerApp {
         // Online liked rows first (compact: single click streams, no Play
         // pill; right-click raises the shared context menu).
         for (i, online) in liked_online.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(7.0);
+            }
             let is_current = self
                 .online_now_playing
                 .as_ref()
@@ -11112,7 +11122,7 @@ fn online_result_row(
     // (a single click already plays), narrower action strip.
     compact: bool,
 ) -> OnlineRowAction {
-    let row_h = if compact { 44.0 } else { 48.0 };
+    let row_h = if compact { 44.0 } else { 60.0 };
     let inner_w = ui.available_width();
     // ♥ + + + Save in full mode; ♥ + + in compact (no Play pill; Save
     // stays so the track can still be downloaded from Liked Songs).
@@ -11200,25 +11210,30 @@ fn online_result_row(
     );
     child.spacing_mut().item_spacing.x = 8.0;
     let inner_rect = {
-        // 32x32 badge allocated explicitly (advances the cursor), then a
-        // 10px gap, then the text column — strictly right of the badge.
+        // 40x40 cover thumbnail allocated explicitly (advances the
+        // cursor), then a 10px gap, then the text column — strictly right
+        // of the thumbnail. The text column's width is EXACTLY
+        // (left_rect - thumb - gap) so labels can never collide with the
+        // right-side buttons; both labels truncate with ellipsis.
+        let thumb = 40.0_f32;
         let (badge_rect, _) =
-            child.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+            child.allocate_exact_size(egui::vec2(thumb, thumb), egui::Sense::hover());
         draw_track_art(child.painter(), badge_rect, &track.title, thumbnail);
         child.add_space(10.0);
+        let text_w = (left_rect.width() - thumb - 10.0).max(40.0);
         child
             .allocate_ui_with_layout(
-                egui::vec2((left_rect.width() - 42.0).max(40.0), row_h),
+                egui::vec2(text_w, row_h),
                 Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    ui.set_max_width((left_rect.width() - 42.0).max(40.0));
+                    ui.set_max_width(text_w);
                     ui.add(
                         egui::Label::new(
                             RichText::new(&track.title)
-                                .size(14.0)
+                                .size(15.0)
                                 .color(if is_current { ACCENT } else { TEXT }),
                         )
-                        .truncate(),
+                        .wrap_mode(egui::TextWrapMode::Truncate),
                     );
                     ui.add(
                         egui::Label::new(
@@ -11227,10 +11242,10 @@ fn online_result_row(
                                 track.channel,
                                 crate::youtube::format_online_duration(track.duration_secs)
                             ))
-                            .size(11.5)
+                            .size(12.5)
                             .color(TEXT_MUTED),
                         )
-                        .truncate(),
+                        .wrap_mode(egui::TextWrapMode::Truncate),
                     );
                     ui.response().rect
                 },

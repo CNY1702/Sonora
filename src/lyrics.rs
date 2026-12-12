@@ -392,13 +392,23 @@ fn is_rate_limit_error(err: &str) -> bool {
 /// lyrics, fall back to `/api/search` — first `q=<title> <secondary segment>`
 /// (e.g. "Golden KPop Demon Hunters"), then `q=<title>`, then
 /// `q=<title> <artist>` when the artist is a real name — picking the first
-/// result with non-empty `syncedLyrics`. Runs on a background thread only.
-/// Every exit path returns a `LyricsFetch` outcome with the failure reason
-/// attached so the `Searching` state always resolves visibly.
+/// result with non-empty `syncedLyrics`.
+///
+/// Two final tiers for niche / regional songs:
+/// a) LRCLIB fuzzy search with YouTube noise stripped from the title
+///    (bracket groups `() [] \u{3010}\u{3011}` and `|` suffixes), picking the
+///    result whose duration is within +/- 10 seconds.
+/// b) When the track is a YouTube stream (`video_id` + yt-dlp command
+///    supplied), fetch manual/auto `.vtt` subtitles via yt-dlp and parse
+///    them into synced lines.
+/// Runs on a background thread only. Every exit path returns a
+/// `LyricsFetch` outcome so the `Searching` state always resolves visibly.
 pub fn fetch_online(
     title: &str,
     artist: &str,
     duration: Duration,
+    video_id: Option<&str>,
+    ytdlp: Option<&crate::youtube::CommandTemplate>,
 ) -> LyricsFetch {
     let agent = lrc_agent();
     let cleaned_title = clean_search_title(title);
@@ -501,11 +511,120 @@ pub fn fetch_online(
             }
         }
     }
-    // HTTP-level failure beats a plain "not found" so errors stay visible.
+    // Tier a) LRCLIB fuzzy search: strip YouTube noise from the title and
+    // query the plain cleaned title, accepting the result whose duration is
+    // closest within +/- 10 seconds (synced first, then plain). Regional
+    // and niche tracks often only match without their bracket qualifiers.
+    let noise_free = strip_youtube_noise(&cleaned_title);
+    if !noise_free.is_empty() && noise_free != normalize_query(&cleaned_title) {
+        if let Ok(mut response) = agent.get(search_url).query("q", &noise_free).call() {
+            if let Ok(items) = response.body_mut().read_json::<Vec<LrcLibSearchItem>>() {
+                if let Some(outcome) =
+                    pick_fuzzy_result(&items, duration, &noise_free)
+                {
+                    return outcome;
+                }
+            }
+        }
+    }
+
+    // Tier b) YouTube subtitles: manual/auto .vtt via yt-dlp, parsed into
+    // synced lines. Only for YouTube streams with a resolvable yt-dlp.
+    if let (Some(video_id), Some(cmd)) = (video_id, ytdlp) {
+        if !video_id.is_empty() {
+            if let Some(lines) = fetch_youtube_subtitles(cmd, video_id) {
+                return LyricsFetch::Found(lines);
+            }
+        }
+    }
+
+    // Tier c) YouTube Music InnerTube (WEB_REMIX): ask the /next endpoint
+    // for the track's Lyrics tab browseId (MPLYt_...), then /browse it and
+    // read the description shelf's text runs as unsynced lyrics. This finds
+    // lyrics for regional/niche tracks LRCLIB has never heard of, with
+    // plain HTTP - no yt-dlp needed.
+    if let Some(video_id) = video_id {
+        if !video_id.is_empty() {
+            if let Some(plain) = fetch_ytmusic_lyrics(video_id) {
+                return LyricsFetch::Plain(plain);
+            }
+        }
+    }
+
+    // All tiers exhausted: report a clean not-found (the caller renders
+    // "No lyrics available" instead of a raw HTTP error when the failures
+    // were plain 404s).
     match last_error {
-        Some(err) => LyricsFetch::Error(err),
+        Some(err) => {
+            if err.contains("404") || err.to_lowercase().contains("not found") {
+                LyricsFetch::NotFound
+            } else {
+                LyricsFetch::Error(err)
+            }
+        }
         None => LyricsFetch::NotFound,
     }
+}
+
+/// Fuzzy-search picker: among LRCLIB /api/search results for the
+/// noise-stripped title, take the synced-lyrics entry whose duration is
+/// within +/- 10 seconds of the track (closest wins); fall back to a plain
+/// lyrics entry under the same window. Title prefix overlap is required so
+/// an identically-titled different song rarely wins.
+fn pick_fuzzy_result(
+    items: &[LrcLibSearchItem],
+    track_duration: Duration,
+    wanted_title: &str,
+) -> Option<LyricsFetch> {
+    let target = track_duration.as_secs_f64();
+    let norm = |s: &str| -> String {
+        s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect()
+    };
+    let want = norm(wanted_title);
+    let title_overlap = |item: &LrcLibSearchItem| -> bool {
+        item.trackName
+            .as_deref()
+            .map(|t| {
+                let n = norm(t);
+                n.starts_with(&want) || want.starts_with(&n)
+            })
+            .unwrap_or(false)
+    };
+    let within_window = |item: &LrcLibSearchItem| -> bool {
+        item.duration
+            .map(|d| (d - target).abs() <= 10.0)
+            .unwrap_or(false)
+    };
+    let mut synced: Vec<&LrcLibSearchItem> = items
+        .iter()
+        .filter(|i| {
+            i.syncedLyrics.as_deref().is_some_and(|t| !t.trim().is_empty())
+                && title_overlap(i)
+                && within_window(i)
+        })
+        .collect();
+    synced.sort_by_key(|i| {
+        i.duration.map(|d| (d - target).abs().round() as u64).unwrap_or(u64::MAX)
+    });
+    for item in synced {
+        if let Some(lines) = parse_lrc_response(item.syncedLyrics.as_deref().unwrap_or("")) {
+            return Some(LyricsFetch::Found(lines));
+        }
+    }
+    let mut plain: Vec<&LrcLibSearchItem> = items
+        .iter()
+        .filter(|i| {
+            i.plainLyrics.as_deref().is_some_and(|t| !t.trim().is_empty())
+                && title_overlap(i)
+                && within_window(i)
+        })
+        .collect();
+    plain.sort_by_key(|i| {
+        i.duration.map(|d| (d - target).abs().round() as u64).unwrap_or(u64::MAX)
+    });
+    plain.first().map(|item| {
+        LyricsFetch::Plain(item.plainLyrics.as_deref().unwrap_or("").trim().to_owned())
+    })
 }
 
 /// In-memory cache of online-lyrics results, kept both by track id (for the
@@ -561,6 +680,314 @@ fn lrc_sibling(path: &Path) -> Option<std::path::PathBuf> {
 
 /// Parse LRC text with `[mm:ss.xx]` timestamps. Lines without a valid
 /// timestamp are skipped; multiple timestamps on one line each emit a copy.
+/// Strip common YouTube noise from a song title for fuzzy lyrics lookup:
+/// text inside `()`, `[]`, brackets like `【】`/`《》`/`（）`, and trailing
+/// `| ...` separators. Keeps the core song title only.
+pub fn strip_youtube_noise(title: &str) -> String {
+    let mut out = title.to_owned();
+    for (open, close) in [
+        ('(', ')'),
+        ('[', ']'),
+        ('\u{3010}', '\u{3011}'),
+        ('\u{300a}', '\u{300b}'),
+        ('\u{ff08}', '\u{ff09}'),
+        ('\u{ff3b}', '\u{ff3d}'),
+    ] {
+        while let Some(start) = out.find(open) {
+            match out[start..].find(close) {
+                Some(end_rel) => {
+                    let end = start + end_rel + close.len_utf8();
+                    out.replace_range(start..end, "");
+                }
+                None => break,
+            }
+        }
+    }
+    if let Some(pos) = out.find('|') {
+        out.truncate(pos);
+    }
+    out.trim().to_owned()
+}
+
+/// One parsed WebVTT cue in progress.
+struct VttCue {
+    start: Duration,
+    text: String,
+}
+
+/// Parse a WebVTT subtitle file into timed lyric lines: skips the header,
+/// NOTE/STYLE blocks and cue ids; reads `-->` timing lines and their text
+/// until a blank line. Inline tags and sound-effect noise are cleaned.
+fn parse_vtt(body: &str) -> Vec<LyricLine> {
+    let mut out: Vec<LyricLine> = Vec::new();
+    let mut current: Option<VttCue> = None;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.starts_with("WEBVTT") || line.is_empty() {
+            if let Some(cue) = current.take() {
+                if !cue.text.is_empty() {
+                    out.push(LyricLine { time: cue.start, text: cue.text });
+                }
+            }
+            continue;
+        }
+        if line.starts_with("NOTE") || line.starts_with("STYLE") || line.starts_with("REGION") {
+            current = None;
+            continue;
+        }
+        if line.contains("-->") {
+            let start_str = line.split("-->").next().unwrap_or("").trim();
+            if let Some(start) = parse_vtt_timestamp(start_str) {
+                current = Some(VttCue { start, text: String::new() });
+            }
+            continue;
+        }
+        if line.parse::<u64>().is_ok() && current.is_none() {
+            continue;
+        }
+        if let Some(cue) = &mut current {
+            let mut text = String::new();
+            let mut in_tag = false;
+            for ch in line.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    c if !in_tag => text.push(c),
+                    _ => {}
+                }
+            }
+            // YouTube caption lyrics wrap every line in musical-note
+            // marks: strip leading/trailing occurrences so the lyrics
+            // panel shows clean text.
+            let text = text
+                .trim_matches(|c: char| c == '\u{266a}' || c == '\u{266b}' || c.is_whitespace())
+                .trim();
+            let lower = text.to_lowercase();
+            if text.is_empty()
+                || lower == "[music]"
+                || lower == "[applause]"
+                || lower == "[laughter]"
+            {
+                continue;
+            }
+            if out.last().map(|l: &LyricLine| l.text == text).unwrap_or(false)
+                && cue.text.is_empty()
+            {
+                continue;
+            }
+            if !cue.text.is_empty() {
+                cue.text.push(' ');
+            }
+            cue.text.push_str(text);
+        }
+    }
+    if let Some(cue) = current.take() {
+        if !cue.text.is_empty() {
+            out.push(LyricLine { time: cue.start, text: cue.text });
+        }
+    }
+    out
+}
+
+/// Parse `hh:mm:ss.mmm` / `mm:ss.mmm` (VTT uses a dot fraction).
+fn parse_vtt_timestamp(s: &str) -> Option<Duration> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let (h, m, sec) = match parts.len() {
+        3 => (parts[0].parse::<u64>().ok()?, parts[1].parse::<u64>().ok()?, parts[2].to_owned()),
+        2 => (0u64, parts[0].parse::<u64>().ok()?, parts[1].to_owned()),
+        _ => return None,
+    };
+    let mut sec_parts = sec.splitn(2, '.');
+    let secs: f64 = sec_parts.next()?.parse().ok()?;
+    let frac: f64 = sec_parts
+        .next()
+        .and_then(|f| f.parse::<f64>().ok())
+        .map(|f| f / 10f64.powi(f.to_string().len() as i32))
+        .unwrap_or(0.0);
+    let total = h as f64 * 3600.0 + m as f64 * 60.0 + secs + frac;
+    (total.is_finite() && total >= 0.0).then_some(Duration::from_secs_f64(total))
+}
+
+/// YouTube-subtitles tier: run yt-dlp to fetch manual or auto-generated
+/// subtitles (`--write-subs --write-auto-subs --sub-format vtt`) for the
+/// video, parse the newest non-empty `.vtt` beside `video_id`, and delete
+/// the temp files. Returns synced lines when any cues parsed. Background
+/// thread only (blocks on the yt-dlp process).
+pub fn fetch_youtube_subtitles(
+    cmd: &crate::youtube::CommandTemplate,
+    video_id: &str,
+) -> Option<Vec<LyricLine>> {
+    let temp_dir = std::env::temp_dir().join("rustify-lyrics");
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let base = temp_dir.join(video_id);
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let output = cmd
+        .command()
+        .arg("--skip-download")
+        .arg("--write-subs")
+        .arg("--write-auto-subs")
+        .arg("--sub-format")
+        .arg("vtt")
+        .arg("--no-warnings")
+        .arg("--quiet")
+        .arg("--no-playlist")
+        .arg("-o")
+        .arg(base.display().to_string())
+        .arg(&url)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        cleanup_vtt(&temp_dir, video_id);
+        return None;
+    }
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+        for e in entries.filter_map(|e| e.ok()) {
+            let path = e.path();
+            let name = path.file_name().map(|n| n.to_string_lossy().to_owned())?;
+            if !name.starts_with(video_id) || !name.ends_with(".vtt") {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.len() == 0 {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let better = match &best {
+                Some((t, _)) => mtime > *t,
+                None => true,
+            };
+            if better {
+                best = Some((mtime, path));
+            }
+        }
+    }
+    let body = best.and_then(|(_, p)| std::fs::read_to_string(&p).ok());
+    cleanup_vtt(&temp_dir, video_id);
+    let lines = parse_vtt(&body?);
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// Remove every temp `<video_id>*.vtt` file (best-effort cleanup).
+fn cleanup_vtt(temp_dir: &std::path::Path, video_id: &str) {
+    if let Ok(entries) = std::fs::read_dir(temp_dir) {
+        for e in entries.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(video_id) && name.ends_with(".vtt") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+
+const YTMUSIC_INNERTUBE_URL: &str = "https://music.youtube.com/youtubei/v1/";
+const INNERTUBE_CLIENT_UA: &str = "Mozilla/5.0";
+const INNERTUBE_CLIENT_NAME: &str = "WEB_REMIX";
+const INNERTUBE_CLIENT_VERSION: &str = "1.20241101.01.00";
+
+/// POST one InnerTube endpoint with the WEB_REMIX context plus an extra
+/// top-level JSON key/value (`videoId` or `browseId`). Returns the parsed
+/// JSON value; None on any transport/HTTP/parse failure.
+fn innertube_post(endpoint: &str, key: &str, value: &str) -> Option<serde_json::Value> {
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": INNERTUBE_CLIENT_NAME,
+                "clientVersion": INNERTUBE_CLIENT_VERSION,
+            }
+        },
+        key: value,
+    });
+    // Reuse the LRCLIB agent builder but with a browser User-Agent, as
+    // InnerTube endpoints expect web clients.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_global(Some(Duration::from_secs(10)))
+        .user_agent(INNERTUBE_CLIENT_UA)
+        .build()
+        .into();
+    let url = format!("{YTMUSIC_INNERTUBE_URL}{endpoint}");
+    let mut response = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(payload.to_string())
+        .ok()?;
+    response.body_mut().read_json::<serde_json::Value>().ok()
+}
+
+/// Walk a JSON value recursively, feeding every `text` run string to `f`.
+fn collect_text_runs(value: &serde_json::Value, f: &mut dyn FnMut(&str)) {
+    match value {
+        serde_json::Value::String(_) => {}
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_text_runs(item, f);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.get("text").and_then(|t| t.as_str()).is_some() {
+                // A run object: use its text and do not descend further.
+                if let Some(t) = map.get("text").and_then(|t| t.as_str()) {
+                    f(t);
+                }
+                return;
+            }
+            for (_k, v) in map {
+                collect_text_runs(v, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Full WEB_REMIX lyrics lookup: /next to find the Lyrics tab's MPLYt_
+/// browseId, then /browse to read the description shelf's text runs.
+/// Returns the lyrics as one plain unsynced string, or None when any step
+/// comes back empty. Background thread only (blocking HTTP).
+pub fn fetch_ytmusic_lyrics(video_id: &str) -> Option<String> {
+    // 1. /next: locate the tab titled "Lyrics" and take its browseId
+    //    (starts with MPLYt_).
+    let next = innertube_post("next", "videoId", video_id)?;
+    let tabs = next
+        .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")?
+        .as_array()?;
+    let mut browse_id: Option<String> = None;
+    for tab in tabs {
+        let renderer = tab.get("tabRenderer")?;
+        let title = renderer.get("title").and_then(|t| t.as_str()).unwrap_or("");
+        if title.eq_ignore_ascii_case("Lyrics") {
+            let id = renderer
+                .pointer("/endpoint/browseEndpoint/browseId")
+                .and_then(|b| b.as_str())?;
+            if id.starts_with("MPLYt_") {
+                browse_id = Some(id.to_owned());
+            }
+            break;
+        }
+    }
+    let browse_id = browse_id?;
+
+    // 2. /browse: read the description shelf's text runs.
+    let browse = innertube_post("browse", "browseId", &browse_id)?;
+    let shelf = browse
+        .pointer("/contents/sectionListRenderer/contents/0/musicDescriptionShelfRenderer/description")?;
+    let mut text = String::new();
+    collect_text_runs(shelf, &mut |run: &str| {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(run);
+    });
+    let text = text.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     let mut lines: Vec<LyricLine> = Vec::new();
     for raw in text.lines() {
