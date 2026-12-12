@@ -18,6 +18,9 @@ use crate::sources::{placeholder_sources, Source};
 // ---------------------------------------------------------------------------
 
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0, 0, 0); // #000000
+/// Cap on cached thumbnail TextureHandles; oldest entries are evicted so
+/// egui frees unused texture memory.
+const MAX_THUMBNAIL_TEXTURES: usize = 60;
 const MAIN_BG: Color32 = Color32::from_rgb(18, 18, 18); // #121212
 const CARD_BG: Color32 = Color32::from_rgb(24, 24, 24); // #181818
 const CARD_HOVER: Color32 = Color32::from_rgb(40, 40, 40); // #282828
@@ -229,8 +232,12 @@ pub struct PlayerApp {
     yt_radio_rx: std::sync::mpsc::Receiver<(String, Vec<crate::youtube::OnlineTrack>)>,
     yt_radio_tx: std::sync::mpsc::Sender<(String, Vec<crate::youtube::OnlineTrack>)>,
     /// Thumbnail texture cache keyed by image URL; `None` = load failed or
-    /// still in flight (monogram badge fallback shows).
+    /// still in flight (monogram badge fallback shows). Capped at
+    /// MAX_THUMBNAIL_TEXTURES entries (oldest evicted first) so egui frees
+    /// unused texture memory.
     thumbnail_cache: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// Insertion order of thumbnail_cache keys for eviction.
+    thumbnail_cache_order: Vec<String>,
     /// Incoming loaded thumbnails: (url, rgba bytes, width, height).
     thumbnail_rx: std::sync::mpsc::Receiver<(String, Vec<u8>, u32, u32)>,
     thumbnail_tx: std::sync::mpsc::Sender<(String, Vec<u8>, u32, u32)>,
@@ -415,6 +422,16 @@ pub struct PlayerApp {
     /// Screen rect of the bottom-bar headphone button (for outside-click
     /// dismissal of the device picker).
     output_button_rect: Option<egui::Rect>,
+    /// Bottom-bar "+" add-to-playlist popup open for the current track:
+    /// (playlist key, display title).
+    bar_add_menu_track: Option<(String, String)>,
+    /// Screen rect of the bottom-bar "+" button (popup anchor).
+    bar_add_button_rect: Option<egui::Rect>,
+    /// Frame the bottom-bar add-to-playlist popup was opened on: the click
+    /// that raised it must not dismiss it on the same frame.
+    just_opened_bar_add_menu: bool,
+    /// "Stats for Nerds" diagnostics overlay visible (bottom bar toggle).
+    show_stats_overlay: bool,
     /// Auto-dismissing toast banner: (message, shown-at instant).
     toast: Option<(String, std::time::Instant)>,
     /// Track pending delete confirmation, if any.
@@ -600,6 +617,7 @@ impl Default for PlayerApp {
             yt_radio_rx,
             yt_radio_tx,
             thumbnail_cache: std::collections::HashMap::new(),
+            thumbnail_cache_order: Vec::new(),
             thumbnail_rx,
             thumbnail_tx,
             last_rescan: None,
@@ -661,6 +679,10 @@ impl Default for PlayerApp {
             output_device_menu_open: false,
             output_devices: Vec::new(),
             output_button_rect: None,
+            bar_add_menu_track: None,
+            bar_add_button_rect: None,
+            just_opened_bar_add_menu: false,
+            show_stats_overlay: false,
             toast: None,
             confirm_delete_track: None,
             nav_history: vec![NavState::Page(Page::Home)],
@@ -2434,6 +2456,19 @@ impl PlayerApp {
         let id_for_resolve = video_id.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<crate::youtube::PreparedStream, String> {
+                // Instant path: the full audio is already prewarmed on
+                // disk — open it directly, skipping the ~2s yt-dlp URL
+                // resolve entirely (the resolve exists only to name the
+                // cache file; a complete cache hit needs neither URL nor
+                // network).
+                if let Some(stream) = crate::youtube::open_cached_stream(&id_for_resolve) {
+                    return Ok(crate::youtube::PreparedStream {
+                        decoder: stream.decoder,
+                        abort: stream.abort,
+                        url: String::new(),
+                        user_agent: String::new(),
+                    });
+                }
                 // Instant path: a prefetch already landed a usable URL.
                 if let Some(resolved) = &cached_url {
                     match crate::youtube::open_stream_url_pub(
@@ -2547,13 +2582,17 @@ impl PlayerApp {
                 Ok(stream) => {
                     // URL that actually worked: keep it fresh in the shared
                     // prefetch cache so replays skip resolution entirely.
-                    self.stream_prefetch.refresh(
-                        &video_id,
-                        crate::youtube::ResolvedStream {
-                            url: stream.url.clone(),
-                            user_agent: stream.user_agent.clone(),
-                        },
-                    );
+                    // Cached-file fast-path opens carry an empty URL (no
+                    // resolve ran) — never poison the cache with one.
+                    if !stream.url.is_empty() {
+                        self.stream_prefetch.refresh(
+                            &video_id,
+                            crate::youtube::ResolvedStream {
+                                url: stream.url.clone(),
+                                user_agent: stream.user_agent.clone(),
+                            },
+                        );
+                    }
                     // Stale result (user already moved on): abort the
                     // stream's background download instead of playing it.
                     let plays_now = self
@@ -4407,7 +4446,7 @@ impl PlayerApp {
             return cached.clone();
         }
         // First request: mark in-flight and spawn the loader.
-        self.thumbnail_cache.insert(url.to_owned(), None);
+        self.thumbnail_cache_insert(url.to_owned(), None);
         let tx = self.thumbnail_tx.clone();
         let ctx = ctx.clone();
         let url = url.to_owned();
@@ -4432,6 +4471,23 @@ impl PlayerApp {
             .clone()
             .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id));
         self.thumbnail_texture(&ctx, &url, &track.title)
+    }
+
+    /// Insert into `thumbnail_cache`, evicting the oldest entry when the
+    /// cache exceeds MAX_THUMBNAIL_TEXTURES. Dropping the TextureHandle lets
+    /// egui free the GPU/CPU texture once no view references it.
+    fn thumbnail_cache_insert(&mut self, url: String, handle: Option<egui::TextureHandle>) {
+        if !self.thumbnail_cache.contains_key(&url) {
+            self.thumbnail_cache_order.push(url.clone());
+        }
+        self.thumbnail_cache.insert(url, handle);
+        while self.thumbnail_cache.len() > MAX_THUMBNAIL_TEXTURES {
+            let Some(oldest) = self.thumbnail_cache_order.first().cloned() else {
+                break;
+            };
+            self.thumbnail_cache_order.remove(0);
+            self.thumbnail_cache.remove(&oldest);
+        }
     }
 
     /// Drain loaded thumbnails into the texture cache.
@@ -4522,7 +4578,7 @@ impl PlayerApp {
                 image,
                 egui::TextureOptions::LINEAR,
             );
-            self.thumbnail_cache.insert(url, Some(handle));
+            self.thumbnail_cache_insert(url, Some(handle));
             changed = true;
         }
         if changed {
@@ -5107,6 +5163,8 @@ impl eframe::App for PlayerApp {
             || self.add_tracks_playlist.is_some()
             || self.online_add_menu.is_some()
             || self.add_menu_track.is_some()
+            || self.bar_add_menu_track.is_some()
+            || self.show_stats_overlay
             || self.renaming_playlist.is_some()
             || self.output_device_menu_open;
         if !modal_open {
@@ -5608,6 +5666,8 @@ impl eframe::App for PlayerApp {
         self.draw_track_delete_modal(ctx);
         self.draw_new_playlist_modal(ctx);
         self.draw_online_add_menu(ctx);
+        self.draw_bar_add_menu(ctx);
+        self.draw_stats_overlay(ctx);
         self.draw_add_tracks_modal(ctx);
 
         // Space toggles play/pause. Checked after the panels are drawn so
@@ -7545,11 +7605,12 @@ ui.add_space(8.0);
                             thumb.as_ref(),
                         );
                         let text_x = badge.right() + 14.0;
-                        // The heart occupies the rightmost 40px of the left
-                        // panel (32x32 + 8px gap); the text column is
-                        // capped to the remaining width so it never runs
-                        // under the heart.
-                        let heart_center = Pos2::new(lrect.right() - 36.0, lrect.center().y);
+                        // Heart + add-to-playlist occupy the rightmost
+                        // ~76px of the left panel (two 32x32 hitboxes with
+                        // an 8px gap); the text column is capped to the
+                        // remaining width so it never runs under them.
+                        let add_center = Pos2::new(lrect.right() - 36.0, lrect.center().y);
+                        let heart_center = Pos2::new(add_center.x - 40.0, lrect.center().y);
                         let text_w = (heart_center.x - 16.0 - 8.0 - text_x).max(60.0);
                         let title_w = text_w;
                         let title_galley = ui.painter().layout(
@@ -7620,6 +7681,50 @@ ui.add_space(8.0);
                                 self.save_state();
                             }
                         }
+                        // "+" add-to-playlist: 32x32 hitbox right of the
+                        // heart; opens the playlist picker for the
+                        // currently loaded track.
+                        let add_rect = Rect::from_center_size(add_center, Vec2::splat(32.0));
+                        let add_resp =
+                            ui.interact(add_rect, Id::new("add-playlist-bar"), Sense::click());
+                        if add_resp.hovered() {
+                            ui.painter().add(Shape::circle_filled(
+                                add_center,
+                                16.0,
+                                Color32::from_rgb(58, 58, 58),
+                            ));
+                        }
+                        let plus_color = if add_resp.hovered() { TEXT } else { TEXT_MUTED };
+                        let arm = 6.0;
+                        ui.painter().add(Shape::rect_filled(
+                            Rect::from_center_size(add_center, Vec2::new(arm * 2.0, 1.8)),
+                            egui::CornerRadius::same(1),
+                            plus_color,
+                        ));
+                        ui.painter().add(Shape::rect_filled(
+                            Rect::from_center_size(add_center, Vec2::new(1.8, arm * 2.0)),
+                            egui::CornerRadius::same(1),
+                            plus_color,
+                        ));
+                        if add_resp.clicked() {
+                            // Same (key, title) shape the context-menu
+                            // picker uses; key = stable identity of the
+                            // active track ("yt:<id>" or local stable key).
+                            if let Some(online) = self.online_now_playing.clone() {
+                                self.bar_add_menu_track = Some((
+                                    format!("yt:{}", online.id),
+                                    online.title.clone(),
+                                ));
+                                self.just_opened_bar_add_menu = true;
+                            } else if let Some(id) = self.current_track_id {
+                                if let Some(track) = self.library.track(id) {
+                                    self.bar_add_menu_track =
+                                        Some((track.stable_key(), track.title.clone()));
+                                    self.just_opened_bar_add_menu = true;
+                                }
+                            }
+                        }
+                        self.bar_add_button_rect = Some(add_rect);
                     } else {
                         // Idle placeholder: muted 64x64 rounded square with a
                         // music note, mirroring the active-layout geometry.
@@ -7894,6 +7999,28 @@ ui.add_space(8.0);
                         self.output_device_menu_open = !self.output_device_menu_open;
                     }
                     self.output_button_rect = Some(dev_rect);
+                    // "Stats for Nerds" toggle (16px left of the device
+                    // picker): compact info icon, ACCENT while the overlay
+                    // is open.
+                    let stats_center = Pos2::new(dev_center.x - 35.0, rrect.center().y);
+                    let stats_rect = Rect::from_center_size(stats_center, Vec2::splat(30.0));
+                    let stats_resp =
+                        ui.interact(stats_rect, Id::new("stats-toggle"), Sense::click())
+                            .on_hover_text("Stats for nerds");
+                    ui.painter().text(
+                        stats_center,
+                        Align2::CENTER_CENTER,
+                        "ⓘ",
+                        FontId::proportional(19.0),
+                        if self.show_stats_overlay || stats_resp.hovered() {
+                            if self.show_stats_overlay { ACCENT } else { TEXT }
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                    if stats_resp.clicked() {
+                        self.show_stats_overlay = !self.show_stats_overlay;
+                    }
                     // Volume pill bar matching the seek bar; muted shows empty.
                     let vol_resp = ui.interact(vol_rect, Id::new("volume"), Sense::click_and_drag());
                     let shown_vol = if self.player.muted { 0.0 } else { volume };
@@ -9332,6 +9459,277 @@ impl PlayerApp {
                 }
             });
         ctx.request_repaint();
+    }
+
+    /// Bottom-bar "+" popup: playlist picker for the currently loaded
+    /// track. Dark card anchored just above the "+" button; clicking a
+    /// playlist toggles the track's membership (✓ marks playlists that
+    /// already contain it) using the same push_key/remove_key persistence
+    /// the context-menu picker uses.
+    fn draw_bar_add_menu(&mut self, ctx: &egui::Context) {
+        let Some((key, track_title)) = self.bar_add_menu_track.clone() else {
+            return;
+        };
+        let content_rect = ctx.content_rect();
+        // Full-screen transparent backdrop for outside-press dismissal;
+        // suppressed on the opening frame (the "+" click itself registers
+        // as a press outside the popup rect).
+        let backdrop_closed = egui::Area::new(Id::new("bar-add-backdrop"))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_min_size(content_rect.size());
+                let resp = ui.allocate_rect(content_rect, Sense::click());
+                resp.clicked() && !self.just_opened_bar_add_menu
+            })
+            .inner;
+        if backdrop_closed {
+            self.bar_add_menu_track = None;
+            self.just_opened_bar_add_menu = false;
+            ctx.request_repaint();
+            return;
+        }
+        let screen = content_rect;
+        const MENU_W: f32 = 300.0;
+        let btn_left = self
+            .bar_add_button_rect
+            .map(|r| r.left())
+            .unwrap_or(screen.left() + 200.0);
+        let btn_top = self
+            .bar_add_button_rect
+            .map(|r| r.top())
+            .unwrap_or(screen.bottom() - 60.0);
+        let menu_h = 64.0 + (self.library.playlists.len() as f32 + 1.0) * 28.0;
+        let x = (btn_left.min(screen.right() - MENU_W - 8.0)).max(screen.left() + 4.0);
+        let y = (btn_top - menu_h - 6.0).max(screen.top() + 4.0);
+        egui::Area::new(Id::new("bar-add-menu"))
+            .fixed_pos(Pos2::new(x, y))
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let modal_resp = egui::Frame::new()
+                    .fill(CARD_BG)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .shadow(egui::Shadow {
+                        blur: 24,
+                        offset: [0, 8],
+                        color: Color32::from_black_alpha(160),
+                        ..Default::default()
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(MENU_W - 32.0);
+                        ui.label(
+                            RichText::new("Add to playlist")
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(truncate(&track_title, 36.0))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        if self.library.playlists.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No playlists yet — create one in the sidebar first",
+                                )
+                                .small()
+                                .color(TEXT_FAINT),
+                            );
+                        }
+                        let mut changed = false;
+                        for pl in self.library.playlists.iter_mut() {
+                            let already = pl.contains_key(&key);
+                            let label = if already {
+                                format!("✓  {}", pl.name)
+                            } else {
+                                format!("＋  {}", pl.name)
+                            };
+                            if ui
+                                .button(RichText::new(label).color(if already {
+                                    ACCENT
+                                } else {
+                                    TEXT
+                                }))
+                                .clicked()
+                            {
+                                if already {
+                                    pl.remove_key(&key);
+                                } else {
+                                    pl.push_key(key.clone());
+                                }
+                                changed = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Close").clicked() {
+                            self.bar_add_menu_track = None;
+                            self.just_opened_bar_add_menu = false;
+                        }
+                        if changed {
+                            self.save_state();
+                            self.toast = Some((
+                                format!("Playlist updated for '{}'", truncate(&track_title, 30.0)),
+                                std::time::Instant::now(),
+                            ));
+                            self.bar_add_menu_track = None;
+                            self.just_opened_bar_add_menu = false;
+                        }
+                    });
+                let popup_rect = modal_resp.response.rect;
+                let press_outside = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .map_or(false, |pos| !popup_rect.contains(pos))
+                });
+                let escape = ui.input(|i| i.key_pressed(Key::Escape));
+                if (press_outside && !self.just_opened_bar_add_menu) || escape {
+                    self.bar_add_menu_track = None;
+                    self.just_opened_bar_add_menu = false;
+                } else if self.just_opened_bar_add_menu && !ctx.input(|i| i.pointer.any_pressed())
+                {
+                    self.just_opened_bar_add_menu = false;
+                }
+            });
+        ctx.request_repaint();
+    }
+
+    /// "Stats for Nerds" diagnostics overlay for the active track:
+    /// track/stream id + source, audio format, buffer/lookahead status,
+    /// and the selected output device. Semi-transparent dark window with
+    /// a × close button; zero cost while hidden.
+    fn draw_stats_overlay(&mut self, ctx: &egui::Context) {
+        if !self.show_stats_overlay {
+            return;
+        }
+        // Track identity + playback source.
+        let (track_line, source_label) = if let Some(online) = &self.online_now_playing {
+            let source = if self.stream_buffering {
+                "Resolving / Buffering…"
+            } else if crate::youtube::has_cached_audio(&online.id) {
+                "Disk Cache"
+            } else {
+                "Stream Buffer"
+            };
+            (format!("yt:{}", online.id), source.to_owned())
+        } else if let Some(id) = self.current_track_id {
+            match self.library.track(id) {
+                Some(t) => (t.stable_key(), "Local File".to_owned()),
+                None => ("unknown track".to_owned(), "Local File".to_owned()),
+            }
+        } else {
+            ("—".to_owned(), "Idle".to_owned())
+        };
+        // Audio format from the player's reported decoder stats.
+        let format_line = self
+            .player
+            .active_format
+            .as_ref()
+            .map(|(rate, ch, label)| format!("{rate} Hz · {ch} ch · {label}"))
+            .unwrap_or_else(|| "—".to_owned());
+        // Buffer / lookahead for online streams.
+        let buffered = self.player.stream_buffered_len();
+        let buffer_line = if self.player.streaming && buffered > 0 {
+            match self.player.active_format.as_ref() {
+                _ => format!("{} KB buffered", buffered / 1024),
+            }
+        } else if self.player.streaming {
+            "starting…".to_owned()
+        } else {
+            "n/a (local playback)".to_owned()
+        };
+        // Next-track prefetch status: fresh resolved URL in the shared
+        // prefetch registry, on-disk audio prewarm, or nothing.
+        let next_line = self
+            .next_queue_item_id()
+            .map(|next_id| {
+                if crate::youtube::has_cached_audio(&next_id) {
+                    format!("yt:{next_id} — audio prewarmed")
+                } else if self.stream_prefetch.peek_fresh(&next_id).is_some() {
+                    format!("yt:{next_id} — URL ready")
+                } else if self.audio_prewarming.contains(&next_id) {
+                    format!("yt:{next_id} — prewarming…")
+                } else {
+                    format!("yt:{next_id} — not prefetched")
+                }
+            })
+            .unwrap_or_else(|| "no next track".to_owned());
+        let device_line = self
+            .player
+            .selected_output_device()
+            .cloned()
+            .unwrap_or_else(|| "System Default".to_owned());
+        let mono = FontId::monospace(12.5);
+        let mut open = self.show_stats_overlay;
+        egui::Window::new(RichText::new("Stats for Nerds").strong().color(TEXT))
+            .open(&mut open)
+            .id(Id::new("stats-for-nerds"))
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(216))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .stroke(Stroke::new(1.0_f32, BAR_BORDER))
+                    .shadow(egui::Shadow {
+                        blur: 18,
+                        offset: [0, 6],
+                        color: Color32::from_black_alpha(140),
+                        ..Default::default()
+                    }),
+            )
+            .show(ctx, |ui| {
+                let row = |ui: &mut egui::Ui, label: &str, value: &str| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{label}:"))
+                                .font(FontId::monospace(12.5))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(RichText::new(value).font(mono.clone()).color(TEXT));
+                    });
+                };
+                row(ui, "Track ID", &track_line);
+                row(ui, "Source", &source_label);
+                row(ui, "Audio", &format_line);
+                row(ui, "Buffer", &buffer_line);
+                row(ui, "Next", &next_line);
+                row(ui, "Device", &device_line);
+            });
+        if !open {
+            self.show_stats_overlay = false;
+        }
+    }
+
+    /// Video id (yt:…) of the track the queue will play next, mirroring
+    /// spawn_next_stream_prefetch's ordering, for the stats overlay.
+    fn next_queue_item_id(&self) -> Option<String> {
+        let next_item: Option<QueueItem> = if self.playback_queue.is_empty() {
+            None
+        } else {
+            let current = self.queue_index.unwrap_or(0);
+            let len = self.playback_queue.len();
+            if self.repeat_mode == RepeatMode::One {
+                None
+            } else if current + 1 < len {
+                self.playback_queue.get(current + 1).cloned()
+            } else if self.repeat_mode == RepeatMode::All {
+                self.playback_queue.first().cloned()
+            } else {
+                None
+            }
+        };
+        match next_item {
+            Some(QueueItem::Online(t)) => Some(t.id),
+            _ => None,
+        }
     }
 
     fn liked_page(&mut self, ui: &mut Ui) {

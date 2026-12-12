@@ -1105,6 +1105,37 @@ pub fn open_stream_url_pub(
     open_stream_url(video_id, url, ua)
 }
 
+/// Open a fully prewarmed on-disk audio file directly, skipping yt-dlp
+/// entirely: the URL resolve exists only to learn the cache file's
+/// extension (m4a vs webm), so for a complete cache hit the player can
+/// start in milliseconds instead of waiting ~2s for a resolve that is
+/// discarded anyway. Returns `None` when the video isn't fully cached.
+/// The returned URL/User-Agent are the cache file's path/empty (used only
+/// for PreparedStream bookkeeping).
+pub fn open_cached_stream(video_id: &str) -> Option<OpenedStream> {
+    // Both cache extensions are probed; m4a is the common case.
+    for ext in ["m4a", "webm"] {
+        let path = stream_cache_dir().join(format!("{video_id}.{ext}"));
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 {
+            continue;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let buffer = std::sync::Arc::new(crate::audio::StreamBuffer::new());
+        buffer.push(bytes);
+        buffer.finish();
+        let total = buffer.final_len().unwrap_or(0) as u64;
+        let decoder = decoder_over(buffer.clone(), Some(total)).ok()?;
+        return Some(OpenedStream {
+            decoder,
+            abort: crate::audio::StreamAbortHandle::new(buffer),
+        });
+    }
+    None
+}
+
 /// User-Agent for direct googlevideo fetches: a full Chrome UA matching
 /// yt-dlp's web extractor — the CDN validates the UA family against the
 /// client that signed the URL, and a bare UA can draw 403s. Public so
@@ -1664,7 +1695,8 @@ const FORMAT_BESTAUDIO: &str = "bestaudio/best";
 /// Locate the bundled Deno runtime (`deno.exe`): next to the running
 /// executable first, then the current working directory. yt-dlp uses it via
 /// `--js-runtimes` to solve YouTube's JavaScript challenges without a
-/// browser (Deno replaces the old QuickJS helper). None = not bundled.
+/// browser. Fallback when no `qjs.exe` is bundled — see
+/// `js_runtime_args`. None = not bundled.
 pub fn find_deno_runtime() -> Option<std::path::PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1687,14 +1719,62 @@ pub fn find_deno_runtime() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Locate the bundled QuickJS runtime (`qjs.exe`): next to the running
+/// executable first, then the current working directory. QuickJS cold-starts
+/// dramatically faster than Deno (a few ms vs ~1s+ process spin-up), which
+/// matters because every stream-URL resolve spawns a fresh JS challenge
+/// process. Requires QuickJS-NG >= 0.12.0 (older builds solve challenges
+/// in minutes); the bundled build is checked at startup by callers.
+pub fn find_quickjs_runtime() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("qjs.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for candidate in [
+        std::path::PathBuf::from("qjs.exe"),
+        std::path::PathBuf::from("dist/Sonora/qjs.exe"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("qjs.exe"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/Sonora/qjs.exe"),
+    ] {
+        if candidate.is_file() {
+            return Some(resolve_absolute(candidate));
+        }
+    }
+    None
+}
+
+/// The `--js-runtimes` flag pair for the fastest available bundled runtime:
+/// QuickJS (`qjs.exe`) when present, else Deno (`deno.exe`). yt-dlp itself
+/// prefers deno over quickjs when both are installed globally, so selecting
+/// quickjs requires `--no-js-runtimes` first (which disables the automatic
+/// PATH search) followed by an explicit `quickjs:<path>` entry.
+fn js_runtime_args() -> Vec<String> {
+    if let Some(qjs) = find_quickjs_runtime() {
+        return vec![
+            "--no-js-runtimes".to_owned(),
+            "--js-runtimes".to_owned(),
+            format!("quickjs:{}", qjs.display()),
+        ];
+    }
+    if let Some(deno) = find_deno_runtime() {
+        return vec![
+            "--js-runtimes".to_owned(),
+            format!("deno:{}", deno.display()),
+        ];
+    }
+    Vec::new()
+}
+
 /// Common yt-dlp argument prefix applied to EVERY invocation: force IPv4
-/// (`-4`), and the bundled Deno runtime when available.
+/// (`-4`), and the fastest bundled JS runtime (QuickJS preferred, Deno
+/// fallback) when available.
 fn common_ytdlp_args() -> Vec<String> {
     let mut args = vec!["-4".to_owned()];
-    if let Some(deno) = find_deno_runtime() {
-        args.push("--js-runtimes".to_owned());
-        args.push(format!("deno:{}", deno.display()));
-    }
+    args.extend(js_runtime_args());
     args
 }
 
@@ -2060,10 +2140,7 @@ fn resolve_stream_url_ex(
                           extractor_args: Option<&str>|
      -> Vec<String> {
         let mut args = vec!["-4".to_owned()];
-        if let Some(deno) = find_deno_runtime() {
-            args.push("--js-runtimes".to_owned());
-            args.push(format!("deno:{}", deno.display()));
-        }
+        args.extend(js_runtime_args());
         if let Some(args_str) = extractor_args {
             args.push("--extractor-args".to_owned());
             args.push(args_str.to_owned());
@@ -2073,6 +2150,7 @@ fn resolve_stream_url_ex(
             fmt.to_owned(),
             "--no-playlist".to_owned(),
             "--no-warnings".to_owned(),
+            "--no-progress".to_owned(),
             "--quiet".to_owned(),
             "--print".to_owned(),
             "%(http_headers.User-Agent)s\t%(url)s".to_owned(),

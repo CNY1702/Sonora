@@ -142,6 +142,11 @@ impl StreamBuffer {
         }
     }
 
+    /// Bytes currently buffered (received so far), for stats display.
+    pub fn buffered_len(&self) -> usize {
+        self.state.lock().unwrap().data.len()
+    }
+
     /// Snapshot of everything received so far (used to persist a completed
     /// stream into the on-disk cache).
     pub fn snapshot(&self) -> Vec<u8> {
@@ -277,6 +282,11 @@ impl StreamAbortHandle {
     pub fn is_finished(&self) -> bool {
         self.buffer.is_finished()
     }
+
+    /// Bytes currently buffered, for stats display.
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.buffered_len()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -337,6 +347,9 @@ pub struct AudioPlayer {
     pub streaming: bool,
     /// Abort handle for the active progressive online stream.
     stream_abort: Option<StreamAbortHandle>,
+    /// Reported audio format of the active track (sample rate Hz,
+    /// channel count, container/codec label) for the stats overlay.
+    pub active_format: Option<(u32, u16, String)>,
     last_tick: Option<Instant>,
     /// Currently selected output device name; `None` = OS default.
     selected_output: Option<String>,
@@ -384,6 +397,7 @@ impl AudioPlayer {
             current_path: None,
             streaming: false,
             stream_abort: None,
+            active_format: None,
             last_tick: None,
             selected_output: None,
             pending_online_resume: None,
@@ -603,7 +617,40 @@ impl AudioPlayer {
                         return false;
                     }
                 };
-                match Decoder::new(file) {
+                // Streamed through a small buffer instead of slurping the
+                // whole file into RAM. Hints let symphonia skip format
+                // probing and pick the right demuxer directly; fall back
+                // to plain probing if hinted decoding fails.
+                let reader = std::io::BufReader::new(file);
+                let byte_len = reader
+                    .get_ref()
+                    .metadata()
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let hint = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                let decoded = match hint {
+                    Some(ext) => match rodio::Decoder::builder()
+                        .with_data(reader)
+                        .with_byte_len(byte_len)
+                        .with_seekable(true)
+                        .with_hint(&ext)
+                        .build()
+                    {
+                        Ok(d) => Ok(d),
+                        Err(_) => match std::fs::File::open(path) {
+                            Ok(retry) => Decoder::new(std::io::BufReader::new(retry)),
+                            Err(err) => {
+                                eprintln!("audio: cannot reopen {}: {err}", path.display());
+                                Err(rodio::decoder::DecoderError::IoError(err.to_string()))
+                            }
+                        },
+                    },
+                    None => Decoder::new(reader),
+                };
+                match decoded {
                     Ok(d) => Some(d),
                     Err(err) => {
                         eprintln!("audio: cannot decode {}: {err}", path.display());
@@ -615,6 +662,17 @@ impl AudioPlayer {
         };
         if let Some(decoder) = live_decoder {
             self.abort_current_stream();
+            // Reported audio format for the stats overlay: the container
+            // label comes from the file extension (rodio doesn't expose
+            // the concrete codec name).
+            self.active_format = Some((
+                decoder.sample_rate().get(),
+                decoder.channels().get(),
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("audio")
+                    .to_ascii_lowercase(),
+            ));
             if let Some(player) = self.live_player() {
                 player.stop();
                 // Startup session restore: a rodio sink starts playing the
@@ -691,6 +749,13 @@ impl AudioPlayer {
         match &self.backend {
             Backend::Live { player, .. } => {
                 let reported = decoder.total_duration().unwrap_or(Duration::ZERO);
+                // Reported audio format for the stats overlay: streams are
+                // m4a (YouTube bestaudio) or webm/opus containers.
+                self.active_format = Some((
+                    decoder.sample_rate().get(),
+                    decoder.channels().get(),
+                    "m4a/webm (YouTube stream)".to_owned(),
+                ));
                 player.stop();
                 // Startup session restore: pause AND mute BEFORE the append
                 // so the stream's first decoded samples stay silent until
@@ -745,11 +810,20 @@ impl AudioPlayer {
         }
     }
 
-    /// True once the active online stream's buffer has received every byte
+    /// True once the active online stream's buffer received every byte
     /// (or was aborted) — used by `tick()` so a truncated/short stream whose
     /// sink emptied early still ends instead of hanging forever.
     fn stream_finished(&self) -> bool {
         self.stream_abort.as_ref().is_some_and(|a| a.is_finished())
+    }
+
+    /// Bytes currently buffered in the active online stream (0 when not
+    /// streaming), for the stats overlay.
+    pub fn stream_buffered_len(&self) -> usize {
+        self.stream_abort
+            .as_ref()
+            .map(|a| a.buffered_len())
+            .unwrap_or(0)
     }
 
     /// Prepare the player for a newly selected online track while its
@@ -850,6 +924,7 @@ impl AudioPlayer {
         self.transport = Transport::Stopped;
         self.sim_position = Duration::ZERO;
         self.last_tick = None;
+        self.active_format = None;
     }
 
     fn effective_volume(&self) -> f32 {
