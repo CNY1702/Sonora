@@ -243,6 +243,18 @@ pub struct PlayerApp {
     thumbnail_tx: std::sync::mpsc::Sender<(String, Vec<u8>, u32, u32)>,
     /// Wall-clock time of the last periodic folder rescan.
     last_rescan: Option<std::time::Instant>,
+    /// Incoming completed folder scans: (folder, scanned tracks). The scan
+    /// runs on a background thread — walking a big library + reading every
+    /// file's tags blocks for seconds, which froze the UI ("Not Responding")
+    /// while the Add-Tracks modal was open.
+    scan_rx: std::sync::mpsc::Receiver<(std::path::PathBuf, Vec<Track>)>,
+    scan_tx: std::sync::mpsc::Sender<(std::path::PathBuf, Vec<Track>)>,
+    /// Folders with a scan currently running on a background thread (dedup:
+    /// a new rescan request for the same folder is skipped until it lands).
+    scans_in_flight: std::collections::HashSet<std::path::PathBuf>,
+    /// True while a modal-triggered online search is in flight (drives the
+    /// "Searching online..." status + disabled Search Online pill).
+    modal_yt_searching: bool,
     /// Which source rows are expanded in the Sources view.
     expanded_sources: std::collections::HashSet<usize>,
     /// Playlist pending delete confirmation, if any.
@@ -571,6 +583,7 @@ impl Default for PlayerApp {
         let (yt_download_tx, yt_download_rx) = std::sync::mpsc::channel();
         let (yt_radio_tx, yt_radio_rx) = std::sync::mpsc::channel();
         let (thumbnail_tx, thumbnail_rx) = std::sync::mpsc::channel();
+        let (scan_tx, scan_rx) = std::sync::mpsc::channel();
         let (yt_meta_tx, yt_meta_rx) = std::sync::mpsc::channel();
         let (prewarm_tx, prewarm_rx) = std::sync::mpsc::channel();
         let (monitor_tx, monitor_rx) = std::sync::mpsc::channel::<()>();
@@ -633,6 +646,10 @@ impl Default for PlayerApp {
             thumbnail_rx,
             thumbnail_tx,
             last_rescan: None,
+            scan_rx,
+            scan_tx,
+            scans_in_flight: std::collections::HashSet::new(),
+            modal_yt_searching: false,
             expanded_sources: std::collections::HashSet::new(),
             confirm_delete_playlist: None,
             add_tracks_playlist: None,
@@ -2105,6 +2122,7 @@ impl PlayerApp {
             self.online_results_for = cache_key;
             self.online_error = None;
             self.yt_search_in_flight = false;
+            self.modal_yt_searching = false;
             // Cached results arrive too: keep the top match's URL warm.
             for track in pages[0].iter().take(1) {
                 self.spawn_stream_url_prefetch(track.id.clone());
@@ -2118,6 +2136,10 @@ impl PlayerApp {
         let tx = self.yt_search_tx.clone();
         let q = query.clone();
         self.yt_search_in_flight = true;
+        // Modal-scoped loading flag: the Add-Tracks picker reads this to
+        // show "Searching online..." and block duplicate pill clicks while
+        // the shared background search runs.
+        self.modal_yt_searching = self.add_tracks_playlist.is_some();
         // Generation stamp: poll_yt_search drops any result whose
         // generation is older than the current one, so a slow response
         // from an earlier keystroke can never clobber newer results.
@@ -2180,7 +2202,11 @@ impl PlayerApp {
                     for track in tracks.iter().take(1) {
                         self.spawn_stream_url_prefetch(track.id.clone());
                     }
-                    if q != query {
+                    // Case-insensitive compare: the worker echoes back the
+                    // query as typed ("Bee Gees"), the live query is
+                    // normalized ("bee gees") — a raw compare dropped every
+                    // capitalized modal query's result.
+                    if q.trim().to_lowercase() != query {
                         continue;
                     }
                     // Fresh search: replace the whole pagination set.
@@ -2191,7 +2217,7 @@ impl PlayerApp {
                     self.online_error = None;
                 }
                 Err(err) => {
-                    if q != query {
+                    if q.trim().to_lowercase() != query {
                         continue;
                     }
                     self.search_pages.clear();
@@ -2205,6 +2231,7 @@ impl PlayerApp {
         }
         if completed {
             self.yt_search_in_flight = false;
+            self.modal_yt_searching = false;
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
             }
@@ -2931,43 +2958,67 @@ impl PlayerApp {
     /// Add or rescan a folder source. Existing paths are rescanned in-place
     /// (no duplicate rows); new folders get a fresh source id.
     fn add_or_rescan_folder(&mut self, folder: std::path::PathBuf) {
+        // New source (first registration): append a placeholder immediately
+        // so Sources/Tracks show it on this frame; its scan lands via
+        // poll_folder_scans and fills the tracks in.
         let existing = self
             .sources
             .iter()
             .position(|s| s.folder.as_deref() == Some(folder.as_path()));
-        let scan = crate::sources::scan_folder(&folder);
-        let count = scan.len() as u32;
-        match existing {
-            Some(idx) => {
+        if existing.is_none() {
+            let source_id = self.next_source_id();
+            let folder_name = folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Music")
+                .to_owned();
+            self.sources.push(Source {
+                id: source_id,
+                name: folder_name,
+                kind: crate::sources::SourceKind::LocalFolder,
+                path: folder.display().to_string(),
+                folder: Some(folder.clone()),
+                track_count: 0,
+            });
+            self.save_state();
+        }
+        // Dispatch the actual directory walk + tag read on a background
+        // thread: a large library takes many seconds to scan, and running
+        // it inline froze the whole window (Not Responding) — most visibly
+        // while the Add-Tracks modal was open.
+        if self.scans_in_flight.contains(&folder) {
+            return;
+        }
+        self.scans_in_flight.insert(folder.clone());
+        let tx = self.scan_tx.clone();
+        std::thread::spawn(move || {
+            let scan = crate::sources::scan_folder(&folder);
+            let _ = tx.send((folder, scan));
+        });
+    }
+
+    /// Drain completed background folder scans: register new sources or
+    /// replace existing ones with the fresh scan, then refresh the per-
+    /// source track counts. Results apply on the frame the thread finishes.
+    fn poll_folder_scans(&mut self) {
+        let mut landed = false;
+        while let Ok((folder, scan)) = self.scan_rx.try_recv() {
+            self.scans_in_flight.remove(&folder);
+            landed = true;
+            let count = scan.len() as u32;
+            if let Some(idx) = self
+                .sources
+                .iter()
+                .position(|s| s.folder.as_deref() == Some(folder.as_path()))
+            {
                 let source_id = self.sources[idx].id;
                 self.library.replace_source_tracks(source_id, scan);
                 self.sources[idx].track_count = count;
             }
-            None => {
-                // Source ids are stable indices; the demo source is 0 and
-                // user folders take successive slot numbers.
-                let source_id = self.next_source_id();
-                let folder_name = folder
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Music")
-                    .to_owned();
-                let mut scan = scan;
-                // Deterministic path-hashed ids survive rescans.
-                for track in scan.iter_mut() {
-                    track.id = Track::stable_id(track.path.as_deref(), &track.title);
-                    track.source_id = source_id;
-                }
-                self.library.extend_tracks(scan);
-                self.sources.push(Source {
-                    id: source_id,
-                    name: folder_name,
-                    kind: crate::sources::SourceKind::LocalFolder,
-                    path: folder.display().to_string(),
-                    folder: Some(folder),
-                    track_count: count,
-                });
-                self.save_state();
+        }
+        if landed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
             }
         }
     }
@@ -5481,6 +5532,8 @@ impl eframe::App for PlayerApp {
         self.poll_yt_radio();
         // Pick up completed next-page continuation fetches.
         self.poll_search_page();
+        // Pick up completed background folder scans (non-blocking rescans).
+        self.poll_folder_scans();
         // Pick up loaded thumbnails.
         self.poll_thumbnails(ctx);
 
@@ -6872,97 +6925,93 @@ ui.add_space(8.0);
             })
             .cloned()
             .collect();
-        egui::Area::new(Id::new("add-tracks-modal"))
+        // Screen rect + fixed modal size: neither width NOR height of the
+        // card ever depends on its content. Auto-sizing the card to its
+        // rows made every local-filter keystroke change the outer
+        // container size, which re-centered the anchored container and
+        // re-tessellated the whole panel each frame.
+        let screen_rect = ctx.content_rect();
+        let modal_size = egui::vec2(
+            760.0_f32.min(screen_rect.width() - 64.0).max(320.0),
+            640.0_f32.min(screen_rect.height() - 80.0).max(240.0),
+        );
+        // Dimmed backdrop on a NON-INTERACTABLE Area behind the window: no
+        // clickable backdrop widget (one fought the search TextEdit for
+        // focus each frame and froze the UI). Outside clicks still close
+        // the picker via a plain input check against the window's rect.
+        egui::Area::new(Id::new("add-tracks-modal-backdrop"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .order(egui::Order::Foreground)
-            .interactable(true)
+            .order(egui::Order::Background)
+            .interactable(false)
             .show(ctx, |ui| {
-                // HARD FIXED modal rect: neither width NOR height ever
-                // depends on the content. Auto-sizing the card to its rows
-                // made every local-filter keystroke change the outer
-                // container size, which re-centered the anchored Area and
-                // re-tessellated the whole panel each frame. A static rect
-                // means adding/removing rows can never resize the card.
-                let screen_rect = ui.ctx().content_rect();
-                let modal_size = egui::vec2(
-                    760.0_f32.min(screen_rect.width() - 64.0).max(320.0),
-                    640.0_f32.min(screen_rect.height() - 80.0).max(240.0),
-                );
-                let modal_rect =
-                    egui::Rect::from_center_size(screen_rect.center(), modal_size);
-                // Dimmed background painted directly (NO interactive
-                // backdrop widget): a separate Sense::click() full-screen
-                // Area fought the search TextEdit for focus each frame and
-                // froze the UI. A primary click anywhere outside the modal
-                // rect still closes the picker via a plain input check.
                 ui.painter().rect_filled(
                     screen_rect,
                     0.0,
                     egui::Color32::from_black_alpha(150),
                 );
-                let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
-                let click_pos = ui.input(|i| i.pointer.interact_pos());
-                let just_opened =
-                    self.add_tracks_opened_frame == Some(self.frame_counter);
-                let clicked_outside = primary_clicked
-                    && !just_opened
-                    && click_pos
-                        .map(|pos| !modal_rect.contains(pos))
-                        .unwrap_or(false);
-                if clicked_outside {
-                    self.add_tracks_playlist = None;
-                    self.add_tracks_opened_frame = None;
-                    self.add_tracks_search.clear();
-                    self.add_tracks_last_search_input_at = None;
-                    self.add_tracks_last_auto_searched_query.clear();
-                    self.add_tracks_last_seen_text.clear();
-                    return;
-                }
-                // Esc key dismissal.
-                let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if esc_pressed {
-                    self.add_tracks_playlist = None;
-                    self.add_tracks_opened_frame = None;
-                    self.add_tracks_search.clear();
-                    self.add_tracks_last_search_input_at = None;
-                    self.add_tracks_last_auto_searched_query.clear();
-                    self.add_tracks_last_seen_text.clear();
-                    return;
-                }
-                // Paint the dark rounded card EXACTLY at modal_rect (never
-                // at the Area's drifting cursor), then let a real Frame with
-                // a 24px inner margin on ALL FOUR SIDES provide the padding:
-                // the child Ui's max_rect automatically starts at
-                // modal_rect.min + (24,24) and ends at
-                // modal_rect.max - (24,24) — no hardcoded left/top coords.
-                ui.painter().rect_filled(modal_rect, 10.0, CARD_BG);
-                ui.painter().rect_stroke(
-                    modal_rect,
-                    10.0,
-                    egui::Stroke::new(1.0_f32, Color32::from_black_alpha(90)),
-                    egui::StrokeKind::Outside,
-                );
-                let frame = egui::Frame::new()
-                    .inner_margin(egui::Margin::same(24))
-                    .corner_radius(10.0)
-                    .shadow(egui::Shadow {
-                        blur: 24,
-                        offset: [0, 8],
-                        color: Color32::from_black_alpha(160),
-                        ..Default::default()
-                    });
-                frame.show(ui, |ui| {
-                    // Reserve exactly the card rect so the padded frame's
-                    // content area is modal_rect.shrink(24) every frame.
-                    ui.allocate_rect(modal_rect, egui::Sense::hover());
-                    ui.scope_builder(
-                        egui::UiBuilder::new().max_rect(modal_rect.shrink(24.0)),
-                        |ui| {
-                            ui.set_clip_rect(modal_rect.shrink(24.0));
-                            // Padded content rect (card minus 24px margin
+            });
+        let modal_rect =
+            egui::Rect::from_center_size(screen_rect.center(), modal_size);
+        let primary_clicked = ctx.input(|i| i.pointer.primary_clicked());
+        let click_pos = ctx.input(|i| i.pointer.interact_pos());
+        let just_opened =
+            self.add_tracks_opened_frame == Some(self.frame_counter);
+        let clicked_outside = primary_clicked
+            && !just_opened
+            && click_pos
+                .map(|pos| !modal_rect.contains(pos))
+                .unwrap_or(false);
+        if clicked_outside {
+            self.add_tracks_playlist = None;
+            self.add_tracks_opened_frame = None;
+            self.add_tracks_search.clear();
+            self.add_tracks_last_search_input_at = None;
+            self.add_tracks_last_auto_searched_query.clear();
+            self.add_tracks_last_seen_text.clear();
+            // Closing the picker also drops its loading state (the
+            // background result is dropped as stale by the
+            // generation/query check in poll_yt_search).
+            self.modal_yt_searching = false;
+            return;
+        }
+        // Esc key dismissal.
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc_pressed {
+            self.add_tracks_playlist = None;
+            self.add_tracks_opened_frame = None;
+            self.add_tracks_search.clear();
+            self.add_tracks_last_search_input_at = None;
+            self.add_tracks_last_auto_searched_query.clear();
+            self.add_tracks_last_seen_text.clear();
+            self.modal_yt_searching = false;
+            return;
+        }
+        // Standard fixed-size egui::Window (no title bar): the Window
+        // container handles layout/clip/focus natively, replacing the
+        // previous custom Area + allocate_rect + scope_builder wrapper.
+        let frame = egui::Frame::new()
+            .fill(CARD_BG)
+            .inner_margin(egui::Margin::same(24))
+            .corner_radius(10.0)
+            .shadow(egui::Shadow {
+                blur: 24,
+                offset: [0, 8],
+                color: Color32::from_black_alpha(160),
+                ..Default::default()
+            });
+        egui::Window::new("add-tracks-modal")
+            .id(Id::new("add-tracks-modal"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(modal_size)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(frame)
+            .show(ctx, |ui| {
+                            // Content rect (window minus the 24px margin
                             // on all four sides) — the width source for
                             // the TextEdit and result rows below.
-                            let inner_rect = modal_rect.shrink(24.0);
+                            let inner_rect = ui.max_rect();
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
@@ -6998,6 +7047,7 @@ ui.add_space(8.0);
                                             self.add_tracks_last_auto_searched_query.clear();
                                             self.add_tracks_last_seen_text.clear();
                                             self.add_tracks_page = 0;
+                                            self.modal_yt_searching = false;
                                         }
                                     },
                                 );
@@ -7011,7 +7061,12 @@ ui.add_space(8.0);
                     // Online search still uses the shared
                     // dispatch_online_search pipeline + results buffer.
                     let online_query = self.add_tracks_search.trim().to_owned();
-                    let can_search = !online_query.is_empty() && self.ytdlp.is_some();
+                    // The pill is disabled while THIS query's search is
+                    // already running in the background (modal_yt_searching):
+                    // a second click can't start a duplicate yt-dlp run.
+                    let can_search = !online_query.is_empty()
+                        && self.ytdlp.is_some()
+                        && !self.modal_yt_searching;
                     let mut search_now = false;
                     // Editor width sized from the REMAINING space in
                     // inner_rect next to the Search Online pill (118px) and
@@ -7025,9 +7080,8 @@ ui.add_space(8.0);
                     let search = egui::TextEdit::singleline(&mut self.add_tracks_search)
                         .hint_text("Search local or online tracks...")
                         .desired_width(search_width.max(120.0));
-                    let enter_pressed = ui.input(|i| {
-                        i.key_pressed(egui::Key::Enter) && !ime_active(ctx)
-                    });
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !ime_active(ctx);
                     let mut search_focused = false;
                     let mut search_lost_focus = false;
                     ui.horizontal(|ui| {
@@ -7083,6 +7137,11 @@ ui.add_space(8.0);
                         && can_search
                     {
                         self.last_dispatched_query.clear();
+                        // Stamp the modal debounce key so the auto-search
+                        // branch (450ms later) doesn't immediately re-dispatch
+                        // the exact query Enter / the pill just sent.
+                        self.add_tracks_last_auto_searched_query =
+                            online_query.clone();
                         self.dispatch_online_search(online_query.clone());
                     }
                     // --- Debounced AUTOMATIC online search (modal-local) ---
@@ -7133,20 +7192,11 @@ ui.add_space(8.0);
                     ui.add_space(10.0);
                     egui::ScrollArea::vertical()
                         .id_salt("add_tracks_modal_scroll")
-                        // Fill exactly the remaining vertical space inside
-                        // the fixed card (180px floor): the scroll extent
-                        // absorbs any row-count change, so the outer
-                        // container can never resize with the content and
-                        // ALL results scroll cleanly above the bottom edge.
-                        .max_height(
-                            // Stop the viewport above the pagination
-                            // footer (36px) + the 24px bottom padding so
-                            // the last row never clips against the
-                            // rounded border or the footer bar.
-                            ((inner_rect.bottom() - 24.0 - 36.0)
-                                - ui.cursor().top())
-                            .max(180.0),
-                        )
+                        // FIXED viewport height derived from the window's
+                        // fixed size (never from ui.cursor().top(), whose
+                        // feedback loop could re-tessellate the container
+                        // every frame).
+                        .max_height((modal_size.y - 170.0).max(180.0))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             // Rows use the FIXED modal width, never an
@@ -7172,8 +7222,14 @@ ui.add_space(8.0);
                                     ..((modal_page + 1) * MODAL_PAGE_SIZE)
                                         .min(online_all.len())]
                                 .to_vec();
-                            let online_in_flight = self.yt_search_in_flight
-                                && self.online_results_for == online_query.to_lowercase();
+                            // "Searching online..." while the modal's own
+                            // query is running in the background
+                            // (modal_yt_searching is set by
+                            // dispatch_online_search when the picker raised
+                            // it, and cleared by poll_yt_search on
+                            // completion — stale results for an older query
+                            // are dropped by the generation stamp).
+                            let online_in_flight = self.modal_yt_searching;
                             if online_query.is_empty() {
                                 ui.add_space(24.0);
                                 ui.label(
@@ -7524,11 +7580,15 @@ ui.add_space(8.0);
                                     }
                                 });
                             }
-                        });
-                        }); // allocate_new_ui (fixed inner rect)
-                }); // frame.show
-            }); // Area
-        ctx.request_repaint();
+                        }); // ScrollArea
+        }); // Window
+        // Wake only while a search is in flight so the "Searching online..."
+        // status updates and the result lands promptly; idle modal frames
+        // rely on input events (and the debounce's request_repaint_after),
+        // never on an unconditional repaint loop.
+        if self.modal_yt_searching {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
     }
 
     fn draw_lyrics_panel(&mut self, ctx: &egui::Context) {
@@ -7780,10 +7840,18 @@ ui.add_space(8.0);
         // "Loading stream..." while the active online track resolves its URL
         // or downloads audio — covers both phases of the new pipeline.
         let online_buffering = self.stream_buffering;
-        let is_fav = self
-            .current_track_id
-            .map(|id| self.favorites.contains(&id))
-            .unwrap_or(false);
+        // Heart state — EXACTLY the same canonical keys the Liked Songs
+        // page checks: an online (streamed/cached YouTube) track is liked
+        // by its video id in `online_liked`; a local track by its library
+        // id in `favorites`. Checking only `favorites` here left the bar's
+        // heart outlined for liked online tracks (e.g. `拾柒号`).
+        let is_fav = if let Some(online) = &self.online_now_playing {
+            self.online_liked.contains(&online.id)
+        } else {
+            self.current_track_id
+                .map(|id| self.favorites.contains(&id))
+                .unwrap_or(false)
+        };
         let playing = self.player.transport == Transport::Playing;
         let pos_fraction = self.player.position_fraction();
         let volume = self.player.volume;
@@ -7888,28 +7956,18 @@ ui.add_space(8.0);
                             if is_fav { ACCENT } else { TEXT_MUTED },
                         );
                         if heart_resp.clicked() {
+                            // Same unified toggle helper the Liked Songs
+                            // rows / context menu use: online tracks by
+                            // video id (remembering metadata so Liked
+                            // Songs can re-stream), local tracks by id.
                             if let Some(online) = self.online_now_playing.clone() {
-                                // Online (streamed) track: toggle like by
-                                // video id, remembering the track so Liked
-                                // Songs can re-stream it later.
-                                if self.online_liked.contains(&online.id) {
-                                    self.online_liked.remove(&online.id);
-                                } else {
-                                    self.online_tracks.insert(
-                                        format!("yt:{}", online.id),
-                                        online.clone(),
-                                    );
-                                    self.online_liked.insert(online.id.clone());
-                                }
-                                self.save_state();
+                                self.toggle_like_track(
+                                    None,
+                                    Some(online.id.clone()),
+                                    Some(&online),
+                                );
                             } else if let Some(id) = self.current_track_id {
-                                // Local library track: toggle by id.
-                                if self.favorites.contains(&id) {
-                                    self.favorites.remove(&id);
-                                } else {
-                                    self.favorites.insert(id);
-                                }
-                                self.save_state();
+                                self.toggle_like_track(Some(id), None, None);
                             }
                         }
                         // "+" add-to-playlist: 32x32 hitbox right of the
