@@ -200,6 +200,12 @@ pub struct PlayerApp {
     /// header, "Go to Artist", like-toggle, and Save Offline all resolve
     /// against THIS track — never against the active/playing index.
     context_menu_track: Option<(Option<Track>, Option<crate::youtube::OnlineTrack>)>,
+    /// EXACT playlist membership key (`stable_key()` or `"yt:<id>"`) of the
+    /// right-clicked row, frozen at the moment of the secondary click when
+    /// the menu target is a playlist. Removal resolves against this key —
+    /// never against a selection snapshot whose indices can drift between
+    /// the click and the menu item being pressed.
+    context_menu_playlist_key: Option<String>,
     /// Screen position the menu was opened at (frozen on right-click).
     context_menu_pos: Option<egui::Pos2>,
     /// Most recent secondary-click position this frame (raise sites read it).
@@ -530,6 +536,11 @@ pub struct PlayerApp {
     /// (position in seconds, was_playing). Set by device switching and
     /// reopen-resume so the song continues exactly where it left off.
     pending_stream_seek: Option<(f64, bool)>,
+    /// A restored session's stream was PARKED (metadata duration + saved
+    /// position preset, no decoder yet): the first Play must re-dispatch
+    /// the stream instead of the transport-guarded play() no-op. Armed by
+    /// restore_playback_state, consumed once the re-dispatch is issued.
+    pending_parked_restart: bool,
     /// True while a restored session is waiting for its ~30ms post-seek
     /// settle before `play()` is applied (auto-resume only; avoids the
     /// startup pop by parking the decoder first).
@@ -639,6 +650,7 @@ impl Default for PlayerApp {
             ctrl_held: false,
             open_track_context_menu: None,
             context_menu_track: None,
+            context_menu_playlist_key: None,
             context_menu_pos: None,
             last_secondary_click_pos: None,
             context_menu_open: false,
@@ -748,6 +760,7 @@ impl Default for PlayerApp {
             seek_bar_dragging: false,
             seek_drag_fraction: None,
             pending_stream_seek: None,
+            pending_parked_restart: false,
             pending_resume_play: false,
             pending_resume_at: None,
             just_opened_add_modal: false,
@@ -809,6 +822,12 @@ impl PlayerApp {
             .name("sonora-minimized-monitor".into())
             .spawn(move || {
                 let mut empty_ticks = 0u32;
+                // Same "playback actually started" latch tick() uses: the
+                // sink must have been observed NON-EMPTY at least once for
+                // this track before an empty sink can mean end-of-track.
+                // Without it, the buffering phase (sink legitimately empty)
+                // fires the wake-up immediately and the UI chain-skips.
+                let mut started = false;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     let Some(ctx) = ctx_slot.lock().unwrap().clone() else {
@@ -821,18 +840,26 @@ impl PlayerApp {
                         || seeking.load(std::sync::atomic::Ordering::SeqCst)
                         || !playing.load(std::sync::atomic::Ordering::SeqCst)
                     {
+                        // Transport left Playing (paused/stopped/switched):
+                        // a new track is loading, so reset the latch.
+                        started = false;
                         empty_ticks = 0;
                         continue;
                     }
                     if player.empty() {
                         empty_ticks = empty_ticks.saturating_add(1);
                     } else {
+                        started = true;
                         empty_ticks = 0;
                     }
                     // Two consecutive empty ticks (~500 ms) filter the
                     // buffering gap between "stop previous track" and
-                    // "decoder appended" during a stream switch.
-                    if empty_ticks >= 2
+                    // "decoder appended" during a stream switch — but only
+                    // AFTER samples for the current track have actually
+                    // played (latched above). The UI's tick() still makes
+                    // the final end-of-track verdict; this only requests it.
+                    if started
+                        && empty_ticks >= 2
                         && !pending.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         pending.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1018,6 +1045,7 @@ impl PlayerApp {
             volume: self.player.volume,
             muted: self.player.muted,
             ui_scale: self.ui_scale,
+            output_device: self.player.selected_output_device().cloned(),
             lyrics,
         }
     }
@@ -1318,6 +1346,16 @@ impl PlayerApp {
             _ => RepeatMode::Off,
         };
         self.shuffle = saved.shuffle;
+        // Shuffle ON: rebuild the deterministic play order over the restored
+        // queue (anchored on the current track) so peek_next_queue_index /
+        // advance_queue work immediately — without it, Next and the
+        // end-of-track auto-advance find an empty order and stop.
+        self.pristine_queue = self.playback_queue.clone();
+        if self.shuffle {
+            self.rebuild_shuffle_order();
+        } else {
+            self.shuffle_order.clear();
+        }
         // Restore the active playlist context so Next/Shuffle/Repeat and
         // the end-of-playlist auto-advance chain keep working after a
         // restart, and the playing row stays highlighted inside that
@@ -1399,7 +1437,19 @@ impl PlayerApp {
                     // metadata WITHOUT dispatching a stream (no "Loading
                     // stream..." spinner in the bottom bar), and pre-resolve
                     // the stream silently in the background so Play starts
-                    // fast when the user actually presses it.
+                    // fast when the user actually presses it. Parking the
+                    // player presets the metadata duration + saved position
+                    // so the seek bar shows 3:10 at the saved spot instead
+                    // of 0:00/0:00 (the parked_restart hook re-dispatches
+                    // the stream and seeks back on the first Play).
+                    self.player.park_restored_stream(
+                        std::time::Duration::from_secs(u64::from(track.duration_secs)),
+                        position,
+                    );
+                    // The first Play must re-dispatch the parked stream (a
+                    // transport-guarded play() would silently no-op on the
+                    // Stopped sink); the update() hook consumes this.
+                    self.pending_parked_restart = true;
                     self.online_now_playing = Some(track.clone());
                     self.active_track_key = Some(format!("yt:{}", track.id));
                     if let Some((cmd, _)) = self.ytdlp.clone() {
@@ -1475,6 +1525,28 @@ impl PlayerApp {
         self.player.muted = saved.muted;
         self.ui_scale = saved.ui_scale.clamp(0.80, 1.50);
         self.pre_mute_volume = self.player.volume;
+        // Restore the saved output device BEFORE the playback session so the
+        // saved track (and any stream dispatch) lands on the user's chosen
+        // device. When the saved device no longer exists (unplugged
+        // headphones / disconnected Bluetooth), set_output_device falls back
+        // to the System Default sink itself — and we clear the stale
+        // persisted name here so the next save writes "System Default"
+        // instead of re-attempting the missing device on every launch. The
+        // UI / Stats for Nerds label follows `selected_output_device()`,
+        // which reads System Default when `selected_output` is None.
+        let saved_device = saved.output_device.clone();
+        if saved_device.is_some() {
+            let fell_back = self.player.set_output_device(saved_device);
+            if fell_back {
+                saved.output_device = None;
+                // Reflect the fallback in the live selection so the label
+                // shows "System Default" immediately (set_output_device only
+                // stamps `selected_output` when it actually selected the
+                // named device; on the no-device-at-all path it kept the
+                // old value — force it to None for a clean default label).
+                self.player.clear_selected_output();
+            }
+        }
         if let Some(player) = self.player.live_player_pub() {
             player.set_volume(if self.player.muted {
                 0.0
@@ -1952,6 +2024,37 @@ impl PlayerApp {
         }
     }
 
+    /// Re-dispatch a parked restored-session stream: the player holds the
+    /// metadata duration + saved position but no decoder, so the first
+    /// Play (or auto-resume) needs a real stream resolve. Runs inside the
+    /// queue-navigation guard (never rebuilds the queue) and arms the
+    /// paused-at-saved-position resume: the stream appends paused, then
+    /// finish_silent_restore seeks back to the parked position — the same
+    /// silent path the startup restore uses for a live URL.
+    fn resume_parked_stream(&mut self) {
+        let Some(track) = self.online_now_playing.clone() else {
+            return;
+        };
+        // The parked player reports Stopped, so position() would be ZERO —
+        // read the parked saved position instead.
+        let target = self.player.parked_position();
+        self.begin_queue_navigation();
+        // Silent-restore window: the append stays paused + muted, the seek
+        // below lands at the saved position, then volume is restored.
+        self.player.begin_silent_restore();
+        self.pending_stream_seek = Some((target.as_secs_f64(), false));
+        self.stream_buffering = true;
+        self.play_online_track(
+            track.id.clone(),
+            track.title.clone(),
+            track.channel.clone(),
+            track.duration_secs,
+        );
+        self.player.finish_silent_restore(target);
+        self.end_queue_navigation();
+        self.pending_parked_restart = false;
+    }
+
     /// Fire a background thread querying LRCLIB for this track's lyrics.
     /// The result arrives through `lyrics_rx` tagged with `request_id`;
     /// the thread requests a repaint on completion so the UI picks it up
@@ -2097,6 +2200,7 @@ impl PlayerApp {
         self.context_menu_open = false;
         self.open_track_context_menu = None;
         self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
         self.online_results.clear();
         self.online_results_for.clear();
         // Case-insensitive dedup: "Andy Lau" and "andy lau" are the same
@@ -2116,6 +2220,7 @@ impl PlayerApp {
             self.context_menu_open = false;
             self.open_track_context_menu = None;
             self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
             // A history restore re-armed this dispatch: swap the view in
             // place (already sitting on its own history entry) — pushing
             // would truncate the forward stack the user just navigated into.
@@ -2297,6 +2402,7 @@ impl PlayerApp {
             self.context_menu_open = false;
             self.open_track_context_menu = None;
             self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
             }
@@ -2318,6 +2424,7 @@ impl PlayerApp {
         self.context_menu_open = false;
         self.open_track_context_menu = None;
         self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
         let tx = self.search_page_tx.clone();
         std::thread::spawn(move || {
             let result = crate::youtube::fetch_search_continuation(&continuation);
@@ -3353,6 +3460,12 @@ impl PlayerApp {
             Transport::Playing => self.player.pause(),
             Transport::Paused => self.player.play(),
             Transport::Stopped => {
+                // A parked restored-session stream (metadata + position
+                // preset, no decoder) plays through the parked-restart
+                // hook: the transport-guarded play() below would no-op.
+                if self.pending_parked_restart && self.online_now_playing.is_some() {
+                    return;
+                }
                 let something_loaded = self.current_track_id.is_some()
                     || self.online_now_playing.is_some();
                 if something_loaded {
@@ -3564,11 +3677,29 @@ impl PlayerApp {
                 },
             })
             .collect();
+        // Mirror the installed playlist queue into the legacy numeric-id
+        // queue so the legacy skip_prev/skip_next navigation path (which
+        // reads `queue_ids()` when the unified queue is empty) navigates
+        // THIS playlist, not a stale view queue.
+        self.queue = self
+            .playback_queue
+            .iter()
+            .filter_map(|item| match item {
+                QueueItem::Local(id) if *id != u32::MAX => Some(*id),
+                _ => None,
+            })
+            .collect();
         // Remember the original order so shuffle-OFF can restore it,
-        // and rebuild the deterministic shuffle order when shuffle is ON.
+        // and rebuild the deterministic shuffle order when shuffle is ON
+        // (the clicked track stays pinned at position 0, so the shuffled
+        // order starts AT the clicked row).
         self.pristine_queue = self.playback_queue.clone();
         self.rebuild_shuffle_order();
         self.queue_index = Some(start.min(self.playback_queue.len().saturating_sub(1)));
+        // Persist the new queue/queue_index/shuffle/repeat state so a
+        // restart resumes this playlist from the clicked row, and Stats for
+        // Nerds' prewarmed "Next" matches what the prewarmer just armed.
+        self.save_playback_state();
     }
 
     /// Play a queue item, dispatching to the right playback path.
@@ -4126,6 +4257,7 @@ impl PlayerApp {
             self.context_menu_open = false;
             self.open_track_context_menu = None;
             self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
             self.search_text = artist.clone();
             // Switch to the Search Results view AND fire the online search
             // immediately — the exact path Enter / "Search Online" uses
@@ -4242,20 +4374,30 @@ impl PlayerApp {
 
     /// Batch "Remove from this Playlist" (playlist context menu only).
     fn context_remove_from_playlist(&mut self, playlist_name: &str) {
-        // Single row: remove the exact captured right-clicked track's key;
-        // batch: the selection snapshot.
-        let captured_key: Option<String> = match self.context_menu_track.as_ref() {
-            Some((Some(local), _)) if self.selected_tracks_snapshot().len() <= 1 => {
-                Some(local.stable_key())
-            }
-            Some((_, Some(online))) if self.selected_tracks_snapshot().len() <= 1 => {
-                Some(format!("yt:{}", online.id))
-            }
-            _ => None,
-        };
-        let keys: Vec<String> = if let Some(key) = captured_key {
-            vec![key]
-        } else {
+        // Single row: remove the EXACT playlist membership key frozen at
+        // right-click time (`context_menu_playlist_key`, stamped by every
+        // playlist raise site) — falling back to the captured track's own
+        // stable key (`stable_key()` / `yt:<id>`) when the stamp is
+        // missing. The selection snapshot is only consulted for genuine
+        // multi-row (batch) removals; its indices can drift between the
+        // click and the menu press, so it is never used for a single row.
+        let snapshot_len = self.selected_tracks_snapshot().len();
+        let captured_key: Option<String> = self
+            .context_menu_playlist_key
+            .clone()
+            .or_else(|| {
+                match self.context_menu_track.as_ref() {
+                    Some((Some(local), _)) if snapshot_len <= 1 => {
+                        Some(local.stable_key())
+                    }
+                    Some((_, Some(online))) if snapshot_len <= 1 => {
+                        Some(format!("yt:{}", online.id))
+                    }
+                    _ => None,
+                }
+            });
+        let keys: Vec<String> = if snapshot_len > 1 {
+            // Batch: every selected row's resolved playlist key.
             let Some(pl) = self
                 .library
                 .playlists
@@ -4269,17 +4411,28 @@ impl PlayerApp {
                 .into_iter()
                 .filter_map(|i| resolved.get(i).map(|(key, _t)| key.clone()))
                 .collect()
+        } else if let Some(key) = captured_key {
+            vec![key]
+        } else {
+            return;
         };
-        for key in keys {
+        for key in &keys {
             for pl in &mut self.library.playlists {
                 if pl.name == playlist_name {
-                    pl.remove_key(&key);
+                    pl.remove_key(key);
                 }
             }
         }
+        // Persist the updated playlists immediately and refresh the view's
+        // selection state (the row list itself re-resolves next frame).
         self.save_state();
         self.selected_indices.clear();
         self.selection_anchor = None;
+        // Close the context menu: the removal consumed this right-click.
+        self.context_menu_open = false;
+        self.open_track_context_menu = None;
+        self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
     }
 
     /// Batch "Delete Local File(s)" (Local Tracks view): remove tracks
@@ -4367,6 +4520,20 @@ impl PlayerApp {
             local.cloned(),
             online.cloned(),
         ));
+        // Clear any stale playlist key from a previous right-click; playlist
+        // raise sites re-stamp it right after via
+        // capture_context_menu_playlist_key.
+        self.context_menu_playlist_key = None;
+    }
+
+    /// Freeze the EXACT playlist membership key of the right-clicked row
+    /// (local `stable_key()` or `"yt:<id>"`). Called by every playlist
+    /// raise site immediately after `capture_context_menu_track`, so
+    /// "Remove from this Playlist" addresses the clicked row by its
+    /// immutable membership key instead of a selection index that can
+    /// shift between the click and the menu item press.
+    fn capture_context_menu_playlist_key(&mut self, key: &str) {
+        self.context_menu_playlist_key = Some(key.to_owned());
     }
 
     /// The captured right-clicked track when it is a local library track
@@ -4404,6 +4571,7 @@ impl PlayerApp {
         if count == 0 && !captured_present {
             self.open_track_context_menu = None;
             self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
             return;
         }
         let count = count.max(if captured_present { 1 } else { 0 });
@@ -4485,12 +4653,14 @@ impl PlayerApp {
                     self.context_menu_open = false;
                     self.open_track_context_menu = None;
                     self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                 }
                 if menu_item(ui, &label("Add to Queue"), MenuIcon::AddQueue, TEXT, false) {
                     self.context_add_selected_to_queue();
                     self.context_menu_open = false;
                     self.open_track_context_menu = None;
                     self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                 }
                 menu_separator(ui);
                 if menu_item(ui, &label("Save to Liked Songs"), MenuIcon::Heart, TEXT, false) {
@@ -4515,6 +4685,7 @@ impl PlayerApp {
                     self.context_menu_open = false;
                     self.open_track_context_menu = None;
                     self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                 }
                 // Add to Playlist: open the playlist picker modal (works on
                 // click — the old inline submenu inside the popup Area was
@@ -4543,6 +4714,7 @@ impl PlayerApp {
                     self.context_menu_open = false;
                     self.open_track_context_menu = None;
                     self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                 }
                 menu_separator(ui);
                 if let Some(artist) = &artist {
@@ -4551,6 +4723,7 @@ impl PlayerApp {
                         self.context_menu_open = false;
                         self.open_track_context_menu = None;
                         self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                     }
                 }
                 if has_undownloaded_online {
@@ -4559,6 +4732,7 @@ impl PlayerApp {
                         self.context_menu_open = false;
                         self.open_track_context_menu = None;
                         self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                     }
                 }
                 if menu_item(ui, &label("Copy Title & Artist"), MenuIcon::Copy, TEXT, false) {
@@ -4566,6 +4740,7 @@ impl PlayerApp {
                     self.context_menu_open = false;
                     self.open_track_context_menu = None;
                     self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                 }
                 // Destructive group (red-tinted trash icon) — the final
                 // separator only renders when a destructive row follows it
@@ -5516,7 +5691,27 @@ impl eframe::App for PlayerApp {
                 && !stream_pending
                 && self.player.transport == Transport::Playing
             {
-                self.advance_queue();
+                // The monitor only REQUESTS an end-of-track check; the
+                // verdict comes from tick() itself — the exact same
+                // has_started_playback / near-zero / near-end / seek-grace
+                // rules as the normal auto-advance path above. Calling
+                // advance_queue() directly here (the old behavior) bypassed
+                // all of those guards and advanced on mid-track stalls.
+                if self.player.tick() {
+                    if self.player.stream_premature_end {
+                        self.player.stream_premature_end = false;
+                        self.online_error = Some(
+                            "Playback failed mid-stream (audio error) — try again or skip manually"
+                                .to_owned(),
+                        );
+                        self.online_now_playing = None;
+                    } else {
+                        self.advance_queue();
+                    }
+                }
+                // tick() returned false (stall / seek / near-zero): pending
+                // was already cleared, so a genuine end re-arms the monitor
+                // and advances later.
             }
         }
         // Keep the monitor's shared mirrors fresh.
@@ -5556,6 +5751,15 @@ impl eframe::App for PlayerApp {
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(10));
             }
+        }
+
+        // Parked restored-session stream: if something set the transport to
+        // Playing (or the parked player left Stopped), re-dispatch the real
+        // stream once, silently, and seek back to the saved position.
+        if self.pending_parked_restart
+            && self.online_now_playing.is_some()
+        {
+            self.resume_parked_stream();
         }
 
         // Persist the playback session (immediate on changes, throttled to
@@ -5651,11 +5855,13 @@ impl eframe::App for PlayerApp {
                 self.context_menu_open = false;
                 self.open_track_context_menu = None;
                 self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
             }
         } else if self.open_track_context_menu.is_some() {
             // Raised without a position (shouldn't happen): drop it.
             self.open_track_context_menu = None;
             self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
         }
 
         // --- Audio output device picker popup (bottom bar) ---
@@ -5721,7 +5927,22 @@ impl eframe::App for PlayerApp {
                 // stream can't survive a sink rebuild, so it must be
                 // re-dispatched right after with its exact position.
                 let now_playing_online = self.online_now_playing.clone();
-                self.player.set_output_device(choice);
+                let fell_back = self.player.set_output_device(choice);
+                // Persist the new device choice immediately so it survives
+                // restarts (state.json round-trips it via build_state).
+                self.save_state();
+                if fell_back {
+                    // The picked device vanished between listing and click
+                    // (or failed to open): the selection reads System
+                    // Default now — refresh the persisted state so the
+                    // stale name doesn't retry on the next launch.
+                    self.player.clear_selected_output();
+                    self.save_state();
+                    self.toast = Some((
+                        "Output device unavailable — System Default".to_owned(),
+                        std::time::Instant::now(),
+                    ));
+                }
                 if let Some((pos, resume)) = self.player.take_online_resume() {
                     if let Some(track) = now_playing_online {
                         // Seamless device switch: re-resolve the stream and
@@ -6312,6 +6533,7 @@ impl PlayerApp {
                                     self.context_menu_open = false;
                                     self.open_track_context_menu = None;
                                     self.context_menu_track = None;
+        self.context_menu_playlist_key = None;
                                 }
                             }
                         }
@@ -7880,11 +8102,24 @@ ui.add_space(8.0);
                                     }
                                     if clicked {
                                         // Same seek path as the progress bar.
-                                        self.player.seek(
-                                            (line.time.as_secs_f32()
-                                                / self.player.duration.as_secs_f32())
-                                            .clamp(0.0, 1.0),
+                                        // Divide by the full metadata-backed
+                                        // length, not a possibly-shrunk
+                                        // player.duration, so the landing
+                                        // spot matches the line's timestamp.
+                                        let total = self.player.duration.max(
+                                            std::time::Duration::from_secs(u64::from(
+                                                self.current_track()
+                                                    .map(|t| t.duration_secs)
+                                                    .unwrap_or(0),
+                                            )),
                                         );
+                                        if !total.is_zero() {
+                                            self.player.seek(
+                                                (line.time.as_secs_f32()
+                                                    / total.as_secs_f32())
+                                                .clamp(0.0, 1.0),
+                                            );
+                                        }
                                     }
                                     // Auto-scroll ONLY when the active line
                                     // index changed this frame (not every
@@ -7929,9 +8164,37 @@ ui.add_space(8.0);
                 .unwrap_or(false)
         };
         let playing = self.player.transport == Transport::Playing;
-        let pos_fraction = self.player.position_fraction();
+        // Full track length for the seek bar and both timestamps: the
+        // player's duration when it holds the real track length, else the
+        // active track's metadata duration. A stale/partial/zero
+        // player.duration (decoder restarts, seek-rebuilds, pending stream)
+        // must never shrink the bar — `0:21 … 0:21` came from formatting
+        // the position-matching duration as the total.
+        let meta_duration = std::time::Duration::from_secs(u64::from(
+            self.current_track()
+                .map(|t| t.duration_secs)
+                .or_else(|| {
+                    self.online_now_playing
+                        .as_ref()
+                        .map(|t| t.duration_secs)
+                })
+                .unwrap_or(0),
+        ));
+        let total_duration = if self.player.duration >= meta_duration
+            && !self.player.duration.is_zero()
+        {
+            self.player.duration
+        } else {
+            meta_duration
+        };
+        let pos_fraction = if total_duration.is_zero() {
+            0.0
+        } else {
+            (self.player.position().as_secs_f32()
+                / total_duration.as_secs_f32())
+            .clamp(0.0, 1.0)
+        };
         let volume = self.player.volume;
-        let cur_time = format_duration(self.player.position());
         // Track total duration label: rendered from the drag preview during
         // a seek-drag (preview_secs), as the plain total otherwise.
         let shuffle = self.shuffle;
@@ -8258,13 +8521,6 @@ ui.add_space(8.0);
                     let bar_y = ccy + 20.0;
                     let bar_w = (crect.width() - 110.0).max(60.0).min(620.0);
                     let bar_left = crect.center().x - (bar_w + 100.0) / 2.0 + 44.0;
-                    ui.painter().text(
-                        Pos2::new(bar_left - 8.0, bar_y),
-                        Align2::RIGHT_CENTER,
-                        &cur_time,
-                        time_font.clone(),
-                        TEXT_MUTED,
-                    );
                     let seek_rect =
                         Rect::from_center_size(Pos2::new(bar_left + bar_w / 2.0, bar_y), Vec2::new(bar_w, 12.0));
                     let seek_resp = ui.interact(seek_rect, Id::new("seek"), Sense::click_and_drag());
@@ -8284,8 +8540,22 @@ ui.add_space(8.0);
                     // the real playback position otherwise.
                     let render_fraction =
                         self.seek_drag_fraction.unwrap_or(pos_fraction);
-                    let preview_secs =
-                        self.player.duration.mul_f64(render_fraction as f64);
+                    let preview_secs = total_duration.mul_f64(render_fraction as f64);
+                    // Left timestamp: the drag-preview target while a seek
+                    // drag is in flight (the time the thumb points at), the
+                    // live playback position at rest.
+                    let left_time = if self.seek_bar_dragging {
+                        format_duration(preview_secs)
+                    } else {
+                        format_duration(self.player.position())
+                    };
+                    ui.painter().text(
+                        Pos2::new(bar_left - 8.0, bar_y),
+                        Align2::RIGHT_CENTER,
+                        &left_time,
+                        time_font.clone(),
+                        TEXT_MUTED,
+                    );
                     draw_pill_bar(ui.painter(), seek_rect, render_fraction, seek_resp.hovered(), 6.0);
                     // Commit: one seek per gesture — on drag release (with
                     // the last previewed fraction) or on a plain click.
@@ -8302,7 +8572,7 @@ ui.add_space(8.0);
                     ui.painter().text(
                         Pos2::new(seek_rect.right() + 8.0, bar_y),
                         Align2::LEFT_CENTER,
-                        &format_duration(preview_secs),
+                        &format_duration(total_duration),
                         time_font,
                         TEXT_MUTED,
                     );
@@ -8790,6 +9060,8 @@ impl PlayerApp {
                                 let row = playlist_detail_track_row(
                                     ui,
                                     track,
+                                    track_key,
+                                    i,
                                     thumb.as_ref(),
                                     is_current,
                                     is_liked,
@@ -8835,6 +9107,7 @@ impl PlayerApp {
                                         // with the Playlist target. The exact
                                         // clicked track is captured here.
                                         self.capture_context_menu_track(Some(track), None);
+                                        self.capture_context_menu_playlist_key(track_key);
                                         self.selected_indices.clear();
                                         self.selected_indices.insert(i);
                                         self.selection_anchor = Some(i);
@@ -9002,8 +9275,9 @@ impl PlayerApp {
                     self.track_row_clicked_this_frame = true;
                     self.apply_row_click(idx, &RowClick::Context, tracks.len());
                     self.selection_playlist = Some(playlist.name.clone());
-                    if let Some((_, t)) = tracks.get(idx) {
+                    if let Some((key, t)) = tracks.get(idx) {
                         self.capture_context_menu_track(Some(t), None);
+                        self.capture_context_menu_playlist_key(key);
                     }
                     self.open_track_context_menu =
                         Some(ContextMenuTarget::Playlist(playlist.name.clone()));
@@ -9175,8 +9449,9 @@ impl PlayerApp {
                     PlaylistCardAction::ContextMenu(idx) => {
                         self.apply_row_click(idx, &RowClick::Context, resolved.len());
                         self.selection_playlist = Some(playlist.name.clone());
-                        if let Some((_, t)) = resolved.get(idx) {
+                        if let Some((key, t)) = resolved.get(idx) {
                             self.capture_context_menu_track(Some(t), None);
+                            self.capture_context_menu_playlist_key(key);
                         }
                         self.open_track_context_menu =
                             Some(ContextMenuTarget::Playlist(playlist.name.clone()));
@@ -12833,6 +13108,8 @@ fn playlist_detail_hero(
 fn playlist_detail_track_row(
     ui: &mut Ui,
     track: &Track,
+    row_key: &str,
+    row_index: usize,
     thumbnail: Option<&egui::TextureHandle>,
     is_current: bool,
     is_fav: bool,
@@ -12896,8 +13173,8 @@ fn playlist_detail_track_row(
         .interact(
             heart_rect,
             Id::new("pl-detail-heart")
-                .with(track.title.as_str())
-                .with(("hx", heart_center.x as i32, heart_center.y as i32)),
+                .with(row_key)
+                .with(row_index),
             Sense::click(),
         )
         .on_hover_text(if is_fav {
@@ -12930,8 +13207,8 @@ fn playlist_detail_track_row(
         .interact(
             rm_rect,
             Id::new("pl-detail-rm")
-                .with(track.title.as_str())
-                .with(("rx", rm_center.x as i32, rm_center.y as i32)),
+                .with(row_key)
+                .with(row_index),
             Sense::click(),
         )
         .on_hover_text("Remove from playlist");

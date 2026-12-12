@@ -49,6 +49,10 @@ pub struct PersistedState {
     /// Global UI text scale (1.1 = 110% default; 0.80..=1.50).
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Selected audio output device name (`None` = System Default). Restored
+    /// on startup so the user's speaker/headphone choice survives restarts.
+    #[serde(default)]
+    pub output_device: Option<String>,
     /// Offline lyrics cache from LRCLIB fetches.
     #[serde(default)]
     pub lyrics: Vec<CachedLyrics>,

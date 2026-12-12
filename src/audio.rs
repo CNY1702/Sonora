@@ -132,8 +132,24 @@ impl StreamBuffer {
             if state.data.len() >= target || state.finished {
                 return state.data.len();
             }
-            state = self.data_available.wait(state).unwrap();
+            // Bounded waits keep the wait loop responsive to `abort()`,
+            // which flips a SEPARATE mutex (this wait holds `state`).
+            let (guard, _timeout) = self
+                .data_available
+                .wait_timeout(state, Duration::from_millis(250))
+                .unwrap();
+            state = guard;
         }
+    }
+
+    /// True when no more bytes will EVER arrive: the download completed,
+    /// failed, or the buffer was aborted (track switched away). While this
+    /// is false, a read that finds no buffered bytes must WAIT instead of
+    /// reporting EOF — returning `Ok(0)` mid-download makes rodio tear down
+    /// the decoder and empty the sink, which the app misreads as
+    /// end-of-track (the instant-skip bug).
+    fn stream_dead(&self) -> bool {
+        *self.aborted.lock().unwrap() || self.state.lock().unwrap().finished
     }
 
     /// Total length if the download already completed.
@@ -157,16 +173,31 @@ impl StreamBuffer {
         self.state.lock().unwrap().data.clone()
     }
 
-    /// Read `up_to` bytes starting at `offset`, blocking until data arrives.
-    /// Returns fewer bytes only when the stream ended. Zero means EOF.
+    /// Read `up_to` bytes starting at `offset`. Blocks while the download
+    /// is still in flight: an empty result means EOF ONLY when the buffer
+    /// is finished or aborted — never merely because the decoder caught up
+    /// with the downloader.
     fn read_at(&self, offset: usize, up_to: usize) -> Vec<u8> {
-        let available = self.wait_for(offset + 1);
-        if available == 0 || offset >= available {
-            return Vec::new();
+        loop {
+            let available = self.wait_for(offset + 1);
+            if available == 0 && self.is_aborted() {
+                // Aborted (track switch): EOF immediately.
+                return Vec::new();
+            }
+            if offset < available {
+                let end = (offset + up_to).min(available);
+                let state = self.state.lock().unwrap();
+                return state.data[offset..end].to_vec();
+            }
+            // offset >= available: the reader caught up with the download.
+            // If the download is genuinely complete (or failed), that's EOF.
+            // Otherwise WAIT for the next chunk — the pump thread's next
+            // push() (or finish()/abort()) wakes us via the condvar.
+            if self.stream_dead() {
+                return Vec::new();
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
-        let end = (offset + up_to).min(available);
-        let state = self.state.lock().unwrap();
-        state.data[offset..end].to_vec()
     }
 }
 
@@ -212,6 +243,8 @@ impl Read for StreamCursor {
         let want = buf.len().min(64 * 1024);
         let chunk = self.buffer.read_at(self.pos, want);
         if chunk.is_empty() {
+            // read_at returns empty ONLY when the stream is dead (finished
+            // or aborted) — it blocks otherwise. So this is a genuine EOF.
             return Ok(0);
         }
         buf[..chunk.len()].copy_from_slice(&chunk);
@@ -384,6 +417,13 @@ pub struct AudioPlayer {
     /// `tick()` must never read that as "track ended" and auto-advance.
     /// The grace window covers the decode/re-buffer gap.
     last_seek_at: Option<Instant>,
+    /// True once samples for the CURRENT track have actually been observed
+    /// playing in the sink (`!player.empty()` seen by tick()). Reset by
+    /// play_file / play_audio_stream / stop. While false — e.g. an online
+    /// stream still in its "starting…" buffering phase — an empty sink
+    /// must NEVER be read as end-of-track, otherwise tick() returns true
+    /// on the very first frames and the queue chain-skips uncontrollably.
+    has_started_playback: bool,
 }
 
 impl Default for AudioPlayer {
@@ -425,6 +465,7 @@ impl AudioPlayer {
             pending_online_resume: None,
             silent_restore: false,
             last_seek_at: None,
+            has_started_playback: false,
         }
     }
 
@@ -458,6 +499,13 @@ impl AudioPlayer {
         self.selected_output.as_ref()
     }
 
+    /// Clear the selected-device name so the UI label reads "System
+    /// Default". Used when a saved device vanished and the startup
+    /// restoration fell back to the OS default sink.
+    pub fn clear_selected_output(&mut self) {
+        self.selected_output = None;
+    }
+
     /// Rebuild the output stream on the device called `device_name`
     /// (`None` = system default) and seamlessly resume the current track:
     /// the live sink is replaced, and whatever was loaded — a local file
@@ -466,25 +514,49 @@ impl AudioPlayer {
     /// mid-buffer through a new decoder, so they restart from the current
     /// reported position via the local-file fallback when possible and
     /// otherwise just pause-retain; the UI stays consistent either way.
-    pub fn set_output_device(&mut self, device_name: Option<String>) {
-        // Find the requested device (or the OS default).
+    ///
+    /// Returns `true` when the requested named device could NOT be selected
+    /// as-is — either it doesn't exist (fell back to System Default) or no
+    /// usable device was found at all. The caller uses this to clear the
+    /// stale persisted device name; `false` means the request (default or
+    /// named) was honored exactly.
+    pub fn set_output_device(&mut self, device_name: Option<String>) -> bool {
+        // Find the requested device (or the OS default). A requested name
+        // that no longer exists (unplugged headphones / disconnected
+        // Bluetooth) falls back cleanly to the OS DEFAULT device instead of
+        // leaving the old sink in place with a stale selection: the caller
+        // detects the fallback via the returned bool and clears the stale
+        // persisted choice.
         let host = cpal::default_host();
+        let mut fell_back_to_default = false;
         let device = if let Some(name) = &device_name {
-            host.output_devices()
-                .ok()
-                .and_then(|mut devs| {
-                    devs.find(|d| {
-                        d.description()
-                            .map(|desc| desc.name() == name)
-                            .unwrap_or(false)
-                    })
+            match host.output_devices().ok().and_then(|mut devs| {
+                devs.find(|d| {
+                    d.description()
+                        .map(|desc| desc.name() == name)
+                        .unwrap_or(false)
                 })
+            }) {
+                Some(found) => Some(found),
+                None => {
+                    eprintln!(
+                        "audio: saved output device {:?} not found — falling back to System Default",
+                        name
+                    );
+                    fell_back_to_default = true;
+                    host.default_output_device()
+                }
+            }
         } else {
             host.default_output_device()
         };
         let Some(device) = device else {
+            // No default device either (or the named one vanished with no
+            // fallback available): keep the current sink and DON'T update
+            // `selected_output`, so the UI label keeps reflecting reality.
+            // Report failure so a stale persisted name is cleared.
             eprintln!("audio: output device not found: {:?}", device_name);
-            return;
+            return true;
         };
         // Open the new sink first so the old one stays alive on failure.
         let new_sink = match rodio::DeviceSinkBuilder::from_device(device) {
@@ -492,12 +564,12 @@ impl AudioPlayer {
                 Ok(sink) => sink,
                 Err(err) => {
                     eprintln!("audio: cannot open {:?} ({err})", device_name);
-                    return;
+                    return true;
                 }
             },
             Err(err) => {
                 eprintln!("audio: cannot configure {:?} ({err})", device_name);
-                return;
+                return true;
             }
         };
         // Snapshot playback state before tearing down the old stream.
@@ -569,6 +641,9 @@ impl AudioPlayer {
             self.duration = duration;
             self.last_tick = was_playing.then(Instant::now);
         }
+        // false = the request was honored exactly (named device found, or
+        // the caller asked for the default); true = fell back / failed.
+        fell_back_to_default
     }
 
     /// Consume the pending online-stream resume marker set by
@@ -724,8 +799,12 @@ impl AudioPlayer {
             self.source = PlaybackSource::File(path.to_path_buf());
             self.current_path = Some(path.to_path_buf());
             self.streaming = false;
+            self.has_started_playback = false;
+            // Never overwrite a valid metadata duration with ZERO (e.g. a
+            // caller that couldn't read tags): keep the previous value so
+            // the seek bar's total doesn't collapse.
             self.duration = if duration.is_zero() {
-                Duration::from_secs(0)
+                self.duration
             } else {
                 duration
             };
@@ -737,6 +816,7 @@ impl AudioPlayer {
             self.source = PlaybackSource::File(path.to_path_buf());
             self.current_path = Some(path.to_path_buf());
             self.streaming = false;
+            self.has_started_playback = false;
             self.last_tick = Some(Instant::now());
             true
         }
@@ -805,11 +885,17 @@ impl AudioPlayer {
                 self.source = PlaybackSource::OnlineBytes;
                 self.current_path = None;
                 self.streaming = true;
+                self.has_started_playback = false;
                 self.stream_abort = Some(abort);
+                // Metadata duration wins; the decoder-reported value (which
+                // can be truncated for progressive itag=18 MP4s or ZERO
+                // before enough bytes are probed) is only used when the app
+                // passed no metadata. A valid metadata duration is NEVER
+                // shrunk by a partial decode-side estimate.
                 self.duration = if !duration.is_zero() {
                     duration
                 } else {
-                    reported
+                    reported.max(self.duration)
                 };
                 true
             }
@@ -821,6 +907,7 @@ impl AudioPlayer {
                 self.transport = Transport::Playing;
                 self.source = PlaybackSource::OnlineBytes;
                 self.current_path = None;
+                self.has_started_playback = false;
                 self.streaming = true;
                 self.last_tick = Some(Instant::now());
                 true
@@ -870,6 +957,46 @@ impl AudioPlayer {
         self.last_tick = None;
         self.duration = duration;
         self.stream_premature_end = false;
+        self.has_started_playback = false;
+    }
+
+    /// Park a restored session's ONLINE track before any stream exists:
+    /// preset the metadata duration + saved position so the seek bar, the
+    /// elapsed label, and Stats for Nerds show the saved track exactly as
+    /// it was at exit (3:10 at 1:23, not 0:00/0:00). Nothing is appended
+    /// and the transport stays Stopped → the UI reads it as paused; the
+    /// app re-resolves the stream on the first Play (paused_restart hook)
+    /// and seeks straight back to the parked position.
+    pub fn park_restored_stream(&mut self, duration: Duration, position: Duration) {
+        self.abort_current_stream();
+        if let Some(player) = self.live_player() {
+            player.stop();
+        }
+        self.transport = Transport::Stopped;
+        self.sim_position = position.min(duration);
+        self.last_tick = None;
+        self.duration = duration;
+        self.stream_premature_end = false;
+        self.has_started_playback = false;
+    }
+
+    /// True while a restored-session stream is parked: duration/position
+    /// are preset but no decoder is loaded yet, so the first Play must
+    /// re-dispatch the stream (instead of the transport-guarded play()
+    /// silently doing nothing on a Stopped sink).
+    #[allow(dead_code)]
+    pub fn is_parked_stream(&self) -> bool {
+        self.source == PlaybackSource::OnlineBytes
+            && self.transport == Transport::Stopped
+            && !self.duration.is_zero()
+    }
+
+    /// The parked restored stream's saved playback position (position()
+    /// reports ZERO while the transport is Stopped, so callers re-dispatch
+    /// the stream must use this instead).
+    #[allow(dead_code)]
+    pub fn parked_position(&self) -> Duration {
+        self.sim_position
     }
 
     pub fn play(&mut self) {
@@ -958,6 +1085,7 @@ impl AudioPlayer {
         self.active_format = None;
         self.stream_premature_end = false;
         self.streaming = false;
+        self.has_started_playback = false;
         self.abort_current_stream();
     }
 
@@ -1202,6 +1330,33 @@ impl AudioPlayer {
         match &self.backend {
             Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 let pos = player.get_pos();
+                // Latch "samples have actually played" only when the sink
+                // holds audio AND the reported position has actually moved
+                // past 0:00. Every load path (play_file / play_audio_stream /
+                // stop) resets the flag, so the latch is always per-track.
+                if !player.empty() && pos > Duration::ZERO {
+                    self.has_started_playback = true;
+                }
+                // Before any sample has queued AND advanced the clock (e.g.
+                // an online stream still in its "starting…" buffering phase,
+                // or a decoder still spinning up), an empty sink is the
+                // NORMAL state — never end-of-track. Without this, tick()
+                // returns true on the first frames and the queue
+                // chain-skips track after track.
+                if !self.has_started_playback {
+                    // A stream that downloaded completely but never decoded
+                    // a single sample (corrupt container / codec error) ends
+                    // here: surface the failure instead of silently moving
+                    // on — the caller shows the error banner.
+                    let streamed = self.source == PlaybackSource::OnlineBytes;
+                    if streamed && player.empty() && self.stream_finished() {
+                        eprintln!(
+                            "audio: stream finished but never decoded audio (decode failure)"
+                        );
+                        self.stream_premature_end = true;
+                    }
+                    return false;
+                }
                 // Near-start guard: a real track (>= 5s) can never have
                 // FINISHED while the reported position is still under 2s —
                 // this state is always a seek-to-start / decoder restart
@@ -1238,22 +1393,38 @@ impl AudioPlayer {
                     );
                     self.stream_premature_end = true;
                 }
-                // Sink exhausted within the final seconds (or the buffer has
-                // already delivered everything): the track is done. No exact
-                // `pos >= duration` requirement — metadata durations can
-                // overshoot the real audio by a second or so, and requiring
-                // it strands the player in a permanent stall.
+                // Sink exhausted within the final seconds of a known
+                // duration: the track is done. No exact `pos >= duration`
+                // requirement — metadata durations can overshoot the real
+                // audio by a second or so, and requiring it strands the
+                // player in a permanent stall. Every clause requires BOTH
+                // an empty sink AND a position far from 0:00 — an empty
+                // sink alone (just-finished buffering, decoder restart,
+                // download that never decoded) can NEVER auto-advance.
                 // Device switch in flight: the new sink is empty by
                 // definition until the caller re-resolves and re-dispatches
                 // the stream — an empty sink here is NOT end-of-track.
                 let switching = self.pending_online_resume.is_some();
-                if !switching
-                    && ((player.empty() && near_end && !self.duration.is_zero())
-                        || (player.empty() && self.duration.is_zero())
-                        || (player.empty() && stream_ended))
-                {
+                if !switching && player.empty() && near_end && !self.duration.is_zero() {
                     self.transport = Transport::Stopped;
                     return true;
+                }
+                // The download finished but the sink emptied far short of
+                // the expected duration (and the near_end / premature-end
+                // guards above didn't classify it): that is a truncated /
+                // failed decode, not a finished track. Flag it so the
+                // caller surfaces an error instead of silently advancing.
+                if !switching
+                    && streamed
+                    && player.empty()
+                    && stream_ended
+                    && !self.duration.is_zero()
+                {
+                    eprintln!(
+                        "audio: stream ended prematurely at {pos:?} of {:?} (download finished, decode incomplete)",
+                        self.duration
+                    );
+                    self.stream_premature_end = true;
                 }
                 false
             }
@@ -1274,6 +1445,7 @@ impl AudioPlayer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn position_fraction(&self) -> f32 {
         if self.duration.is_zero() {
             0.0
