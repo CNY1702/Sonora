@@ -86,10 +86,14 @@ impl StreamBuffer {
         self.data_available.notify_all();
     }
 
-    /// Downloader side: mark the buffer complete.
+    /// Downloader side: mark the buffer complete. Shrinks the backing
+    /// `Vec` so excess capacity returns to the allocator immediately —
+    /// a completed multi-MB stream would otherwise hold up to ~1MB of
+    /// unused headroom per track until dropped.
     pub fn finish(&self) {
         let mut state = self.state.lock().unwrap();
         state.finished = true;
+        state.data.shrink_to_fit();
         self.data_available.notify_all();
     }
 
@@ -680,7 +684,10 @@ impl AudioPlayer {
             Backend::Simulated => None,
         };
         if let Some(decoder) = live_decoder {
+            // Switching to a local file: drop the online stream's buffer +
+            // abort handles so the multi-MB buffer frees immediately.
             self.abort_current_stream();
+            self.streaming = false;
             // Reported audio format for the stats overlay: the container
             // label comes from the file extension (rodio doesn't expose
             // the concrete codec name).
@@ -937,7 +944,9 @@ impl AudioPlayer {
     }
 
     /// Reset transport to the start of the loaded track.
-    /// Reset transport to the start of the loaded track.
+    /// Reset transport to the start of the loaded track. Drops the online
+    /// stream's buffer/abort handles so the multi-MB audio buffer is freed
+    /// immediately instead of lingering until the next track loads.
     #[allow(dead_code)]
     pub fn stop(&mut self) {
         if let Some(player) = self.live_player() {
@@ -948,6 +957,8 @@ impl AudioPlayer {
         self.last_tick = None;
         self.active_format = None;
         self.stream_premature_end = false;
+        self.streaming = false;
+        self.abort_current_stream();
     }
 
     fn effective_volume(&self) -> f32 {

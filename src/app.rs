@@ -20,7 +20,7 @@ use crate::sources::{placeholder_sources, Source};
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0, 0, 0); // #000000
 /// Cap on cached thumbnail TextureHandles; oldest entries are evicted so
 /// egui frees unused texture memory.
-const MAX_THUMBNAIL_TEXTURES: usize = 60;
+const MAX_THUMBNAIL_TEXTURES: usize = 64;
 const MAIN_BG: Color32 = Color32::from_rgb(18, 18, 18); // #121212
 const CARD_BG: Color32 = Color32::from_rgb(24, 24, 24); // #181818
 const CARD_HOVER: Color32 = Color32::from_rgb(40, 40, 40); // #282828
@@ -4757,6 +4757,30 @@ impl PlayerApp {
                     });
                 self.thumbnail_accent_color.insert(url.clone(), accent);
             }
+            // RAM guard: downscale any oversized image to fit within
+            // THUMBNAIL_MAX_SIDE before it becomes a texture — cover art
+            // then costs at most 64 KB of GPU/RAM per entry.
+            let (rgba, w, h) = if w > THUMBNAIL_MAX_SIDE || h > THUMBNAIL_MAX_SIDE {
+                match image::RgbaImage::from_raw(w, h, rgba)
+                    .map(image::DynamicImage::ImageRgba8)
+                {
+                    Some(img) => {
+                        let scaled = img.resize(
+                            THUMBNAIL_MAX_SIDE,
+                            THUMBNAIL_MAX_SIDE,
+                            image::imageops::FilterType::CatmullRom,
+                        );
+                        let scaled = scaled.into_rgba8();
+                        let (nw, nh) = (scaled.width(), scaled.height());
+                        (scaled.into_raw(), nw, nh)
+                    }
+                    // Dimension/length mismatch (shouldn't happen): skip
+                    // this entry rather than upload a mis-sized texture.
+                    None => continue,
+                }
+            } else {
+                (rgba, w, h)
+            };
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [w as usize, h as usize],
                 &rgba,
@@ -4885,11 +4909,12 @@ impl PlayerApp {
 // Custom-drawn widgets
 // ---------------------------------------------------------------------------
 
-/// Download and decode an image URL into a 96x96 center-cropped RGBA
+/// Download and decode an image URL into a 128x128 center-cropped RGBA
 /// buffer `(rgba, width, height)`; `([], 0, 0)` on any failure (network,
-/// decode). The 96x96 square keeps GPU/RAM cost tiny per thumbnail.
+/// decode). The 128x128 square stays crisp at 40px rows and 160px hero
+/// cards while costing ~93% less RAM/VRAM than a 480px source texture.
 fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
-    const TARGET: u32 = 96;
+    const TARGET: u32 = 128;
     let empty = (Vec::new(), 0u32, 0u32);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(
@@ -4928,6 +4953,13 @@ fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
     let rgba = scaled.into_rgba8().into_raw();
     (rgba, TARGET, TARGET)
 }
+
+/// Upper bound (pixels per side) for any thumbnail texture uploaded to
+/// egui: the background loader already returns 128x128, but anything
+/// larger that ever arrives (older cache entries, other callers) is
+/// downscaled here so cover art never occupies more than
+/// 128x128x4 = 64 KB of GPU/RAM.
+const THUMBNAIL_MAX_SIDE: u32 = 128;
 
 /// Draw a track's artwork: the loaded thumbnail texture (rounded corners)
 /// when available, else the colored monogram badge fallback.
