@@ -385,6 +385,9 @@ pub struct PlayerApp {
     /// an empty sink during a stream switch is never mistaken for a
     /// finished track.
     buffering_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Live mirror of `seek_bar_dragging`, polled by the monitor thread so
+    /// a seek drag can never be read as end-of-track while minimized.
+    seek_bar_dragging_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Live mirror of `player.transport == Playing`, polled by the monitor
     /// thread so an idle/paused app never triggers phantom advances.
     playing_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -498,6 +501,14 @@ pub struct PlayerApp {
     /// True while the current online track is resolving/downloading ("Loading
     /// stream..." badge in the bottom bar).
     stream_buffering: bool,
+    /// True while the user is actively dragging the seek bar (between press
+    /// and release). Auto-advance is suppressed while dragging so partial
+    /// drag positions can never read as end-of-track.
+    seek_bar_dragging: bool,
+    /// While the seek bar is being dragged: the pointer's 0..1 fraction
+    /// (rendered as a thumb preview — the actual `player.seek()` fires ONCE
+    /// on drag release / click, not 60x per second during the drag).
+    seek_drag_fraction: Option<f32>,
     /// Stable identity of the active track ("yt:<id>" for online, stable
     /// key for local) used to keep lyrics state consistent across the
     /// buffer-then-play transition.
@@ -685,6 +696,7 @@ impl Default for PlayerApp {
             monitor_rx,
             monitor_pending: monitor_pending.clone(),
             buffering_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            seek_bar_dragging_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             playing_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             monitor_ctx_slot: None,
             audio_prewarmed: std::collections::HashSet::new(),
@@ -733,6 +745,8 @@ impl Default for PlayerApp {
             search_cache: std::collections::HashMap::new(),
             stream_prefetch: crate::youtube::PrefetchCache::new(),
             stream_buffering: false,
+            seek_bar_dragging: false,
+            seek_drag_fraction: None,
             pending_stream_seek: None,
             pending_resume_play: false,
             pending_resume_at: None,
@@ -785,6 +799,9 @@ impl PlayerApp {
         };
         let buffering = self.buffering_flag.clone();
         let playing = self.playing_flag.clone();
+        // Seek-bar drag mirror: while true, an empty sink on the monitor
+        // thread is a seek in progress, never end-of-track.
+        let seeking = self.seek_bar_dragging_flag.clone();
         let ctx_slot =
             std::sync::Arc::new(std::sync::Mutex::new(Option::<egui::Context>::None));
         self.monitor_ctx_slot = Some(ctx_slot.clone());
@@ -797,9 +814,11 @@ impl PlayerApp {
                     let Some(ctx) = ctx_slot.lock().unwrap().clone() else {
                         continue;
                     };
-                    // Skip the loading window and the idle/paused state: an
-                    // empty sink there is never a finished track.
+                    // Skip the loading window, a seek drag, and the
+                    // idle/paused state: an empty sink there is never a
+                    // finished track.
                     if buffering.load(std::sync::atomic::Ordering::SeqCst)
+                        || seeking.load(std::sync::atomic::Ordering::SeqCst)
                         || !playing.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         empty_ticks = 0;
@@ -1323,11 +1342,11 @@ impl PlayerApp {
                 self.end_queue_navigation();
                 // Seek while still paused + muted, then restore volume.
                 self.player.finish_silent_restore(position);
-                if saved.was_playing {
-                    self.player.play();
-                } else {
-                    self.player.pause();
-                }
+                // ALWAYS start paused on reopen: load the track at the
+                // saved position (Play ▶ in the bottom bar) but never
+                // auto-play audio at launch — even when the session was
+                // playing at exit.
+                self.player.pause();
             }
             QueueItem::Online(track) => {
                 // Seed the stream-URL cache from the previous session FIRST:
@@ -1362,11 +1381,12 @@ impl PlayerApp {
                 // queue with a single-track view queue (the actual cause
                 // of the lost green highlight after reopening).
                 self.begin_queue_navigation();
-                if saved.was_playing || self.stream_prefetch.peek_fresh(&track.id).is_some() {
-                    // Was playing at exit, or a valid URL is already seeded
-                    // (so Play would be instant anyway): restore the stream
-                    // exactly as before.
-                    self.pending_stream_seek = Some((position_secs, saved.was_playing));
+                if self.stream_prefetch.peek_fresh(&track.id).is_some() {
+                    // A valid URL is already seeded: restore the stream
+                    // (paused — see below) so Play is instant. The resume
+                    // flag is always false: Sonora now starts PAUSED on
+                    // reopen, even when the session was playing at exit.
+                    self.pending_stream_seek = Some((position_secs, false));
                     self.stream_buffering = true;
                     self.play_online_track(
                         track.id.clone(),
@@ -5430,7 +5450,11 @@ impl eframe::App for PlayerApp {
         // download in flight or a pending buffer must never read as
         // "track finished".
         let stream_pending = self.stream_buffering;
-        if self.player.tick() && !stream_pending {
+        // Seek-bar drag in flight: the slider handler issues seeks every
+        // frame while dragging, each re-arming the audio engine's grace
+        // window — belt-and-braces with the drag guard in draw_bottom_bar.
+        let seeking_now = self.seek_bar_dragging;
+        if self.player.tick() && !stream_pending && !seeking_now {
             // A stream that died far short of its expected duration is a
             // decode/read failure, not a finished track: surface an error
             // (and offer the same track via the red banner) instead of
@@ -5466,6 +5490,8 @@ impl eframe::App for PlayerApp {
         // Keep the monitor's shared mirrors fresh.
         self.buffering_flag
             .store(self.stream_buffering, std::sync::atomic::Ordering::SeqCst);
+        self.seek_bar_dragging_flag
+            .store(self.seek_bar_dragging, std::sync::atomic::Ordering::SeqCst);
         self.playing_flag.store(
             self.player.transport == Transport::Playing,
             std::sync::atomic::Ordering::SeqCst,
@@ -5504,11 +5530,24 @@ impl eframe::App for PlayerApp {
         // 5s while playing) so reopening Sonora resumes where it left off.
         self.tick_playback_state();
 
-        // F11 toggles fullscreen (only when no text field has focus).
+        // F11 / F toggles fullscreen (only when no text field has focus).
+        // F reads the CURRENT fullscreen state from the viewport so the
+        // ViewportCommand always flips it, even if `fullscreen_active`
+        // drifted from reality.
         if !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(egui::Key::F11))
+            && (ctx.input(|i| i.key_pressed(egui::Key::F11))
+                || ctx.input(|i| i.key_pressed(egui::Key::F)))
         {
             self.pending_fullscreen_toggle = true;
+        }
+        // K toggles play/pause (same action as Space / the bottom-bar
+        // button), only when no text field has focus and no modal is open
+        // (checked below — K must never fire while typing in a search box).
+        if !ctx.wants_keyboard_input()
+            && !modal_open
+            && ctx.input(|i| i.key_pressed(egui::Key::K))
+        {
+            self.handle_play_pause_request();
         }
         // Track window size / position / maximized changes and persist them
         // (debounced ~1s so dragging/resizing doesn't spam the disk).
@@ -5940,7 +5979,12 @@ impl eframe::App for PlayerApp {
         // Fullscreen(false) command lands over a maximized window).
         if self.pending_fullscreen_toggle {
             self.pending_fullscreen_toggle = false;
-            let entering = !self.fullscreen_active;
+            // Read the LIVE viewport state: F (like F11) must always flip
+            // whatever fullscreen state the window is actually in, not a
+            // possibly-stale bookkeeping flag. The flag is kept in sync
+            // for the exit-fullscreen restore logic.
+            let entering = !ctx
+                .input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(entering));
             self.fullscreen_active = entering;
         }
@@ -7856,7 +7900,8 @@ ui.add_space(8.0);
         let pos_fraction = self.player.position_fraction();
         let volume = self.player.volume;
         let cur_time = format_duration(self.player.position());
-        let dur_time = format_duration(self.player.duration);
+        // Track total duration label: rendered from the drag preview during
+        // a seek-drag (preview_secs), as the plain total otherwise.
         let shuffle = self.shuffle;
         let repeat_mode = self.repeat_mode;
 
@@ -8191,14 +8236,41 @@ ui.add_space(8.0);
                     let seek_rect =
                         Rect::from_center_size(Pos2::new(bar_left + bar_w / 2.0, bar_y), Vec2::new(bar_w, 12.0));
                     let seek_resp = ui.interact(seek_rect, Id::new("seek"), Sense::click_and_drag());
-                    draw_pill_bar(ui.painter(), seek_rect, pos_fraction, seek_resp.hovered(), 6.0);
-                    if let Some(f) = bar_fraction_from_response(ui, &seek_resp, seek_rect) {
-                        self.player.seek(f);
+                    // While dragging, render the THUMB at the pointer's
+                    // position (preview only) and suppress auto-advance;
+                    // the actual seek fires ONCE on release / click.
+                    let drag_fraction = bar_fraction_from_response(ui, &seek_resp, seek_rect);
+                    if seek_resp.dragged() {
+                        self.seek_bar_dragging = true;
+                        if let Some(f) = drag_fraction {
+                            self.seek_drag_fraction = Some(f);
+                        }
+                    } else {
+                        self.seek_bar_dragging = false;
+                    }
+                    // Render fraction: the live drag preview when dragging,
+                    // the real playback position otherwise.
+                    let render_fraction =
+                        self.seek_drag_fraction.unwrap_or(pos_fraction);
+                    let preview_secs =
+                        self.player.duration.mul_f64(render_fraction as f64);
+                    draw_pill_bar(ui.painter(), seek_rect, render_fraction, seek_resp.hovered(), 6.0);
+                    // Commit: one seek per gesture — on drag release (with
+                    // the last previewed fraction) or on a plain click.
+                    if seek_resp.drag_stopped() {
+                        if let Some(f) = self.seek_drag_fraction.take() {
+                            self.player.seek(f);
+                        }
+                    } else if seek_resp.clicked() {
+                        if let Some(f) = drag_fraction {
+                            self.player.seek(f);
+                        }
+                        self.seek_drag_fraction = None;
                     }
                     ui.painter().text(
                         Pos2::new(seek_rect.right() + 8.0, bar_y),
                         Align2::LEFT_CENTER,
-                        &dur_time,
+                        &format_duration(preview_secs),
                         time_font,
                         TEXT_MUTED,
                     );

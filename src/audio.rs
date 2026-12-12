@@ -274,6 +274,13 @@ impl StreamAbortHandle {
         Self { buffer }
     }
 
+    /// The shared stream buffer this handle guards: the seek fallback
+    /// rebuilds a fresh `StreamCursor` + decoder over it when the active
+    /// stream's decoder can't `try_seek`.
+    pub fn buffer(&self) -> Arc<StreamBuffer> {
+        self.buffer.clone()
+    }
+
     pub fn abort(&self) {
         self.buffer.abort();
     }
@@ -367,6 +374,12 @@ pub struct AudioPlayer {
     /// never pops out loud before the seek lands; the volume is restored
     /// only after pause + try_seek have completed.
     silent_restore: bool,
+    /// Moment of the last accepted seek (drag/click on the seek bar,
+    /// seek_seconds, or an explicit seek to 0). A seek can transiently
+    /// empty the sink or report position 0 while the decoder re-buffers —
+    /// `tick()` must never read that as "track ended" and auto-advance.
+    /// The grace window covers the decode/re-buffer gap.
+    last_seek_at: Option<Instant>,
 }
 
 impl Default for AudioPlayer {
@@ -407,6 +420,7 @@ impl AudioPlayer {
             selected_output: None,
             pending_online_resume: None,
             silent_restore: false,
+            last_seek_at: None,
         }
     }
 
@@ -958,30 +972,154 @@ impl AudioPlayer {
     }
 
     /// Seek to a fraction (0..1) of the track duration. Falls back to a
-    /// position reset when the decoder cannot seek.
+    /// position reset when the decoder cannot seek. Seek-to-start (target
+    /// <= 250ms) NEVER relies on try_seek(ZERO) alone: a rodio/symphonia
+    /// decoder at (or near) EOF can end up empty after a back-to-start
+    /// seek, so the active source is restarted from 0:00 instead —
+    /// play_file for local files, a rebuilt cursor+decoder for online
+    /// streams — preserving the current play/pause state.
     pub fn seek(&mut self, fraction: f32) {
         let fraction = fraction.clamp(0.0, 1.0);
         if self.duration.is_zero() {
             return;
         }
         let target = self.duration.mul_f64(fraction as f64);
-        match &self.backend {
+        // Arm the end-detection grace window BEFORE seeking: a seek (most
+        // visibly to 0.0) can transiently empty the sink or report position
+        // 0 while the decoder re-buffers, which tick() used to read as
+        // "track ended" — skipping to the next song.
+        self.last_seek_at = Some(Instant::now());
+        // Seek-to-start: restart the current source from 0:00 outright.
+        // try_seek(ZERO) alone can leave decoders empty/at-EOF; a fresh
+        // append of the same source always plays from the top.
+        if target <= Duration::from_millis(250) {
+            let was_playing = self.transport == Transport::Playing;
+            if self.source == PlaybackSource::OnlineBytes {
+                self.restart_online_stream_at_zero(was_playing);
+            } else if let Some(path) = self.current_path.clone() {
+                // Local file: play_file rebuilds and appends from the top.
+                let duration = self.duration;
+                self.play_file(&path, duration);
+                if !was_playing {
+                    self.pause();
+                }
+            }
+            // Re-arm the grace window: the restart gap must never read as
+            // end-of-track.
+            self.last_seek_at = Some(Instant::now());
+            return;
+        }
+        // Clone the player Arc up front so the fallback branches can borrow
+        // `self` mutably (restart_online_stream / play_file) afterwards.
+        let live_player = match &self.backend {
             Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
-                if let Err(err) = player.try_seek(target) {
+                Some(player.clone())
+            }
+            _ => None,
+        };
+        if let Some(player) = live_player {
+            if let Err(err) = player.try_seek(target) {
+                if self.source == PlaybackSource::OnlineBytes {
+                    // Online streams: the progressive decoder usually
+                    // can't seek (it reads a growing shared buffer).
+                    // Rebuild a fresh cursor + decoder over the SAME
+                    // buffer and append it, preserving play/pause —
+                    // the online counterpart of play_file's restart
+                    // fallback for local tracks.
+                    eprintln!("audio: online seek failed, restarting stream ({err})");
+                    self.restart_online_stream(&player, target);
+                } else {
                     eprintln!("audio: seek failed, restarting track ({err})");
-                    // Safe fallback: restart from the beginning (local files
-                    // only; online buffers just reset via the sim path below
-                    // never happens here since the source is a file).
+                    // Safe fallback: restart from the beginning (local
+                    // files only).
                     if let Some(path) = self.current_path.clone() {
                         let duration = self.duration;
                         self.play_file(&path, duration);
                     }
                 }
             }
-            _ => {
-                self.sim_position = target;
-            }
+        } else {
+            self.sim_position = target;
         }
+    }
+
+    /// Restart the active online stream at 0:00: rebuild a fresh cursor +
+    /// decoder over the same shared buffer (which still holds all received
+    /// bytes) and append it, preserving the play/pause transport. Used for
+    /// seek-to-start, where try_seek(ZERO) can strand an empty sink.
+    fn restart_online_stream_at_zero(&mut self, was_playing: bool) {
+        let Some(abort) = self.stream_abort.clone() else {
+            return;
+        };
+        let buffer = abort.buffer();
+        let total = buffer.final_len().map(|n| n as u64);
+        let cursor = StreamCursor::new(buffer.clone(), total.unwrap_or(u64::MAX));
+        let mut builder = Decoder::builder().with_data(cursor);
+        if let Some(t) = total {
+            builder = builder.with_byte_len(t);
+        }
+        let Ok(decoder) = builder.build() else {
+            eprintln!("audio: online restart-at-zero failed (decode error)");
+            return;
+        };
+        // Refresh the abort handle BEFORE borrowing the player for stop/
+        // append: the new handle guards the same buffer the fresh decoder
+        // reads, and the old decode chain is ended by player.stop().
+        self.stream_abort = Some(StreamAbortHandle::new(buffer.clone()));
+        if let Some(player) = self.live_player() {
+            player.stop();
+            player.append(decoder);
+            if was_playing {
+                player.play();
+            } else {
+                player.pause();
+            }
+        } else {
+            // Simulated backend: just reset the sim position.
+            self.sim_position = Duration::ZERO;
+        }
+    }
+
+    /// Rebuild the active online stream over its shared buffer and append
+    /// it to the sink, seeking to `target` (skipped for a seek-to-start,
+    /// where a fresh cursor already begins at byte 0). Preserves the
+    /// current play/pause transport and the active format metadata.
+    fn restart_online_stream(
+        &mut self,
+        player: &std::sync::Arc<Player>,
+        target: Duration,
+    ) {
+        let Some(abort) = self.stream_abort.clone() else {
+            return;
+        };
+        let buffer = abort.buffer();
+        let total = buffer.final_len().map(|n| n as u64);
+        let cursor = StreamCursor::new(buffer.clone(), total.unwrap_or(u64::MAX));
+        let mut builder = Decoder::builder().with_data(cursor);
+        if let Some(t) = total {
+            builder = builder.with_byte_len(t);
+        }
+        let Ok(decoder) = builder.build() else {
+            eprintln!("audio: online stream restart failed (decode error)");
+            return;
+        };
+        // The old decode chain is ended by player.stop(); abort its reads
+        // so a network-stalled cursor cannot keep that thread alive.
+        let was_playing = self.transport == Transport::Playing;
+        self.stream_abort = Some(StreamAbortHandle::new(buffer.clone()));
+        player.stop();
+        player.append(decoder);
+        if !target.is_zero() {
+            let _ = player.try_seek(target);
+        }
+        if was_playing {
+            player.play();
+        } else {
+            player.pause();
+        }
+        // Fresh append + re-seek: re-arm the grace window so the restart
+        // gap can't read as end-of-track.
+        self.last_seek_at = Some(Instant::now());
     }
 
     /// Seek relative to the current position by `delta_secs` (negative =
@@ -997,6 +1135,9 @@ impl AudioPlayer {
         let target = (current + delta_secs)
             .clamp(0.0, self.duration.as_secs_f64());
         let target = Duration::from_secs_f64(target);
+        // Same end-detection grace window as seek(): the re-buffer gap
+        // after a jump must not read as end-of-track.
+        self.last_seek_at = Some(Instant::now());
         match &self.backend {
             Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 if let Err(err) = player.try_seek(target) {
@@ -1023,6 +1164,17 @@ impl AudioPlayer {
         }
     }
 
+    /// True while the end-detection grace window is still open: a seek (or
+    /// a still-dragging seek bar) can transiently empty the sink or reset
+    /// the position to 0 while the decoder re-buffers, and that state must
+    /// never read as "track ended". The window covers the decode/re-buffer
+    /// gap; real end-of-track still fires once playback continues past it.
+    fn seek_grace_active(&self) -> bool {
+        self.last_seek_at
+            .map(|t| t.elapsed() < Duration::from_millis(1500))
+            .unwrap_or(false)
+    }
+
     /// Advance simulated playback and detect track end for auto-advance.
     /// Returns `true` when the current track just finished. Paused tracks
     /// never tick, so a pause can never be mistaken for track end.
@@ -1030,9 +1182,25 @@ impl AudioPlayer {
         if self.transport != Transport::Playing {
             return false;
         }
+        if self.seek_grace_active() {
+            // Inside the post-seek grace window: never report end-of-track.
+            // (A seek that transiently empties the sink — especially
+            // seek-to-0:00 — must not skip to the next track.)
+            return false;
+        }
         match &self.backend {
             Backend::Live { player, .. } if self.source != PlaybackSource::Demo => {
                 let pos = player.get_pos();
+                // Near-start guard: a real track (>= 5s) can never have
+                // FINISHED while the reported position is still under 2s —
+                // this state is always a seek-to-start / decoder restart
+                // transient (empty sink, position 0), never end-of-track.
+                // Without this, seek-to-0:00 skips to the next song.
+                let near_zero = self.duration >= Duration::from_secs(5)
+                    && pos < Duration::from_secs(2);
+                if near_zero {
+                    return false;
+                }
                 // Online streams: an empty sink only means "finished" when
                 // playback is within the last few seconds of the track — a
                 // mid-track buffer underrun (network stall) also empties the
