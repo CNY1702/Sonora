@@ -1811,7 +1811,19 @@ pub struct SharedLiveSource(
 impl Iterator for SharedLiveSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        self.0.lock().ok()?.next()
+        let sample = self.0.lock().ok()?.next()?;
+        // Radio-only loudness boost (~+5.3 dB): radio broadcasts sit well
+        // below music-stream loudness. A soft limiter above ±0.85 keeps
+        // loud ads/DJs from harsh digital clipping — the curve eases into
+        // ±1.0 instead of hard-clamping. Regular songs never pass through
+        // here (this wrapper only carries live radio streams).
+        let boosted = sample * 1.85;
+        let out = if boosted.abs() <= 0.85 {
+            boosted
+        } else {
+            boosted.signum() * (0.85 + 0.15 * ((boosted.abs() - 0.85) / 0.15).tanh())
+        };
+        Some(out)
     }
 }
 

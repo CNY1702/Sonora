@@ -276,6 +276,10 @@ pub struct PlayerApp {
     /// True when the user manually scrolled the lyrics panel away from the
     /// active line; disables auto-scroll until the next line transition.
     lyrics_follow_disabled: bool,
+    /// Smoothed scroll offset (in points) for the synced-lyrics view: eased
+    /// toward the active line's target every frame with `stable_dt` so the
+    /// view glides instead of jumping. `None` = snap on the next update.
+    lyrics_scroll_smooth: Option<f32>,
     /// Global UI text/UI scale (1.0 = default; clamped 0.80..=1.50).
     pub ui_scale: f32,
     /// "Add to Playlist" submenu expanded inside the open context menu.
@@ -773,6 +777,7 @@ impl Default for PlayerApp {
             last_scrolled_lyric_idx: None,
             last_scrolled_track_id: None,
             lyrics_follow_disabled: false,
+            lyrics_scroll_smooth: None,
             // Default text size 110% until a saved custom scale overrides it.
             ui_scale: 1.1,
             playlist_submenu_expanded: false,
@@ -9213,6 +9218,7 @@ ui.add_space(8.0);
             self.last_scrolled_track_id = track_id;
             self.last_scrolled_lyric_idx = None;
             self.lyrics_follow_disabled = false;
+            self.lyrics_scroll_smooth = None;
         }
         // Active track: a local library track, or the online (YouTube)
         // stream — both count; the panel must not fall back to the idle
@@ -9343,12 +9349,34 @@ ui.add_space(8.0);
                     }
                     crate::lyrics::Lyrics::Synced(lines) => {
                         let active_idx = crate::lyrics::active_line_index(&lines, pos);
-                        egui::ScrollArea::vertical()
+                        // Only line-level timestamps are stored by parse_lrc;
+                        // Enhanced LRC inline word tags (<mm:ss.xx>) were
+                        // stripped at parse time, so the sweep is always the
+                        // proportional interpolation between this line's
+                        // start and the next line's start.
+                        let sweep_frac = active_idx.and_then(|a| {
+                            let start = lines[a].time.as_secs_f32();
+                            let end = lines
+                                .get(a + 1)
+                                .map(|l| l.time.as_secs_f32())
+                                .unwrap_or_else(|| {
+                                    start + 5.0 // hold the full sweep on the last line
+                                });
+                            if end > start {
+                                Some(((pos.as_secs_f32() - start) / (end - start)).clamp(0.0, 1.0))
+                            } else {
+                                Some(1.0)
+                            }
+                        });
+                        let playing = self.player.transport == Transport::Playing;
+                        // While playing with synced lyrics visible the sweep
+                        // animates every frame.
+                        if playing && sweep_frac.is_some() {
+                            ui.ctx().request_repaint();
+                        }
+                        let scroll_output = egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                // Rows are left-aligned by the vertical
-                                // ScrollArea's default top_down(LEFT) layout;
-                                // add_sized Labels wrap from the left edge.
                                 // Manual-scroll detection: wheel movement over
                                 // the lyrics panel disables follow until the
                                 // user re-enables it via the Follow pill.
@@ -9356,63 +9384,167 @@ ui.add_space(8.0);
                                 if wheel != 0.0 {
                                     let over_panel = ui
                                         .input(|i| i.pointer.latest_pos())
-                                        .is_some_and(|p| {
-                                            ui.max_rect().contains(p)
-                                        });
+                                        .is_some_and(|p| ui.max_rect().contains(p));
                                     if over_panel {
                                         self.lyrics_follow_disabled = true;
                                     }
                                 }
-                                // Wrap lines within the panel: 12px right
-                                // padding keeps text clear of the scrollbar.
-                                let max_text_width =
-                                    (ui.available_width() - 16.0).max(120.0);
+                                // Constrained wrap width (~460px) so phrases
+                                // balance naturally without 1-word orphan
+                                // wraps; never wider than the panel allows.
+                                let max_text_width = (ui.available_width() - 16.0)
+                                    .min(460.0)
+                                    .max(120.0);
+                                // Smooth scroll easing: glide toward the
+                                // active line's target every frame using
+                                // stable_dt (only while follow is on).
+                                let dt = ui.input(|i| i.stable_dt).min(0.1);
+                                let follow_target = if self.lyrics_follow_disabled {
+                                    None
+                                } else {
+                                    active_idx
+                                };
+                                if let Some(target) = follow_target {
+                                    if self.lyrics_scroll_smooth.is_none() {
+                                        // First frame: snap.
+                                        self.lyrics_scroll_smooth = Some(0.0);
+                                    }
+                                    // Target offset in points: active line at
+                                    // ~38% from the viewport top. Line height
+                                    // ≈ size + gap (see layout below).
+                                    let line_pitch = 15.0 + 15.0;
+                                    let viewport_h = ui.clip_rect().height();
+                                    let target_offset =
+                                        (target as f32 * line_pitch - viewport_h * 0.38)
+                                            .max(0.0);
+                                    let smooth =
+                                        self.lyrics_scroll_smooth.unwrap_or(target_offset);
+                                    // Exponential ease: ~63% of the remaining
+                                    // distance per 250 ms.
+                                    let t = 1.0 - (-dt / 0.25).exp();
+                                    self.lyrics_scroll_smooth =
+                                        Some(smooth + (target_offset - smooth) * t);
+                                }
                                 for (i, line) in lines.iter().enumerate() {
                                     let is_active = Some(i) == active_idx;
-                                    // Per-line click-to-seek: the wrapped
-                                    // Label itself is interactive, so any
-                                    // wrapped continuation line is clickable.
-                                    let color = if is_active {
-                                        TEXT
-                                    } else if active_idx.is_some_and(|a| i < a) {
-                                        TEXT_MUTED
-                                    } else {
-                                        TEXT_FAINT
+                                    // Depth hierarchy: distance from the
+                                    // active line drives the muted-gray tier.
+                                    let dist = active_idx
+                                        .map_or(3, |a| (i as isize - a as isize).abs());
+                                    // Single clean font weight: the active
+                                    // line is simply larger, never bolded or
+                                    // double-drawn, so every letter stays
+                                    // razor-sharp.
+                                    let size = if is_active { 18.0 } else { 15.0 };
+                                    let text_font = FontId::proportional(size);
+                                    // Layout once; painted per-pass below.
+                                    let galley = ui.painter().layout(
+                                        line.text.clone(),
+                                        text_font,
+                                        Color32::WHITE,
+                                        max_text_width,
+                                    );
+                                    // Click-to-seek hit area: allocate the
+                                    // galley's space interactively (same seek
+                                    // path as the progress bar).
+                                    let (resp_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(galley.size().x.max(max_text_width.min(200.0)), galley.size().y),
+                                        egui::Sense::click(),
+                                    );
+                                    let line_rect = resp_rect;
+                                    let painter = ui.painter_at(line_rect.expand(40.0));
+                                    let draw_pos = resp_rect.min;
+                                    // Inactive line colors by distance from
+                                    // the active line: muted grays (NOT
+                                    // white) so only sung words shine.
+                                    let inactive_color = match dist {
+                                        1 => Color32::from_rgb(105, 110, 118),
+                                        2 => Color32::from_rgb(78, 82, 90),
+                                        _ => Color32::from_rgb(56, 60, 66),
                                     };
-                                    let (size, strong) = if is_active {
-                                        (18.0, true)
-                                    } else {
-                                        (15.0, false)
-                                    };
-                                    let mut rich = RichText::new(line.text.as_str())
-                                        .size(size)
-                                        .color(color);
-                                    if strong {
-                                        rich = rich.strong();
-                                    }
-                                    // Wrapped, clickable label: egui wraps at
-                                    // the max width so long lines flow onto
-                                    // multiple rows instead of clipping.
-                                    let response = ui
-                                        .add_sized(
-                                            egui::vec2(max_text_width, 0.0),
-                                            egui::Label::new(rich)
-                                                .wrap()
-                                                .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_cursor(
-                                            egui::CursorIcon::PointingHand,
+                                    if is_active {
+                                        // Karaoke sweep, exactly two passes at
+                                        // the SAME position (zero offset),
+                                        // both with an explicit override
+                                        // color so the job's baked-in color
+                                        // never leaks through: a dark muted
+                                        // slate gray for unsung words, then
+                                        // the identical galley in crisp white
+                                        // clipped to the swept width. No
+                                        // glow/offset pass — the text is
+                                        // never double-stamped.
+                                        painter.galley_with_override_text_color(
+                                            draw_pos,
+                                            galley.clone(),
+                                            Color32::from_rgb(82, 86, 94),
                                         );
-                                    let hovered = response.hovered();
-                                    let line_rect = response.rect;
-                                    let clicked = response.clicked();
+                                        if let Some(frac) = sweep_frac {
+                                            let rows = &galley.rows;
+                                            let total_chars: f32 = rows
+                                                .iter()
+                                                .map(|r| r.row.char_count_excluding_newline() as f32)
+                                                .sum();
+                                            let swept_chars = total_chars * frac;
+                                            let mut chars_left = swept_chars;
+                                            for placed in rows {
+                                                let row_rect_local = placed.rect();
+                                                let row_rect = Rect::from_min_size(
+                                                    draw_pos + row_rect_local.min.to_vec2(),
+                                                    row_rect_local.size(),
+                                                );
+                                                let row_chars =
+                                                    placed.row.char_count_excluding_newline() as f32;
+                                                if row_chars <= 0.0 {
+                                                    continue;
+                                                }
+                                                let row_frac =
+                                                    (chars_left / row_chars).clamp(0.0, 1.0);
+                                                chars_left -= row_chars;
+                                                if row_frac <= 0.0 {
+                                                    continue;
+                                                }
+                                                let sweep_x = row_rect.left()
+                                                    + row_rect.width() * row_frac;
+                                                let clip = Rect::from_min_max(
+                                                    Pos2::new(row_rect.left(), row_rect.top()),
+                                                    Pos2::new(sweep_x, row_rect.bottom()),
+                                                );
+                                                if clip.width() > 0.0 {
+                                                    painter
+                                                        .with_clip_rect(clip)
+                                                        .galley_with_override_text_color(
+                                                            draw_pos,
+                                                            galley.clone(),
+                                                            Color32::WHITE,
+                                                        );
+                                                }
+                                            }
+                                        } else {
+                                            // Before the first line: dim only.
+                                        }
+                                    } else {
+                                        // Muted gray dimming: only the
+                                        // currently sung words shine white.
+                                        painter.galley_with_override_text_color(
+                                            draw_pos,
+                                            galley.clone(),
+                                            inactive_color,
+                                        );
+                                    }
                                     // Hover hint: the line's timestamp.
+                                    let mm = line.time.as_secs() / 60;
+                                    let ss = line.time.as_secs() % 60;
+                                    let response = ui
+                                        .interact(
+                                            line_rect,
+                                            Id::new(format!("lyric-line-{}", i)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let hovered = response.hovered();
+                                    let clicked = response.clicked();
                                     if hovered {
-                                        let mm = line.time.as_secs() / 60;
-                                        let ss = line.time.as_secs() % 60;
-                                        response.on_hover_text(format!(
-                                            "{mm}:{ss:02}"
-                                        ));
+                                        response.on_hover_text(format!("{mm}:{ss:02}"));
                                     }
                                     if clicked {
                                         // Same seek path as the progress bar.
@@ -9443,14 +9575,58 @@ ui.add_space(8.0);
                                         && !self.lyrics_follow_disabled
                                     {
                                         self.last_scrolled_lyric_idx = active_idx;
+                                        self.lyrics_scroll_smooth = None; // re-snap target
                                         ui.scroll_to_rect(
                                             line_rect,
                                             Some(egui::Align::Center),
                                         );
                                     }
-                                    ui.add_space(6.0);
+                                    ui.add_space(15.0);
                                 }
-                            });                    }
+                            });
+                        // Top & bottom edge fade masks: painted AFTER the
+                        // scroll area, but ONLY over the ScrollArea viewport
+                        // (its inner_rect) — never over the "Lyrics" title,
+                        // subtitle, or Follow button in the header. The
+                        // gradient uses the exact panel background color so
+                        // lines dissolve instead of hard-clipping.
+                        let scroll_rect = scroll_output.inner_rect;
+                        let fade_h = 48.0_f32;
+                        let fade_bg = LYRICS_BG;
+                        let painter = ui.painter_at(scroll_rect);
+                        let mut mesh = egui::Mesh::default();
+                        for (edge_top, r) in [
+                            (true, Rect::from_min_size(scroll_rect.left_top(), egui::vec2(scroll_rect.width(), fade_h))),
+                            (false, Rect::from_min_size(
+                                Pos2::new(scroll_rect.left(), scroll_rect.bottom() - fade_h),
+                                egui::vec2(scroll_rect.width(), fade_h),
+                            )),
+                        ] {
+                            let (c_edge, c_inner) = if edge_top {
+                                (
+                                    fade_bg,
+                                    Color32::from_rgba_unmultiplied(
+                                        fade_bg.r(), fade_bg.g(), fade_bg.b(), 0,
+                                    ),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgba_unmultiplied(
+                                        fade_bg.r(), fade_bg.g(), fade_bg.b(), 0,
+                                    ),
+                                    fade_bg,
+                                )
+                            };
+                            let idx0 = mesh.vertices.len() as u32;
+                            mesh.colored_vertex(Pos2::new(r.left(), r.top()), c_edge);
+                            mesh.colored_vertex(Pos2::new(r.right(), r.top()), c_edge);
+                            mesh.colored_vertex(Pos2::new(r.right(), r.bottom()), c_inner);
+                            mesh.colored_vertex(Pos2::new(r.left(), r.bottom()), c_inner);
+                            mesh.add_triangle(idx0, idx0 + 1, idx0 + 2);
+                            mesh.add_triangle(idx0, idx0 + 2, idx0 + 3);
+                        }
+                        painter.add(egui::Shape::mesh(mesh));
+                    }
                 }
             });
     }
@@ -12324,16 +12500,56 @@ impl PlayerApp {
                     Vec2::new(card_w, card_h),
                     Sense::click(),
                 );
-                let fill = if resp.hovered() || active {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 7)
-                };
+                // "Liquid glass" card base: dark translucent glass with a
+                // subtle station-accent tint (slightly stronger when hovered
+                // or tuned in). Alpha stays low enough that white text on
+                // top remains fully crisp.
+                let highlighted = resp.hovered() || active;
+                let tint_alpha = if highlighted { 20u8 } else { 14u8 };
+                let fill = Color32::from_rgba_unmultiplied(24, 24, 28, 185);
                 ui.painter().add(Shape::rect_filled(
                     rect,
                     egui::CornerRadius::same(10),
                     fill,
                 ));
+                ui.painter().add(Shape::rect_filled(
+                    rect,
+                    egui::CornerRadius::same(10),
+                    Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        tint_alpha,
+                    ),
+                ));
+                // Specular glass rim: crisp semi-transparent white border,
+                // brightening on hover / active station.
+                let rim_alpha = if highlighted { 58u8 } else { 32u8 };
+                ui.painter().add(Shape::rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(10),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, rim_alpha)),
+                    egui::StrokeKind::Inside,
+                ));
+                // Top-edge specular sheen: a highlight line along the upper
+                // edge fading to nothing across the top ~35% of the card —
+                // curved-glass light catch that never touches the text area.
+                let sheen_h = card_h * 0.35;
+                for i in 0..8 {
+                    let t = i as f32 / 8.0;
+                    let alpha = (22.0 * (1.0 - t)) as u8;
+                    if alpha == 0 {
+                        break;
+                    }
+                    let y = rect.top() + sheen_h * t;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(rect.left() + 4.0, y),
+                            Pos2::new(rect.right() - 4.0, y),
+                        ],
+                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+                    );
+                }
                 // Accent bar on the left edge.
                 ui.painter().add(Shape::rect_filled(
                     Rect::from_min_size(rect.left_top(), Vec2::new(4.0, card_h)),
@@ -12410,7 +12626,13 @@ impl PlayerApp {
                     Align2::CENTER_CENTER,
                     if active { "■" } else { "▶" },
                     FontId::proportional(13.0),
-                    Color32::WHITE,
+                    if active {
+                        Color32::WHITE
+                    } else {
+                        // Black play triangle on the green circle (Apple-style
+                        // high contrast); stop stays white.
+                        Color32::from_rgb(10, 10, 10)
+                    },
                 );
                 // "Now playing" hint beside the Stop button.
                 if active {

@@ -1275,30 +1275,41 @@ fn open_live_stream_single(url: &str) -> Result<OpenedStream, String> {
 /// Direct HTTP path: ONE open-ended GET pumped into the capped buffer.
 /// No Icy-MetaData (pure raw AAC/MP3 frames for symphonia), per-phase
 /// timeouts only — a live broadcast never gets a total lifetime cap.
+/// Shared HTTP agent for live-radio streams, reused across station switches
+/// so connections/roots aren't rebuilt each time. `no_delay(true)` (TCP
+/// NODELAY) delivers small AAC packets immediately instead of letting the
+/// OS stack buffer them — measurable on 512-byte probe windows.
+fn radio_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            // IPv4 only: Windows IPv6 stalls (no route / broken NDP) are the
+            // main cause of "timeout: connect" on these stations.
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            // Diagnostics show revma needs ~12-25s (multiple A-record tries +
+            // TLS + edge redirect); 6s/15s were too tight.
+            .timeout_connect(Some(std::time::Duration::from_secs(25)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(25)))
+            .max_redirects(5)
+            .no_delay(true)
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .build()
+            .into()
+    })
+}
+
 fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
     use std::io::Read as _;
     let buffer = std::sync::Arc::new(crate::audio::StreamBuffer::new());
     buffer.set_live_cap(LIVE_STREAM_BUFFER_CAP);
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        // IPv4 only: Windows IPv6 stalls (no route / broken NDP) are the
-        // main cause of "timeout: connect" on these stations.
-        .ip_family(ureq::config::IpFamily::Ipv4Only)
-        // Diagnostics show revma needs ~12-25s (multiple A-record tries +
-        // TLS + edge redirect); 6s/15s were too tight.
-        .timeout_connect(Some(std::time::Duration::from_secs(25)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(25)))
-        .max_redirects(5)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .build()
-        .into();
-    let response = agent
+    let response = radio_agent()
         .get(url)
         .header("Icy-MetaData", "0")
         .call()
@@ -1323,10 +1334,10 @@ fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
         content_type
     );
 
-    // Initial chunk: 2 KB is enough for symphonia to sync the first
-    // ADTS/MP3 frame (8 KB took ~1s at the measured ~9 KB/s radio bitrate —
-    // the direct cause of stations sticking on "buffering stream").
-    const PROBE_BYTES: usize = 2 * 1024;
+    // Initial chunk: 512 bytes covers one ADTS frame (~23-45 ms of stream
+    // data at typical radio bitrates) — decoding begins almost instantly
+    // (2 KB took ~0.25s, 8 KB ~1s at the measured ~9 KB/s radio bitrate).
+    const PROBE_BYTES: usize = 512;
     let mut initial = Vec::with_capacity(PROBE_BYTES);
     let mut chunk = vec![0u8; 32 * 1024];
     while initial.len() < PROBE_BYTES {
@@ -1345,8 +1356,14 @@ fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
     // AAC/ADTS streams: discard any leading bytes BEFORE the first valid
     // ADTS sync header (0xFFF...) so the decoder starts on a clean frame.
     // A connection opened mid-frame (or server-side prepend) makes
-    // new_aac stall or end silently otherwise.
-    let initial = if content_type.contains("aac") {
+    // new_aac stall or end silently otherwise. Detected by content-type
+    // OR an ADTS syncword present anywhere in the probe (covers servers
+    // that answer a generic application/octet-stream).
+    let aac_detected = is_aac_content_type(&content_type)
+        || initial
+            .windows(2)
+            .any(|w| w[0] == 0xFF && (w[1] & 0xF0) == 0xF0);
+    let initial = if aac_detected {
         let sync_pos = initial
             .windows(2)
             .position(|w| w[0] == 0xFF && (w[1] & 0xF0) == 0xF0);
@@ -1504,52 +1521,60 @@ fn open_live_stream_ffmpeg(ffmpeg: &Path, url: &str) -> Result<OpenedStream, Str
 }
 
 /// Shared tail of both live-stream paths: build the rodio decoder over
-/// the capped buffer, choosing a specialized reader when the Content-Type
-/// says AAC (ADTS) or MP3 — raw ADTS streams can fail generic format
-/// probing. The probe reads at most 32 KB (never EOF, never the 32 MB
-/// cap); a failed decode aborts the stream immediately so the UI never
-/// hangs on "Connecting...", and the exact error is returned for the
-/// toast so network vs. decoder failures are distinguishable.
+/// the capped buffer. ALL AAC streams (audio/aac, audio/aacp, audio/x-aac
+/// — Revma AND StreamTheWorld/Triton like BFM 89.9 & 988) go straight
+/// through AdtsAacSource (native CMSAACDecMFT HE-AAC decoding) instead of
+/// rodio's generic format probe, which can mis-probe raw ADTS streams.
+/// The probe reads at most 32 KB (never EOF, never the 32 MB cap); a
+/// failed decode aborts the stream immediately so the UI never hangs on
+/// "Connecting...", and the exact error is returned for the toast so
+/// network vs. decoder failures are distinguishable.
 fn finish_live_stream(
     content_type: &str,
     buffer: std::sync::Arc<crate::audio::StreamBuffer>,
 ) -> Result<OpenedStream, String> {
     buffer.set_probe_limit(32 * 1024);
     let make_cursor = || crate::audio::StreamCursor::new(buffer.clone(), u64::MAX);
-    let mut builder = rodio::Decoder::builder()
-        .with_data(make_cursor())
-        .with_seekable(false);
-    if content_type.contains("aac") {
-        builder = builder.with_hint("aac");
-    } else if content_type.contains("mpeg") || content_type.contains("mp3") {
-        builder = builder.with_hint("mp3");
-    }
-    let built = builder.build();
-    let decoder: Box<dyn rodio::Source<Item = f32> + Send> = match built {
-        Ok(d) => {
+    let decoder: Box<dyn rodio::Source<Item = f32> + Send> =
+        if is_aac_content_type(content_type) {
             buffer.finish_probe();
-            Box::new(d)
-        }
-        Err(e) => {
-            if content_type.contains("aac") {
-                buffer.finish_probe();
-                match AdtsAacSource::new(make_cursor()) {
-                    Ok(src) => Box::new(src),
-                    Err(adts_err) => {
-                        buffer.abort();
-                        return Err(format!("Audio decode error: {e} | ADTS: {adts_err}"));
-                    }
+            match AdtsAacSource::new(make_cursor()) {
+                Ok(src) => Box::new(src),
+                Err(adts_err) => {
+                    buffer.abort();
+                    return Err(format!("Audio decode error (ADTS): {adts_err}"));
                 }
-            } else {
-                buffer.abort();
-                return Err(format!("Audio decode error: {e}"));
             }
-        }
-    };
+        } else {
+            let mut builder = rodio::Decoder::builder()
+                .with_data(make_cursor())
+                .with_seekable(false);
+            if content_type.contains("mpeg") || content_type.contains("mp3") {
+                builder = builder.with_hint("mp3");
+            }
+            match builder.build() {
+                Ok(d) => {
+                    buffer.finish_probe();
+                    Box::new(d)
+                }
+                Err(e) => {
+                    buffer.abort();
+                    return Err(format!("Audio decode error: {e}"));
+                }
+            }
+        };
     Ok(OpenedStream {
         decoder: Box::new(decoder),
         abort: crate::audio::StreamAbortHandle::new(buffer),
     })
+}
+
+/// True when the stream's Content-Type identifies an AAC (ADTS) payload:
+/// audio/aac, audio/aacp, audio/x-aac and their parameterized variants.
+/// StreamTheWorld (BFM 89.9, 988) answers audio/aacp; Revma answers
+/// audio/aac.
+fn is_aac_content_type(content_type: &str) -> bool {
+    content_type.contains("aac")
 }
 
 struct AdtsAacSource {
