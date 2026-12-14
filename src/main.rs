@@ -6,6 +6,7 @@ mod audio;
 mod library;
 mod lyrics;
 mod persist;
+mod radio;
 mod recommend;
 mod sources;
 mod youtube;

@@ -53,6 +53,12 @@ pub struct PersistedState {
     /// on startup so the user's speaker/headphone choice survives restarts.
     #[serde(default)]
     pub output_device: Option<String>,
+    /// Radio session memory: last page, tuned station, and whether it was
+    /// playing when the app closed (auto-rejoined on the next launch).
+    #[serde(default)]
+    pub last_radio_station_id: Option<String>,
+    #[serde(default)]
+    pub last_radio_playing: bool,
     /// Offline lyrics cache from LRCLIB fetches.
     #[serde(default)]
     pub lyrics: Vec<CachedLyrics>,

@@ -54,6 +54,8 @@ pub enum Page {
     Playlists,
     Sources,
     Liked,
+    /// Malaysian live radio stations (SYOK-style page).
+    Radio,
     /// Synthetic page shown while the top search box has text.
     Search,
 }
@@ -566,6 +568,38 @@ pub struct PlayerApp {
     /// Monotonic stamp of the last trending fetch (drives the 30-minute
     /// in-session refresh cadence).
     trending_last_fetch: Option<std::time::Instant>,
+    /// Moment update() first ran: the automatic startup recommendation /
+    /// trending fetches are staggered ~2.5s past it so the first frame's
+    /// cover-art HTTP downloads get full network priority.
+    app_started_at: Option<std::time::Instant>,
+    /// Malaysian radio manager (stations + now-playing history).
+    radio_manager: crate::radio::MalaysiaRadioManager,
+    /// Station currently tuned in (audio playing), if any.
+    radio_active_station: Option<crate::radio::RadioStation>,
+    /// Incoming ICY now-playing results: (station name, raw title).
+    radio_icy_rx: std::sync::mpsc::Receiver<(String, Option<String>)>,
+    radio_icy_tx: std::sync::mpsc::Sender<(String, Option<String>)>,
+    /// Instant of the last ICY metadata poll (drives the ~12s cadence).
+    radio_last_icy_poll: Option<std::time::Instant>,
+    /// True while the radio stream is connecting (probe in flight).
+    radio_connecting: bool,
+    /// Completed radio stream opens: (station id, result). Applied in
+    /// poll_radio_stream; None receiver means the user moved on.
+    radio_stream_rx: Option<
+        std::sync::mpsc::Receiver<(String, Result<crate::youtube::OpenedStream, String>)>,
+    >,
+    /// Incoming async radio-browser URL fills: (station id, stream url).
+    radio_url_fill_rx: std::sync::mpsc::Receiver<Vec<(String, String)>>,
+    radio_url_fill_tx: std::sync::mpsc::Sender<Vec<(String, String)>>,
+    /// Radio page language filter ("All" / "English" / "Chinese" /
+    /// "Bahasa Melayu").
+    radio_language_filter: String,
+    /// Radio page search box text.
+    radio_search_text: String,
+    /// Deferred radio restore from the saved state: (station id, was
+    /// playing). Consumed once startup completes — tuning requires the
+    /// full app (egui ctx, channels) to be live.
+    radio_restore: Option<(String, bool)>,
     /// Search result cache keyed by normalized (lowercased, trimmed) query —
     /// repeats and back/forward navigation return instantly.
     /// Cached searches: all fetched pages plus the remaining continuation
@@ -686,6 +720,8 @@ impl Default for PlayerApp {
         let (monitor_tx, monitor_rx) = std::sync::mpsc::channel::<()>();
         let (recommend_tx, recommend_rx) = std::sync::mpsc::channel();
         let (trending_tx, trending_rx) = std::sync::mpsc::channel();
+        let (radio_icy_tx, radio_icy_rx) = std::sync::mpsc::channel();
+        let (radio_url_fill_tx, radio_url_fill_rx) = std::sync::mpsc::channel();
         let monitor_pending: std::sync::Arc<std::sync::atomic::AtomicBool> =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Saved window geometry: seeded here so every playback-state save
@@ -842,6 +878,19 @@ impl Default for PlayerApp {
             trending_tx,
             trending_fetching: false,
             trending_last_fetch: None,
+            app_started_at: None,
+            radio_manager: crate::radio::MalaysiaRadioManager::new(),
+            radio_active_station: None,
+            radio_icy_rx,
+            radio_icy_tx,
+            radio_last_icy_poll: None,
+            radio_connecting: false,
+            radio_stream_rx: None,
+            radio_url_fill_rx,
+            radio_url_fill_tx,
+            radio_language_filter: "All".to_owned(),
+            radio_search_text: String::new(),
+            radio_restore: None,
             search_cache: std::collections::HashMap::new(),
             stream_prefetch: crate::youtube::PrefetchCache::new(),
             stream_buffering: false,
@@ -911,6 +960,32 @@ impl Default for PlayerApp {
         app.trending_tracks = app.recommender.trending_tracks().to_vec();
         app.maybe_fetch_recommendations(false);
         app.maybe_fetch_trending();
+        // Radio session restore: if the app closed on the Radio page (or
+        // with a tuned station), return there and rejoin the broadcast.
+        // Was-playing stations re-tune automatically; paused ones show the
+        // station as active so the "⏸ PAUSED · Rejoin Live" pill appears.
+        if let Some((station_id, was_playing)) = app.radio_restore.take() {
+            if let Some(station) = app
+                .radio_manager
+                .stations
+                .iter()
+                .find(|s| s.id == station_id)
+                .cloned()
+            {
+                app.page = Page::Radio;
+                // Set the active station IMMEDIATELY so the bottom bar and
+                // hero card show it ("988 / Live Broadcast") from frame one
+                // — never the "No track playing" placeholder.
+                app.radio_active_station = Some(station.clone());
+                if was_playing {
+                    app.play_radio_station(station);
+                } else {
+                    // Paused state: live-mode UI (Rejoin pill) without
+                    // connecting a stream yet.
+                    app.player.is_live_stream = true;
+                }
+            }
+        }
         app
     }
 }
@@ -1176,6 +1251,11 @@ impl PlayerApp {
             muted: self.player.muted,
             ui_scale: self.ui_scale,
             output_device: self.player.selected_output_device().cloned(),
+            // Radio session memory: the tuned station (even while merely
+            // selected/paused) and whether audio was actually playing.
+            last_radio_station_id: self.radio_active_station.as_ref().map(|s| s.id.clone()),
+            last_radio_playing: self.radio_active_station.is_some()
+                && self.player.transport == Transport::Playing,
             lyrics,
         }
     }
@@ -1788,6 +1868,13 @@ impl PlayerApp {
             self.recommender.seed_from_playlist_names(&playlist_names);
             self.recommender.save();
         }
+        // Radio session restore: remember the tuned station and whether it
+        // was playing when the app closed. The actual tune-in is deferred
+        // (radio_restore consumed in PlayerApp::new) since the egui
+        // context and channels aren't live yet here.
+        if let Some(station_id) = &saved.last_radio_station_id {
+            self.radio_restore = Some((station_id.clone(), saved.last_radio_playing));
+        }
         // Auto-heal stale saved online entries (placeholder titles, raw
         // video ids, missing durations): queue background yt-dlp metadata
         // lookups that refresh the registry AND save it back to disk so the
@@ -2135,6 +2222,9 @@ impl PlayerApp {
     }
 
     fn play_track(&mut self, id: u32) {
+        // Any normal playback tears down radio state (live flag, connecting
+        // pill, in-flight connects).
+        self.stop_radio();
         if !self.suppress_queue_build {
             // Queue rebuilt from a non-playlist view: playlist context off.
             self.active_playlist_id = None;
@@ -2709,6 +2799,8 @@ impl PlayerApp {
     /// bounded range request, rodio starts, and the rest streams in. The
     /// LRCLIB lyrics lookup fires immediately, in parallel.
     fn play_online_track(&mut self, video_id: String, title: String, channel: String, duration_secs: u32) {
+        // Any normal playback tears down radio state.
+        self.stop_radio();
         if !self.suppress_queue_build {
             // Queue rebuilt from a non-playlist view: playlist context off.
             self.active_playlist_id = None;
@@ -3624,8 +3716,26 @@ impl PlayerApp {
     /// from its exact timestamp.
     fn handle_play_pause_request(&mut self) {
         match self.player.transport {
-            Transport::Playing => self.player.pause(),
-            Transport::Paused => self.player.play(),
+            Transport::Playing => {
+                self.player.pause();
+                // Persist immediately: a pause is a radio-session state
+                // change (Rejoin pill on the next launch).
+                if self.player.is_live_stream {
+                    self.save_state();
+                }
+            }
+            Transport::Paused => {
+                // Live radio: resuming from a paused sink would play stale
+                // buffered audio. Re-tune to the station instead — audio
+                // resumes directly at the live broadcast edge.
+                if self.player.is_live_stream {
+                    if let Some(station) = self.radio_active_station.clone() {
+                        self.play_radio_station(station);
+                        return;
+                    }
+                }
+                self.player.play();
+            }
             Transport::Stopped => {
                 // A parked restored-session stream (metadata + position
                 // preset, no decoder) plays through the parked-restart
@@ -3725,6 +3835,8 @@ impl PlayerApp {
         if tracks.is_empty() {
             return;
         }
+        // Any normal playback tears down radio state.
+        self.stop_radio();
         let start = start.min(tracks.len() - 1);
         // This queue belongs to a playlist: shuffle/repeat and the
         // end-of-playlist auto-advance chain now apply to it.
@@ -3874,6 +3986,8 @@ impl PlayerApp {
         let Some(item) = self.playback_queue.get(index).cloned() else {
             return;
         };
+        // Any normal playback tears down radio state.
+        self.stop_radio();
         // Played-history: record where we are BEFORE jumping, so Previous
         // (|<) can return to the actual previous song under shuffle.
         // Consecutive repeats are deduped; capped at 100 entries.
@@ -5348,6 +5462,383 @@ impl PlayerApp {
         self.maybe_fetch_trending();
     }
 
+    // ---------- Malaysian live radio ----------
+
+    /// Tune in to a station: stop everything (radio replaces the queue),
+    /// flag live-stream state IMMEDIATELY (seek bar swaps to ● LIVE while
+    /// connecting), and dispatch the entire stream open (HTTP connect,
+    /// header buffering, symphonia probe) to a background thread. Results
+    /// arrive via the `radio_stream_rx` mpsc channel and are applied in
+    /// `poll_radio_stream` — the UI thread NEVER blocks, so the user can
+    /// cancel or click another station while connecting.
+    fn play_radio_station(&mut self, station: crate::radio::RadioStation) {
+        // Radio is a standalone mode: any local/online track stops.
+        self.player.stop();
+        self.online_now_playing = None;
+        self.current_track_id = None;
+        self.stream_buffering = false;
+        // Live-stream flag goes up BEFORE connecting so the seek bar swaps
+        // for ● LIVE instantly; the lyrics panel is gated off by the same
+        // flag (its saved on/off state is untouched, so it returns on
+        // normal tracks).
+        self.player.is_live_stream = true;
+        self.radio_active_station = Some(station.clone());
+        self.radio_connecting = true;
+        // Persist immediately: a tune-in is a radio-session state change.
+        self.save_state();
+        // Fill any missing stream URLs (MELODY, BFM) asynchronously — the
+        // lookup only matters for stations without a built-in URL.
+        if station.stream_url.is_empty() {
+            self.spawn_radio_url_fill();
+            return;
+        }
+        self.dispatch_radio_stream(&station);
+        // NO ICY poll here: the stream is still connecting (revma can take
+        // 12-25s), and a simultaneous second GET to the same host doubles
+        // the connect load. poll_radio_stream fires the first ICY check
+        // the moment the audio stream is confirmed connected.
+        self.radio_last_icy_poll = None;
+    }
+
+    /// Spawn the background radio-browser fill for stations that still
+    /// have no stream URL (never on the UI thread).
+    fn spawn_radio_url_fill(&mut self) {
+        let tx = self.radio_url_fill_tx.clone();
+        std::thread::spawn(move || {
+            let mut manager = crate::radio::MalaysiaRadioManager::new();
+            manager.ensure_stream_urls();
+            let filled: Vec<(String, String)> = manager
+                .stations
+                .iter()
+                .filter(|s| !s.stream_url.is_empty())
+                .map(|s| (s.id.clone(), s.stream_url.clone()))
+                .collect();
+            let _ = tx.send(filled);
+        });
+    }
+
+    /// Dispatch the stream-open thread for a station (HTTP connect +
+    /// decoder probe happen off the UI thread; result lands via mpsc).
+    fn dispatch_radio_stream(&mut self, station: &crate::radio::RadioStation) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.radio_stream_rx = Some(rx);
+        let stream_url = station.stream_url.clone();
+        let fallbacks = station.fallback_urls.clone();
+        let station_id = station.id.clone();
+        let station_name = station.name.clone();
+        std::thread::spawn(move || {
+            let result = crate::youtube::open_live_stream_with_fallbacks(&stream_url, &fallbacks)
+                .map_err(|e| format!("{station_name}: {e}"));
+            let _ = tx.send((station_id, result));
+        });
+    }
+
+    /// Spawn one immediate ICY now-playing poll for a station.
+    fn spawn_icy_poll(&mut self, station: &crate::radio::RadioStation) {
+        let icy_url = station.stream_url.clone();
+        let icy_station = station.name.clone();
+        let icy_tx = self.radio_icy_tx.clone();
+        std::thread::spawn(move || {
+            let title = crate::radio::fetch_icy_stream_title(&icy_url);
+            let _ = icy_tx.send((icy_station, title));
+        });
+    }
+
+    /// Stop the radio stream and clear the active station.
+    fn stop_radio(&mut self) {
+        self.player.stop();
+        self.radio_active_station = None;
+        self.radio_last_icy_poll = None;
+        // Back to normal (non-live) playback state; drop any in-flight
+        // connect so a late result is discarded.
+        self.player.is_live_stream = false;
+        self.radio_connecting = false;
+        self.radio_stream_rx = None;
+        // Persist immediately: stopping radio must clear the remembered
+        // station in the saved state (not only on app exit).
+        self.save_state();
+    }
+
+    /// True while a live radio stream is active.
+    fn radio_playing(&self) -> bool {
+        self.radio_active_station.is_some()
+    }
+
+    /// Poll the ICY now-playing results and launch the next ~12s poll.
+    /// The background thread fetches the first `StreamTitle` block from
+    /// the station's stream; results feed the rolling history.
+    fn poll_radio_icy(&mut self) {
+        let mut changed = false;
+        while let Ok((station_name, title)) = self.radio_icy_rx.try_recv() {
+            changed = true;
+            if let Some(raw) = title {
+                self.radio_manager.push_now_playing(&station_name, &raw);
+            }
+        }
+        // Re-poll every ~12 seconds while a station is tuned in.
+        if self.radio_playing()
+            && self
+                .radio_last_icy_poll
+                .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(12))
+        {
+            self.radio_last_icy_poll = Some(std::time::Instant::now());
+            if let Some(station) = self.radio_active_station.clone() {
+                let stream_url = station.stream_url.clone();
+                let station_name = station.name.clone();
+                let icy_tx = self.radio_icy_tx.clone();
+                std::thread::spawn(move || {
+                    let title = crate::radio::fetch_icy_stream_title(&stream_url);
+                    let _ = icy_tx.send((station_name, title));
+                });
+            }
+        }
+        if changed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Current radio now-playing item, if any (bottom bar subtitle).
+    fn radio_now_playing(&self) -> Option<&crate::radio::RadioTrackHistoryItem> {
+        self.radio_manager.current_track.as_ref()
+    }
+
+    /// Draw a station logo/emblem into `rect` at any size. Prefers the
+    /// station's real favicon (via the async thumbnail cache, drawn inside
+    /// a rounded square with a subtle border); falls back to a branded
+    /// vector emblem: accent-gradient fill, bold callsign, and a small FM
+    /// frequency badge. Returns the texture handle when a real logo is
+    /// displayed (so callers can skip their own chrome).
+    fn draw_station_logo(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        station: &crate::radio::RadioStation,
+    ) -> bool {
+        let accent = Color32::from_rgb(
+            station.accent_color[0],
+            station.accent_color[1],
+            station.accent_color[2],
+        );
+        // Real favicon when a URL exists and the async cache has it.
+        if let Some(url) = &station.logo_url {
+            if let Some(texture) = self.thumbnail_texture(&self.egui_ctx.clone().unwrap(), url, &station.name) {
+                ui.painter().add(Shape::rect_filled(
+                    rect,
+                    egui::CornerRadius::same(8),
+                    Color32::from_rgb(28, 28, 30),
+                ));
+                // Fit the image inside the rect, centered (keep square).
+                let side = rect.width().min(rect.height());
+                let img_rect = Rect::from_center_size(rect.center(), Vec2::splat(side));
+                ui.painter().image(
+                    texture.id(),
+                    img_rect,
+                    Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0)),
+                    Color32::WHITE,
+                );
+                ui.painter().add(Shape::rect_stroke(
+                    img_rect,
+                    egui::CornerRadius::same(8),
+                    Stroke::new(1.0_f32, accent.gamma_multiply(0.7)),
+                    egui::StrokeKind::Inside,
+                ));
+                return true;
+            }
+        }
+        // Vector emblem: vertical accent gradient + bold callsign + FM badge.
+        ui.painter().add(Shape::rect_filled(
+            rect,
+            egui::CornerRadius::same(8),
+            accent.gamma_multiply(0.30),
+        ));
+        // Gradient wash: top slightly brighter than the bottom.
+        ui.painter().add(Shape::rect_filled(
+            Rect::from_min_size(rect.left_top(), Vec2::new(rect.width(), rect.height() * 0.55)),
+            egui::CornerRadius::same(8),
+            accent.gamma_multiply(0.55),
+        ));
+        ui.painter().add(Shape::rect_stroke(
+            rect,
+            egui::CornerRadius::same(8),
+            Stroke::new(1.0_f32, accent.gamma_multiply(0.8)),
+            egui::StrokeKind::Inside,
+        ));
+        // Callsign: first 2-4 chars of the station name, bold, upper area.
+        let callsign: String = station
+            .name
+            .chars()
+            .take(if station.name.len() > 5 { 4 } else { 3 })
+            .collect();
+        ui.painter().text(
+            Pos2::new(rect.center().x, rect.center().y - rect.height() * 0.12),
+            Align2::CENTER_CENTER,
+            &callsign,
+            FontId::proportional(rect.height() * 0.30),
+            Color32::WHITE,
+        );
+        // Small FM frequency badge near the bottom.
+        let freq_short = station.frequency.trim_end_matches(" FM").to_owned();
+        let badge_w = freq_short.len() as f32 * 6.2 + 12.0;
+        let badge_rect = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.bottom() - rect.height() * 0.20),
+            Vec2::new(badge_w, rect.height() * 0.20),
+        );
+        ui.painter().add(Shape::rect_filled(
+            badge_rect,
+            egui::CornerRadius::same(4),
+            Color32::from_black_alpha(120),
+        ));
+        ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            &freq_short,
+            FontId::proportional(rect.height() * 0.15),
+            Color32::WHITE,
+        );
+        false
+    }
+
+    /// Drain completed radio stream opens (mpsc): start the live decoder
+    /// when the result belongs to the still-selected station, surface
+    /// failures as a toast, and discard stale results (user moved on).
+    fn poll_radio_stream(&mut self) {
+        // Temporarily take the receiver so the processing below can freely
+        // call &mut self helpers (spawn_icy_poll); it's restored after the
+        // drain.
+        let Some(rx) = self.radio_stream_rx.take() else {
+            return;
+        };
+        let mut drained: Vec<(String, Result<crate::youtube::OpenedStream, String>)> = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            drained.push(item);
+        }
+        self.radio_stream_rx = Some(rx);
+        for (station_id, result) in drained {
+            // Stale connect (user stopped or switched stations): drop it.
+            let still_selected = self
+                .radio_active_station
+                .as_ref()
+                .map(|s| s.id == station_id)
+                .unwrap_or(false);
+            if !still_selected {
+                if let Ok(stream) = result {
+                    stream.abort.abort();
+                }
+                continue;
+            }
+            match result {
+                Ok(stream) => {
+                    self.radio_connecting = false;
+                    if self.player.play_live_stream(stream.decoder, stream.abort) {
+                        // Stream confirmed connected: fire the FIRST ICY
+                        // now-playing check now (and stagger the follow-ups
+                        // via the 12s poll cadence). Never at tune-in time —
+                        // a simultaneous GET doubles the connect load.
+                        self.radio_last_icy_poll = Some(std::time::Instant::now());
+                        if let Some(station) = self
+                            .radio_active_station
+                            .as_ref()
+                            .filter(|s| s.id == station_id)
+                            .cloned()
+                        {
+                            self.spawn_icy_poll(&station);
+                        }
+                    } else {
+                        self.handle_radio_tune_failure(&station_id, "player rejected the stream".to_owned());
+                    }
+                }
+                Err(err) => {
+                    self.handle_radio_tune_failure(&station_id, err);
+                }
+            }
+        }
+        if self.radio_connecting {
+            // Keep waking so the connecting pill animates and the result
+            // is applied the moment it lands.
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+
+    /// Shared tune-failure path: restore non-live state, clear the station
+    /// (when it's still the failed one), and toast the EXACT error so
+    /// network vs. decoder issues are immediately distinguishable.
+    fn handle_radio_tune_failure(&mut self, station_id: &str, err: String) {
+        self.radio_connecting = false;
+        self.player.is_live_stream = false;
+        let still_active = self
+            .radio_active_station
+            .as_ref()
+            .map(|s| s.id == station_id)
+            .unwrap_or(false);
+        let name = self
+            .radio_active_station
+            .as_ref()
+            .filter(|s| s.id == station_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "station".to_owned());
+        if still_active {
+            self.radio_active_station = None;
+        }
+        eprintln!("radio: tuning {name} failed: {err}");
+        self.toast = Some((
+            format!("Couldn't tune to {name}: {err}"),
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// Drain async radio-browser URL fills and merge them into the
+    /// station list (only empty URLs get filled — never overwrites).
+    fn poll_radio_url_fill(&mut self) {
+        let mut changed = false;
+        while let Ok(filled) = self.radio_url_fill_rx.try_recv() {
+            for (station_id, url) in filled {
+                if let Some(station) = self
+                    .radio_manager
+                    .stations
+                    .iter_mut()
+                    .find(|s| s.id == station_id && s.stream_url.is_empty())
+                {
+                    station.stream_url = url;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            // Stations that just gained URLs may still be waiting to tune.
+            if let Some(station) = self.radio_active_station.clone() {
+                if station.stream_url.is_empty() {
+                    if let Some(filled) = self
+                        .radio_manager
+                        .stations
+                        .iter()
+                        .find(|s| s.id == station.id && !s.stream_url.is_empty())
+                        .cloned()
+                    {
+                        self.radio_active_station = Some(filled.clone());
+                        self.dispatch_radio_stream(&filled);
+                        // ICY fires after poll_radio_stream confirms connect.
+                    }
+                }
+            }
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Live-stream UI guard: seek-bar scrubbing and near-end auto-skip are
+    /// meaningless on radio (the monitor thread reads these mirrors, and
+    /// audio.rs already gates end-of-track on `is_live_stream`). Kept as a
+    /// documented helper for callers that need the check explicitly.
+    #[allow(dead_code)]
+    fn seek_enabled(&self) -> bool {
+        !self.player.is_live_stream
+    }
+
     /// Home "Recommended For You" shelf: the taste-filtered candidate list
     /// rendered with the shared online result row. Clicking a row plays it
     /// and queues the rest of the recommendations behind it (same unified
@@ -5786,6 +6277,22 @@ impl PlayerApp {
 fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
     const TARGET: u32 = 128;
     let empty = (Vec::new(), 0u32, 0u32);
+
+    // Disk cache: processed 128x128 RGBA blobs stored under
+    // <data dir>/thumb_cache/<sha1(url)>.bin. A restart loads
+    // already-seen covers instantaneously from disk with zero network
+    // delay (a 128x128x4 blob = 64 KB per cover).
+    let cache_path = thumbnail_disk_path(url);
+
+    // 1) Disk hit: decode the stored RGBA blob straight to pixels.
+    if let Ok(blob) = std::fs::read(&cache_path) {
+        if blob.len() == (TARGET * TARGET * 4) as usize {
+            return (blob, TARGET, TARGET);
+        }
+        // Wrong size / corrupt: fall through to a fresh fetch.
+    }
+
+    // 2) Network fetch.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -5821,7 +6328,39 @@ fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
         image::imageops::FilterType::Triangle,
     );
     let rgba = scaled.into_rgba8().into_raw();
+    // 3) Persist the processed blob (best-effort; a failed write just
+    // means the next session re-fetches).
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&cache_path, &rgba);
     (rgba, TARGET, TARGET)
+}
+
+/// Disk path for a thumbnail's processed RGBA blob: <data dir>/thumb_cache/
+/// <hex(url)>.bin — same data directory convention as persist.rs.
+fn thumbnail_disk_path(url: &str) -> std::path::PathBuf {
+    let dir = if let Ok(d) = std::env::var("SONORA_DATA_DIR") {
+        if !d.is_empty() {
+            std::path::PathBuf::from(d)
+        } else {
+            std::env::var("APPDATA")
+                .map(|a| std::path::PathBuf::from(a).join("Sonora"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        }
+    } else {
+        std::env::var("APPDATA")
+            .map(|a| std::path::PathBuf::from(a).join("Sonora"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+    };
+    // Hash the URL into a filesystem-safe name (FNV-1a 64-bit; collision
+    // risk is negligible for a cache and a miss just re-fetches).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in url.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    dir.join("thumb_cache").join(format!("{hash:016x}.bin"))
 }
 
 /// Upper bound (pixels per side) for any thumbnail texture uploaded to
@@ -6900,13 +7439,24 @@ impl eframe::App for PlayerApp {
         self.poll_yt_downloads();
         self.poll_recommendations();
         self.poll_trending();
-        // Refresh the recommendation feed when its attempt stamp clears.
-        self.maybe_fetch_recommendations(false);
-        // Refresh trending when its 6-hour TTL expires.
-        self.maybe_fetch_trending();
+        self.poll_radio_icy();
+        self.poll_radio_stream();
+        self.poll_radio_url_fill();
+        // Stagger the automatic startup fetches ~2.5s past first frame so
+        // initial cover-art HTTP downloads get full network priority.
+        let started = *self.app_started_at.get_or_insert(std::time::Instant::now());
+        if started.elapsed() >= std::time::Duration::from_millis(2500) {
+            // Refresh the recommendation feed when its attempt stamp clears.
+            self.maybe_fetch_recommendations(false);
+            // Refresh trending when its 6-hour TTL expires.
+            self.maybe_fetch_trending();
+        }
 
         self.draw_bottom_bar(ctx);
-        if self.show_lyrics {
+        // Lyrics drawer: hidden on the Radio page (a broadcast has no
+        // lyrics), but the user's on/off STATE is untouched — switching
+        // back to Home/Tracks/Liked brings it right back if enabled.
+        if self.show_lyrics && self.page != Page::Radio {
             self.draw_lyrics_panel(ctx);
         }
         self.draw_sidebar(ctx);
@@ -6975,15 +7525,36 @@ impl PlayerApp {
         let Some((message, _)) = self.toast.clone() else {
             return;
         };
+        // Error/warning messages (radio tune failures, offline streams)
+        // show an amber ⚠ on a dark-amber surface; success toasts keep the
+        // green ✓.
+        let is_error = message.contains("Couldn't")
+            || message.contains("failed")
+            || message.contains("offline");
+        let (icon, icon_color, fill, border) = if is_error {
+            (
+                "⚠",
+                Color32::from_rgb(230, 170, 60),
+                Color32::from_rgb(44, 36, 18),
+                Color32::from_rgb(230, 170, 60),
+            )
+        } else {
+            (
+                "✓",
+                ACCENT,
+                Color32::from_rgb(24, 42, 30),
+                ACCENT,
+            )
+        };
         egui::Area::new(Id::new("toast"))
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let frame = egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 42, 30))
+                    .fill(fill)
                     .corner_radius(8.0)
                     .inner_margin(egui::Margin::symmetric(18, 10))
-                    .stroke(Stroke::new(1.0_f32, ACCENT))
+                    .stroke(Stroke::new(1.0_f32, border))
                     .shadow(egui::Shadow {
                         blur: 18,
                         offset: [0, 6],
@@ -6991,10 +7562,8 @@ impl PlayerApp {
                         ..Default::default()
                     });
                 frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("✓").color(ACCENT).size(15.0));
-                        ui.label(RichText::new(message).color(TEXT).size(13.5));
-                    });
+                    ui.label(RichText::new(icon).color(icon_color).size(15.0));
+                    ui.label(RichText::new(message).color(TEXT).size(13.5));
                 });
             });
     }
@@ -7212,6 +7781,7 @@ impl PlayerApp {
                             Page::Playlists => self.playlists_page(ui),
                             Page::Sources => self.sources_page(ui),
                             Page::Liked => self.liked_page(ui),
+                            Page::Radio => self.radio_page(ui),
                             Page::Search => self.search_page(ui),
                         }
                         ui.add_space(16.0);
@@ -7286,6 +7856,23 @@ impl PlayerApp {
                 // kept above "Your Library" per the Spotify layout.
                 if sidebar_item(ui, "♥", "Liked Songs", self.page == Page::Liked) {
                     self.navigate_to(Page::Liked);
+                }
+                // Radio directly below Liked Songs (SYOK-style live radio).
+                // Lyrics state is left untouched — the panel is gated off
+                // by page/live-stream checks, not by clobbering the flag.
+                if sidebar_item(ui, "📡", "Radio", self.page == Page::Radio) {
+                    // Kick off the async stream-URL fill (MELODY, BFM) for
+                    // stations without built-in URLs — background only.
+                    if self
+                        .radio_manager
+                        .stations
+                        .iter()
+                        .any(|s| s.stream_url.is_empty())
+                        && self.radio_url_fill_rx.try_recv().is_err()
+                    {
+                        self.spawn_radio_url_fill();
+                    }
+                    self.navigate_to(Page::Radio);
                 }
                 ui.add_space(10.0);
                 hline(ui);
@@ -8848,11 +9435,40 @@ ui.add_space(8.0);
 
     // --- Bottom transport bar: three zones (30% / 40% / 30%) ---
     fn draw_bottom_bar(&mut self, ctx: &egui::Context) {
+        // Radio overrides everything: a live broadcast has no local/online
+        // track. The title is the ICY song (or "Live Broadcast"); the
+        // artist slot shows the station name.
+        let radio_now = self
+            .radio_active_station
+            .clone()
+            .map(|station| {
+                let now = self.radio_now_playing().filter(|t| t.station_name == station.name);
+                let (title, artist) = match now {
+                    Some(t) if !t.title.is_empty() => {
+                        let artist = if t.artist.is_empty() {
+                            format!("{} · {}", station.name, t.played_at_label)
+                        } else {
+                            format!("{} · {}", t.artist, station.name)
+                        };
+                        (t.title.clone(), artist)
+                    }
+                    _ => ("Live Broadcast".to_owned(), station.name.clone()),
+                };
+                track_from_online(&crate::youtube::OnlineTrack {
+                    id: format!("radio:{}", station.id),
+                    title,
+                    channel: artist,
+                    raw_channel: station.name.clone(),
+                    duration_secs: 0,
+                    thumbnail_url: None,
+                })
+            });
         // Local track if one plays; otherwise the online (YouTube) track.
-        let now_playing = self
-            .current_track()
-            .cloned()
-            .or_else(|| self.online_now_playing.as_ref().map(|t| track_from_online(t)));
+        let now_playing = radio_now.or_else(|| {
+            self.current_track()
+                .cloned()
+                .or_else(|| self.online_now_playing.as_ref().map(|t| track_from_online(t)))
+        });
         // "Loading stream..." while the active online track resolves its URL
         // or downloads audio — covers both phases of the new pipeline.
         let online_buffering = self.stream_buffering;
@@ -8928,6 +9544,15 @@ ui.add_space(8.0);
                             Pos2::new(lrect.left() + 6.0 + 25.0, lrect.center().y),
                             Vec2::splat(50.0),
                         );
+                        // Radio: draw the station logo/emblem (44x44 inside
+                        // the 50px slot) instead of song-title artwork.
+                        if let Some(station) = self.radio_active_station.clone() {
+                            let logo_rect = Rect::from_center_size(
+                                badge.center(),
+                                Vec2::splat(44.0),
+                            );
+                            let _ = self.draw_station_logo(ui, logo_rect, &station);
+                        } else {
                         let thumb = self
                             .online_now_playing
                             .clone()
@@ -8938,6 +9563,7 @@ ui.add_space(8.0);
                             &track.title,
                             thumb.as_ref(),
                         );
+                        }
                         let text_x = badge.right() + 14.0;
                         // Heart + add-to-playlist occupy the rightmost
                         // ~76px of the left panel (two 32x32 hitboxes with
@@ -9099,26 +9725,75 @@ ui.add_space(8.0);
                     let (crect, _) =
                         ui.allocate_exact_size(Vec2::new(total - left_w - right_w, zone_h), Sense::hover());
                     let ccy = crect.center().y;
-                    // Control row, centered. Icons 18px, play 33px, 18px gaps.
-                    let icons: [(&str, f32); 5] = [
-                        ("🔀", 18.0),
-                        ("⏮", 18.0),
-                        ("PLAY", 33.0),
-                        ("⏭", 18.0),
-                        ("🔁", 18.0),
-                    ];
-                    let gaps = [18.0_f32; 5];
-                    let icons_w: f32 = icons.iter().map(|i| i.1).sum::<f32>() + gaps.iter().sum::<f32>() - 4.0;
+                    // Control row, centered. Icons 18px, play 33px, 18px
+                    // gaps. On the Radio page ONLY the central Play/Pause
+                    // renders — shuffle/prev/next/repeat are meaningless
+                    // for a broadcast (all 5 render on every other page).
+                    let radio_mode = self.page == Page::Radio || self.player.is_live_stream;
+                    // Radio center geometry: a centered horizontal strip of
+                    // exact width play_sz + 12 + pill_w, anchored to the
+                    // bar's center — two non-overlapping rects, never
+                    // clipped outside the center column.
+                    let (radio_play_rect, radio_pill_rect) = if radio_mode {
+                        let play_sz = 34.0_f32;
+                        let gap = 12.0_f32;
+                        let pill_h = 24.0_f32;
+                        let paused = self.player.transport == Transport::Paused;
+                        let pill_w = if paused { 176.0 } else { 72.0 };
+                        let strip_w = play_sz + gap + pill_w;
+                        let strip_left = crect.center().x - strip_w * 0.5;
+                        let strip_cy = crect.center().y;
+                        (
+                            Rect::from_min_size(
+                                Pos2::new(strip_left, strip_cy - play_sz * 0.5),
+                                Vec2::new(play_sz, play_sz),
+                            ),
+                            Rect::from_min_size(
+                                Pos2::new(strip_left + play_sz + gap, strip_cy - pill_h * 0.5),
+                                Vec2::new(pill_w, pill_h),
+                            ),
+                        )
+                    } else {
+                        (Rect::NOTHING, Rect::NOTHING)
+                    };
+                    let icons: [(&str, f32); 5] = if radio_mode {
+                        [("", 0.0), ("", 0.0), ("", 0.0), ("", 0.0), ("", 0.0)]
+                    } else {
+                        [
+                            ("🔀", 18.0),
+                            ("⏮", 18.0),
+                            ("PLAY", 33.0),
+                            ("⏭", 18.0),
+                            ("🔁", 18.0),
+                        ]
+                    };
+                    let gaps = if radio_mode {
+                        [0.0_f32; 5]
+                    } else {
+                        [18.0_f32; 5]
+                    };
+                    // Total row width: icon sizes + gaps; the -4.0 fudge
+                    // balances the play button's optical offset on the
+                    // full 5-button row and is dropped in radio mode.
+                    let icons_w: f32 = icons.iter().map(|i| i.1).sum::<f32>()
+                        + gaps.iter().sum::<f32>()
+                        - if radio_mode { 0.0 } else { 4.0 };
                     let mut x = crect.center().x - icons_w / 2.0;
                     let mut play_clicked = false;
                     for (idx, (icon, size)) in icons.iter().enumerate() {
                         let (icon, size) = (*icon, *size);
                         let gap = if idx < gaps.len() { gaps[idx] } else { 18.0 };
                         if icon == "PLAY" {
-                            let btn_rect = Rect::from_center_size(
-                                Pos2::new(x + size / 2.0, ccy - 10.0),
-                                Vec2::splat(size),
-                            );
+                            // Radio mode: draw at the precomputed radio
+                            // rect; normal mode at the row position.
+                            let btn_rect = if radio_mode {
+                                radio_play_rect
+                            } else {
+                                Rect::from_center_size(
+                                    Pos2::new(x + size / 2.0, ccy - 10.0),
+                                    Vec2::splat(size),
+                                )
+                            };
                             let resp = ui.interact(btn_rect, Id::new("play-pause"), Sense::click());
                             let radius = if resp.hovered() { size / 2.0 + 2.0 } else { size / 2.0 };
                             ui.painter().add(Shape::circle_filled(
@@ -9221,9 +9896,64 @@ ui.add_space(8.0);
                         self.handle_play_pause_request();
                     }
                     // Seek bar flanked by timestamps: 6px tall, up to 620px
-                    // wide, comfortably filling the center column.
+                    // wide, comfortably filling the center column. LIVE
+                    // radio replaces it entirely: the ● LIVE / Rejoin pill
+                    // sits SIDE-BY-SIDE with the Play/Pause button (10px
+                    // gap), both centered as one unit in the bar.
                     let time_font = FontId::proportional(12.5);
                     let bar_y = ccy + 20.0;
+                    if self.player.is_live_stream {
+                        // Pill drawn at the precomputed radio_pill_rect
+                        // (side-by-side with the Play button, no seek bar).
+                        let paused = self.player.transport == Transport::Paused;
+                        let pill_rect = radio_pill_rect;
+                        let pill_label = if paused {
+                            "⏸ PAUSED · Rejoin Live"
+                        } else {
+                            "● LIVE"
+                        };
+                        let pill_text = if paused { TEXT } else { Color32::from_rgb(239, 68, 68) };
+                        let pill_resp = if paused {
+                            ui.interact(pill_rect, Id::new("live-rejoin"), Sense::click())
+                        } else {
+                            ui.interact(pill_rect, Id::new("live-pill"), Sense::hover())
+                        };
+                        let (fill, border) = if paused {
+                            (
+                                Color32::from_rgb(40, 40, 42),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 60),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgb(52, 20, 24),
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 90),
+                            )
+                        };
+                        ui.painter().add(Shape::rect_filled(
+                            pill_rect,
+                            egui::CornerRadius::same(8),
+                            fill,
+                        ));
+                        ui.painter().add(Shape::rect_stroke(
+                            pill_rect,
+                            egui::CornerRadius::same(8),
+                            Stroke::new(1.0_f32, border),
+                            egui::StrokeKind::Inside,
+                        ));
+                        ui.painter().text(
+                            pill_rect.center(),
+                            Align2::CENTER_CENTER,
+                            pill_label,
+                            FontId::proportional(11.5),
+                            pill_text,
+                        );
+                        if paused && pill_resp.clicked() {
+                            // Rejoin the live broadcast edge.
+                            if let Some(station) = self.radio_active_station.clone() {
+                                self.play_radio_station(station);
+                            }
+                        }
+                    } else {
                     let bar_w = (crect.width() - 110.0).max(60.0).min(620.0);
                     let bar_left = crect.center().x - (bar_w + 100.0) / 2.0 + 44.0;
                     let seek_rect =
@@ -9281,6 +10011,7 @@ ui.add_space(8.0);
                         time_font,
                         TEXT_MUTED,
                     );
+                    } // end non-live seek-bar path
 
                     // ---- RIGHT (30%): lyrics toggle + volume ----
                     let (rrect, _) =
@@ -9288,9 +10019,16 @@ ui.add_space(8.0);
                     // Reserve 24px of empty space at the far right edge so the
                     // volume track never touches the window border.
                     let content_right = rrect.right() - 24.0;
-                    let vol_bar_w = 130.0;
+                    // Fixed-width volume slider (never stretches): 90px,
+                    // shifted one icon-slot left on the Radio page where
+                    // the Lyrics icon is hidden, so it hugs the right edge.
+                    let vol_bar_w = 90.0;
+                    let vol_slot_shift = if self.page == Page::Radio { 34.0 } else { 0.0 };
                     let vol_rect = Rect::from_center_size(
-                        Pos2::new(content_right - vol_bar_w / 2.0, rrect.center().y),
+                        Pos2::new(
+                            content_right - vol_bar_w / 2.0 - vol_slot_shift,
+                            rrect.center().y,
+                        ),
                         Vec2::new(vol_bar_w, 16.0),
                     );
                     // Speaker icon: click to toggle mute, remembering the
@@ -9318,22 +10056,38 @@ ui.add_space(8.0);
                         self.save_state();
                     }
                     // Lyrics toggle icon (16px left of the speaker).
-                    let lyr_center = Pos2::new(spk_center.x - 35.0, rrect.center().y);
-                    let lyr_rect = Rect::from_center_size(lyr_center, Vec2::splat(30.0));
-                    let lyr_resp = ui.interact(lyr_rect, Id::new("lyrics-toggle"), Sense::click());
-                    ui.painter().text(
-                        lyr_center,
-                        Align2::CENTER_CENTER,
-                        "🎤",
-                        FontId::proportional(19.0),
-                        if self.show_lyrics { ACCENT } else { TEXT_MUTED },
-                    );
-                    if lyr_resp.clicked() {
-                        self.show_lyrics = !self.show_lyrics;
+                    // Hidden ONLY on the Radio page (a live broadcast has
+                    // no lyrics); visible on Home/Tracks/Sources/Liked/
+                    // Search so the user keeps their toggle.
+                    if self.page != Page::Radio {
+                        let lyr_center = Pos2::new(spk_center.x - 35.0, rrect.center().y);
+                        let lyr_rect = Rect::from_center_size(lyr_center, Vec2::splat(30.0));
+                        let lyr_resp = ui.interact(lyr_rect, Id::new("lyrics-toggle"), Sense::click());
+                        ui.painter().text(
+                            lyr_center,
+                            Align2::CENTER_CENTER,
+                            "🎤",
+                            FontId::proportional(19.0),
+                            if self.show_lyrics { ACCENT } else { TEXT_MUTED },
+                        );
+                        if lyr_resp.clicked() {
+                            self.show_lyrics = !self.show_lyrics;
+                        }
                     }
-                    // Audio output device picker (16px left of lyrics):
-                    // headphone icon, tooltip shows the active device.
-                    let dev_center = Pos2::new(lyr_center.x - 35.0, rrect.center().y);
+                    // Audio output device picker (16px left of the lyrics
+                    // slot — still available during radio): headphone icon,
+                    // tooltip shows the active device. Sits 35px left of
+                    // the speaker normally; when the Lyrics slot is hidden
+                    // (Radio page), it slides into that position so the
+                    // right side of the bar has no empty gap.
+                    let dev_center = Pos2::new(
+                        if self.page == Page::Radio {
+                            spk_center.x - 35.0
+                        } else {
+                            spk_center.x - 70.0
+                        },
+                        rrect.center().y,
+                    );
                     let dev_rect = Rect::from_center_size(dev_center, Vec2::splat(30.0));
                     let dev_resp = ui.interact(dev_rect, Id::new("output-device"), Sense::click());
                     let active_output = self
@@ -11285,6 +12039,491 @@ impl PlayerApp {
                 RowAction::None => {}
             }
             ui.add_space(2.0);
+        }
+    }
+
+    /// Malaysian live radio (SYOK-style): Now On Air hero card, language
+    /// filter pills + search, station cards with Play/Stop, and a
+    /// Previously Played history list with a quick search/play action.
+    fn radio_page(&mut self, ui: &mut Ui) {
+        // --- Page header ---
+        ui.label(
+            RichText::new("Malaysia Radio")
+                .size(24.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new("Live FM broadcasts across Malaysia")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(14.0);
+
+        // --- Now On Air hero card ---
+        if let Some(station) = self.radio_active_station.clone() {
+            let accent = Color32::from_rgb(
+                station.accent_color[0],
+                station.accent_color[1],
+                station.accent_color[2],
+            );
+            let (rect, _) = ui
+                .allocate_exact_size(
+                    egui::vec2(ui.available_width(), 96.0),
+                    egui::Sense::hover(),
+                );
+            ui.painter().add(Shape::rect_filled(
+                rect,
+                egui::CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(
+                    station.accent_color[0],
+                    station.accent_color[1],
+                    station.accent_color[2],
+                    38,
+                ),
+            ));
+            ui.painter().add(Shape::rect_stroke(
+                rect,
+                egui::CornerRadius::same(12),
+                Stroke::new(1.0_f32, accent.gamma_multiply(0.6)),
+                egui::StrokeKind::Inside,
+            ));
+            // Station badge: real logo / branded emblem, 52x52.
+            let badge_rect = Rect::from_center_size(
+                Pos2::new(rect.left() + 42.0, rect.center().y),
+                Vec2::splat(52.0),
+            );
+            let _ = self.draw_station_logo(ui, badge_rect, &station);
+            // Station name + frequency + LIVE pill.
+            let text_left = rect.left() + 84.0;
+            ui.painter().text(
+                Pos2::new(text_left, rect.top() + 18.0),
+                Align2::LEFT_CENTER,
+                &station.name,
+                FontId::proportional(20.0),
+                TEXT,
+            );
+            ui.painter().text(
+                Pos2::new(text_left + 10.0 + station.name.len() as f32 * 11.0, rect.top() + 18.0),
+                Align2::LEFT_CENTER,
+                &station.frequency,
+                FontId::proportional(13.5),
+                TEXT_MUTED,
+            );
+            // ● LIVE pill (or "Connecting..." while the stream probe is in
+            // flight) right of the frequency.
+            let pill_left = text_left + 14.0 + station.name.len() as f32 * 11.0 + station.frequency.len() as f32 * 8.0;
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(pill_left, rect.top() + 8.0),
+                Vec2::new(if self.radio_connecting { 104.0 } else { 64.0 }, 20.0),
+            );
+            let (pill_label, pill_color, pill_fill) = if self.radio_connecting {
+                (
+                    "◌ Connecting...",
+                    TEXT_MUTED,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                )
+            } else {
+                (
+                    "● LIVE",
+                    Color32::from_rgb(255, 105, 120),
+                    Color32::from_rgba_unmultiplied(220, 40, 60, 70),
+                )
+            };
+            ui.painter().add(Shape::rect_filled(
+                pill_rect,
+                egui::CornerRadius::same(10),
+                pill_fill,
+            ));
+            ui.painter().text(
+                pill_rect.center(),
+                Align2::CENTER_CENTER,
+                pill_label,
+                FontId::proportional(11.5),
+                pill_color,
+            );
+            // Current song title & artist (or "Live Broadcast" between
+            // songs / talk segments; "Connecting to <Station>..." while
+            // the stream is still opening).
+            let (song_title, song_artist) = if self.radio_connecting {
+                (
+                    format!("Connecting to {}...", station.name),
+                    "buffering stream".to_owned(),
+                )
+            } else {
+                match self.radio_now_playing().filter(|t| t.station_name == station.name) {
+                    Some(t) if !t.title.is_empty() => (
+                        if t.artist.is_empty() {
+                            t.title.clone()
+                        } else {
+                            format!("{} — {}", t.artist, t.title)
+                        },
+                        t.played_at_label.clone(),
+                    ),
+                    _ => ("Live Broadcast".to_owned(), String::new()),
+                }
+            };
+            ui.painter().text(
+                Pos2::new(text_left, rect.center().y + 16.0),
+                Align2::LEFT_CENTER,
+                &truncate(&song_title, 48.0),
+                FontId::proportional(15.0),
+                TEXT,
+            );
+            if !song_artist.is_empty() {
+                ui.painter().text(
+                    Pos2::new(text_left, rect.bottom() - 14.0),
+                    Align2::LEFT_CENTER,
+                    &song_artist,
+                    FontId::proportional(12.0),
+                    TEXT_MUTED,
+                );
+            }
+            // Stop button on the right edge.
+            let stop_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - 60.0, rect.center().y),
+                Vec2::new(84.0, 34.0),
+            );
+            let stop_resp = ui.interact(stop_rect, Id::new("radio-stop"), Sense::click());
+            ui.painter().add(Shape::rect_filled(
+                stop_rect,
+                egui::CornerRadius::same(16),
+                if stop_resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                },
+            ));
+            ui.painter().rect_stroke(
+                stop_rect,
+                egui::CornerRadius::same(16),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                stop_rect.center(),
+                Align2::CENTER_CENTER,
+                "■ Stop",
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            if stop_resp.clicked() {
+                self.stop_radio();
+            }
+            ui.add_space(16.0);
+        }
+
+        // --- Language filter pills + search box ---
+        ui.horizontal(|ui| {
+            for lang in ["All", "English", "Chinese", "Bahasa Melayu"] {
+                let active = self.radio_language_filter == lang;
+                let pill_w =
+                    ui.painter().layout_no_wrap(lang.to_string(), FontId::proportional(12.5), TEXT).size().x + 24.0;
+                let (pill, resp) = ui.allocate_exact_size(
+                    Vec2::new(pill_w, 26.0),
+                    Sense::click(),
+                );
+                let fill = if active {
+                    ACCENT.gamma_multiply(0.28)
+                } else if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                };
+                ui.painter().add(Shape::rect_filled(
+                    pill,
+                    egui::CornerRadius::same(13),
+                    fill,
+                ));
+                ui.painter().text(
+                    pill.center(),
+                    Align2::CENTER_CENTER,
+                    lang,
+                    FontId::proportional(12.5),
+                    if active { TEXT } else { TEXT_MUTED },
+                );
+                if resp.clicked() {
+                    self.radio_language_filter = lang.to_owned();
+                }
+                ui.add_space(6.0);
+            }
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                // Keep the search box clear of the vertical scrollbar track.
+                ui.add_space(16.0);
+                let _search = ui.add_sized(
+                    [220.0, 26.0],
+                    egui::TextEdit::singleline(&mut self.radio_search_text)
+                        .hint_text("Search stations..."),
+                );
+            });
+        });
+        ui.add_space(12.0);
+
+        // --- Station cards grid ---
+        let query = self.radio_search_text.trim().to_lowercase();
+        let stations: Vec<crate::radio::RadioStation> = self
+            .radio_manager
+            .stations
+            .iter()
+            .filter(|s| {
+                (self.radio_language_filter == "All"
+                    || s.language == self.radio_language_filter)
+                    && (query.is_empty()
+                        || s.name.to_lowercase().contains(&query)
+                        || s.genre.to_lowercase().contains(&query)
+                        || s.frequency.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+        let card_w = 230.0_f32;
+        let card_h = 118.0_f32;
+        let mut tune: Option<crate::radio::RadioStation> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.spacing_mut().item_spacing.y = 14.0;
+            for station in stations.iter() {
+                let active = self
+                    .radio_active_station
+                    .as_ref()
+                    .map(|a| a.id == station.id)
+                    .unwrap_or(false);
+                let accent = Color32::from_rgb(
+                    station.accent_color[0],
+                    station.accent_color[1],
+                    station.accent_color[2],
+                );
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(card_w, card_h),
+                    Sense::click(),
+                );
+                let fill = if resp.hovered() || active {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 7)
+                };
+                ui.painter().add(Shape::rect_filled(
+                    rect,
+                    egui::CornerRadius::same(10),
+                    fill,
+                ));
+                // Accent bar on the left edge.
+                ui.painter().add(Shape::rect_filled(
+                    Rect::from_min_size(rect.left_top(), Vec2::new(4.0, card_h)),
+                    egui::CornerRadius::same(10),
+                    accent,
+                ));
+                let pad = 18.0;
+                // Station logo (40x40, top-right corner): real favicon when
+                // the async cache has it, branded emblem otherwise.
+                let logo_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - pad - 40.0, rect.top() + pad - 4.0),
+                    Vec2::splat(40.0),
+                );
+                let _ = self.draw_station_logo(ui, logo_rect, station);
+                // Frequency badge (top-left).
+                ui.painter().text(
+                    Pos2::new(rect.left() + pad, rect.top() + 18.0),
+                    Align2::LEFT_CENTER,
+                    &station.frequency,
+                    FontId::proportional(12.5),
+                    accent,
+                );
+                // Pulsing ● LIVE badge next to the frequency on the active
+                // station (pulse follows the UI time in 1.4s cycles).
+                if active {
+                    let phase = (ui.input(|i| i.time) * 4.0).fract();
+                    let alpha = 140 + ((1.0 - phase) * 100.0) as u8;
+                    let live_x = rect.left() + pad + station.frequency.len() as f32 * 8.5 + 14.0;
+                    ui.painter().text(
+                        Pos2::new(live_x, rect.top() + 18.0),
+                        Align2::LEFT_CENTER,
+                        "● LIVE",
+                        FontId::proportional(11.5),
+                        Color32::from_rgba_unmultiplied(255, 105, 120, alpha),
+                    );
+                }
+                // Station name: full width, readable (no mid-word cuts).
+                ui.painter().text(
+                    Pos2::new(rect.left() + pad, rect.top() + 46.0),
+                    Align2::LEFT_CENTER,
+                    &station.name,
+                    FontId::proportional(19.0),
+                    TEXT,
+                );
+                // Genre line: full width, muted.
+                ui.painter().text(
+                    Pos2::new(rect.left() + pad, rect.top() + 70.0),
+                    Align2::LEFT_CENTER,
+                    &station.genre,
+                    FontId::proportional(12.0),
+                    TEXT_MUTED,
+                );
+                // Play/Stop button (bottom-left, aligned under the text).
+                let btn_rect = Rect::from_center_size(
+                    Pos2::new(rect.left() + pad + 15.0, rect.bottom() - 24.0),
+                    Vec2::splat(30.0),
+                );
+                let btn_resp = ui.interact(
+                    btn_rect,
+                    Id::new(format!("radio-btn-{}", station.id)),
+                    Sense::click(),
+                );
+                ui.painter().circle_filled(
+                    btn_rect.center(),
+                    15.0,
+                    if btn_resp.hovered() {
+                        ACCENT.gamma_multiply(1.35)
+                    } else {
+                        ACCENT
+                    },
+                );
+                ui.painter().text(
+                    btn_rect.center(),
+                    Align2::CENTER_CENTER,
+                    if active { "■" } else { "▶" },
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                // "Now playing" hint beside the Stop button.
+                if active {
+                    ui.painter().text(
+                        Pos2::new(btn_rect.right() + 10.0, btn_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "Tuned in",
+                        FontId::proportional(11.5),
+                        ACCENT,
+                    );
+                }
+                if btn_resp.clicked() {
+                    // Explicit Stop on an active card; tune on inactive.
+                    if active {
+                        self.stop_radio();
+                    } else {
+                        tune = Some(station.clone());
+                    }
+                }
+                // Card body click also tunes in (when not already active).
+                if resp.clicked() && !active && !btn_resp.clicked() {
+                    tune = Some(station.clone());
+                }
+            }
+        });
+        if let Some(station) = tune {
+            self.play_radio_station(station);
+        }
+        ui.add_space(24.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        // --- Previously Played ---
+        ui.label(
+            RichText::new("Previously Played")
+                .size(16.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(8.0);
+        if self.radio_manager.previous_tracks.is_empty() {
+            // Muted empty-state hint until the first song changes on air.
+            ui.label(
+                RichText::new("Songs played on air will appear here")
+                    .small()
+                    .color(TEXT_FAINT),
+            );
+        } else {
+            let history: Vec<crate::radio::RadioTrackHistoryItem> = self
+                .radio_manager
+                .previous_tracks
+                .iter()
+                .take(15)
+                .cloned()
+                .collect();
+            for (i, item) in history.iter().enumerate() {
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 44.0),
+                    Sense::hover(),
+                );
+                if i % 2 == 0 {
+                    ui.painter().add(Shape::rect_filled(
+                        rect,
+                        egui::CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 5),
+                    ));
+                }
+                // Timestamp.
+                ui.painter().text(
+                    Pos2::new(rect.left() + 12.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &item.played_at_label,
+                    FontId::proportional(12.0),
+                    TEXT_FAINT,
+                );
+                // Station tag.
+                let tag_x = rect.left() + 90.0;
+                let tag_rect = Rect::from_min_size(
+                    Pos2::new(tag_x, rect.center().y - 9.0),
+                    Vec2::new(item.station_name.len() as f32 * 7.0 + 18.0, 18.0),
+                );
+                ui.painter().add(Shape::rect_filled(
+                    tag_rect,
+                    egui::CornerRadius::same(9),
+                    ACCENT.gamma_multiply(0.25),
+                ));
+                ui.painter().text(
+                    tag_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &item.station_name,
+                    FontId::proportional(10.5),
+                    TEXT,
+                );
+                // Song title / artist.
+                let song = if item.artist.is_empty() {
+                    item.title.clone()
+                } else {
+                    format!("{} — {}", item.artist, item.title)
+                };
+                ui.painter().text(
+                    Pos2::new(tag_rect.right() + 12.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &truncate(&song, 64.0),
+                    FontId::proportional(13.5),
+                    TEXT,
+                );
+                // Quick "search in Sonora" button on the right.
+                let find_rect = Rect::from_center_size(
+                    Pos2::new(rect.right() - 70.0, rect.center().y),
+                    Vec2::new(120.0, 26.0),
+                );
+                let find_resp =
+                    ui.interact(find_rect, Id::new(format!("radio-find-{i}")), Sense::click());
+                ui.painter().add(Shape::rect_filled(
+                    find_rect,
+                    egui::CornerRadius::same(13),
+                    if find_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                    },
+                ));
+                ui.painter().text(
+                    find_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "🔍 Find",
+                    FontId::proportional(10.5),
+                    if find_resp.hovered() { TEXT } else { TEXT_MUTED },
+                );
+                if find_resp.clicked() {
+                    // Dispatch a YouTube search for the song through the
+                    // existing pipeline and jump to the Search page.
+                    let q = if item.artist.is_empty() {
+                        item.title.clone()
+                    } else {
+                        format!("{} {}", item.artist, item.title)
+                    };
+                    self.dispatch_online_search(q);
+                }
+                ui.add_space(2.0);
+            }
         }
     }
 

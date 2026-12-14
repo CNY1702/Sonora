@@ -1080,8 +1080,9 @@ pub struct ResolvedStream {
 /// buffer plus the abort handle that unblocks its pending reads on track
 /// switch. Built from `PrefetchCache::resolve` + `open_stream_url_pub`.
 pub struct PreparedStream {
-    /// Decoder over the shared growable buffer (format already probed).
-    pub decoder: rodio::Decoder<crate::audio::StreamCursor>,
+    /// Live audio source (symphonia decoder over the buffer, or the ffmpeg
+    /// PCM pipe for radio) — anything rodio can append.
+    pub decoder: Box<dyn rodio::Source<Item = f32> + Send>,
     /// Handle that unblocks the decoder's pending reads on track switch.
     pub abort: crate::audio::StreamAbortHandle,
     /// The stream URL that actually worked (cache it for replays).
@@ -1131,7 +1132,7 @@ pub fn open_cached_stream(video_id: &str) -> Option<OpenedStream> {
         let total = buffer.final_len().unwrap_or(0) as u64;
         let decoder = decoder_over(buffer.clone(), Some(total)).ok()?;
         return Some(OpenedStream {
-            decoder,
+            decoder: Box::new(decoder),
             abort: crate::audio::StreamAbortHandle::new(buffer),
         });
     }
@@ -1147,8 +1148,572 @@ pub const DESKTOP_STREAM_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) A
 /// One video's stream ready for rodio: decoder built over the shared
 /// buffer plus its abort handle.
 pub struct OpenedStream {
-    pub decoder: rodio::Decoder<crate::audio::StreamCursor>,
+    /// The live audio source, ready for rodio: either a symphonia decoder
+    /// over the byte-capped buffer (native path) or the ffmpeg PCM pipe
+    /// (s16le 44100Hz stereo, primary path when ffmpeg is installed).
+    pub decoder: Box<dyn rodio::Source<Item = f32> + Send>,
     pub abort: crate::audio::StreamAbortHandle,
+}
+
+/// Cap on a live radio stream's in-RAM history: ~64 KB/s typical MP3/AAC
+/// bitrate, so 32 MB holds roughly 8 minutes of backpressure headroom —
+/// far more than the decoder ever needs, while RAM stays flat for hours.
+pub const LIVE_STREAM_BUFFER_CAP: usize = 32 * 1024 * 1024;
+
+/// Cached ffmpeg path: located at most once per session.
+static FFMPEG_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Locate an `ffmpeg` executable: next to the app binary, in the working
+/// directory / manifest directory, or on `PATH` (std does no PATH lookup
+/// for relative names on Windows, so probe candidates explicitly). The
+/// result is cached in a OnceLock so the `where ffmpeg` probe runs at
+/// most once per session, with CREATE_NO_WINDOW so no console flashes.
+fn locate_ffmpeg() -> Option<PathBuf> {
+    FFMPEG_PATH
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("ffmpeg.exe"));
+                    candidates.push(dir.join("ffmpeg"));
+                    if let Some(manifest) = dir.parent() {
+                        candidates.push(manifest.join("ffmpeg.exe"));
+                        candidates.push(manifest.join("ffmpeg"));
+                    }
+                }
+            }
+            candidates.push(PathBuf::from("ffmpeg.exe"));
+            candidates.push(PathBuf::from("ffmpeg"));
+            for c in candidates {
+                if c.is_file() {
+                    return Some(c);
+                }
+                // Bare "ffmpeg" needs a PATH probe; CREATE_NO_WINDOW so the
+                // `where.exe` console window never flashes.
+                if c == PathBuf::from("ffmpeg") {
+                    let (cmd, arg) = if cfg!(windows) {
+                        ("where", "ffmpeg")
+                    } else {
+                        ("which", "ffmpeg")
+                    };
+                    let mut probe = Command::new(cmd);
+                    probe.arg(arg);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        probe.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    }
+                    if probe
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                    {
+                        return Some(c);
+                    }
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+/// Open a LIVE radio stream (`stream_url`) for progressive playback.
+/// Preferred path: `ffmpeg` transcodes the station (often AAC/ADTS or HLS)
+/// to plain MP3 on stdout, which symphonia decodes reliably. When ffmpeg
+/// is NOT installed, fall back to the direct `ureq` HTTP stream — the
+/// bundled symphonia build now natively decodes ADTS AAC + MP3, so radio
+/// plays out-of-the-box with zero external binaries. Chunks land in the
+/// shared StreamBuffer (byte-capped so RAM stays flat); on abort (station
+/// switch / Stop) the ffmpeg child is killed and reaped — no orphans.
+/// Blocks only until the decoder can probe the format; the caller runs
+/// this on a background thread so the UI never stalls.
+/// Convenience wrapper without fallbacks (kept for tests/tools).
+#[allow(dead_code)]
+pub fn open_live_stream_url(url: &str) -> Result<OpenedStream, String> {
+    open_live_stream_url_inner(url, &[])
+}
+
+/// Try `stream_url` then each fallback in order, reporting every failure
+/// so the toast shows which endpoints were attempted.
+pub fn open_live_stream_with_fallbacks(
+    stream_url: &str,
+    fallback_urls: &[String],
+) -> Result<OpenedStream, String> {
+    open_live_stream_url_inner(stream_url, fallback_urls)
+}
+
+fn open_live_stream_url_inner(url: &str, fallbacks: &[String]) -> Result<OpenedStream, String> {
+    let mut attempts: Vec<String> = vec![url.to_owned()];
+    attempts.extend(fallbacks.iter().cloned());
+    let mut errors: Vec<String> = Vec::new();
+    for (i, attempt) in attempts.iter().enumerate() {
+        match open_live_stream_single(attempt) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                errors.push(format!("[{}] {}", i + 1, err));
+            }
+        }
+    }
+    Err(errors.join(" | "))
+}
+
+/// Open ONE live-stream endpoint. Validates the response Content-Type
+/// before decoding: HTML error pages and .m3u8 HLS playlists are rejected
+/// outright instead of being fed to rodio.
+fn open_live_stream_single(url: &str) -> Result<OpenedStream, String> {
+    // Windows: native Media Foundation source reader — zero external
+    // binaries, decodes AAC/MP3/HLS identically to PCM.
+    #[cfg(windows)]
+    {
+        match open_live_stream_mf(url) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                eprintln!("[radio] MF open failed: {err}");
+                // Fall through to the ureq path below.
+            }
+        }
+    }
+    match locate_ffmpeg() {
+        Some(ffmpeg) => open_live_stream_ffmpeg(&ffmpeg, url),
+        None => open_live_stream_direct(url),
+    }
+}
+
+/// Windows: native Media Foundation live-radio decode. A background thread
+/// owns COM + MF + the source reader, pumps s16le stereo PCM (44100 Hz)
+/// over a bounded channel, and exits cleanly (MFShutdown + CoUninitialize)
+/// when the receiver drops (station switch / Stop). Returns once the first
+/// non-empty PCM buffer landed, so dead URLs fail through to fallbacks.
+#[cfg(windows)]
+fn open_live_stream_mf(url: &str) -> Result<OpenedStream, String> {
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Com::*;
+
+    let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<i16>(32 * 1024);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    std::thread::spawn(move || unsafe {
+        let cleanup = |_| {
+            let _ = MFShutdown();
+            CoUninitialize();
+        };
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            let _ = ready_tx.send(Err("COM init failed".to_owned()));
+            return;
+        }
+        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+            let _ = ready_tx.send(Err("MF startup failed".to_owned()));
+            cleanup(());
+            return;
+        }
+        let run = (|| -> Result<(), String> {
+            let reader = MFCreateSourceReaderFromURL(
+                windows::core::PCWSTR(url_wide.as_ptr()),
+                None,
+            )
+            .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
+            // First audio stream → uncompressed 16-bit stereo PCM @ 44100.
+            let media_type = MFCreateMediaType()
+                .map_err(|e| format!("MFCreateMediaType: {e}"))?;
+            media_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                .map_err(|e| format!("SetGUID major: {e}"))?;
+            media_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+                .map_err(|e| format!("SetGUID subtype: {e}"))?;
+            media_type
+                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+                .map_err(|e| format!("SetUINT32 bits: {e}"))?;
+            media_type
+                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)
+                .map_err(|e| format!("SetUINT32 channels: {e}"))?;
+            media_type
+                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100)
+                .map_err(|e| format!("SetUINT32 rate: {e}"))?;
+            reader
+                .SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                    None,
+                    &media_type,
+                )
+                .map_err(|e| format!("SetCurrentMediaType: {e}"))?;
+
+            let mut sent_first = false;
+            loop {
+                let mut sample: Option<IMFSample> = None;
+                if reader
+                    .ReadSample(
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                        0, // no flags: block until data
+                        None,
+                        None,
+                        None,
+                        Some(&mut sample),
+                    )
+                    .is_err()
+                {
+                    if !sent_first {
+                        return Err("ReadSample failed".to_owned());
+                    }
+                    break; // stream hiccup/ended after a working start
+                }
+                let Some(sample) = sample else { continue };
+                let Ok(contiguous) = sample.ConvertToContiguousBuffer() else {
+                    continue;
+                };
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut length = 0u32;
+                if contiguous
+                    .Lock(&mut data_ptr, None, Some(&mut length))
+                    .is_err()
+                    || length == 0
+                {
+                    continue;
+                }
+                let bytes = std::slice::from_raw_parts(data_ptr, length as usize);
+                let mut i = 0;
+                while i + 1 < bytes.len() {
+                    let s = i16::from_le_bytes([bytes[i], bytes[i + 1]]);
+                    if sample_tx.send(s).is_err() {
+                        break; // receiver dropped: station switch / Stop
+                    }
+                    i += 2;
+                }
+                let _ = contiguous.Unlock();
+                if !sent_first {
+                    sent_first = true;
+                    let _ = ready_tx.send(Ok(()));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = run {
+            let _ = ready_tx.send(Err(err));
+        }
+        cleanup(());
+    });
+
+    // Wait for the first non-empty PCM buffer (or a failure) before
+    // returning Ok — dead URLs still fall through to fallback_urls.
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return Err("MF pump timed out before producing audio".to_owned()),
+    }
+    let abort = crate::audio::StreamAbortHandle::new(std::sync::Arc::new(
+        crate::audio::StreamBuffer::new(),
+    ));
+    abort.abort(); // byte buffer unused on the MF path
+    let decoder = Box::new(MfPcmSource { rx: sample_rx })
+        as Box<dyn rodio::Source<Item = f32> + Send>;
+    Ok(OpenedStream { decoder, abort })
+}
+
+/// rodio Source over the MF pump's bounded channel: s16le stereo PCM at
+/// 44100 Hz, i16 → f32. Ends cleanly when the channel closes (pump exit).
+#[cfg(windows)]
+struct MfPcmSource {
+    rx: std::sync::mpsc::Receiver<i16>,
+}
+
+#[cfg(windows)]
+impl Iterator for MfPcmSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        self.rx.recv().ok().map(i16_to_f32)
+    }
+}
+
+/// i16 → f32 in [-1.0, 1.0) (rodio's standard conversion scale).
+#[cfg(windows)]
+fn i16_to_f32(s: i16) -> f32 {
+    s as f32 / 32768.0
+}
+
+#[cfg(windows)]
+impl rodio::Source for MfPcmSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None // unbounded live stream
+    }
+    fn channels(&self) -> std::num::NonZero<u16> {
+        std::num::NonZero::new(2).unwrap()
+    }
+    fn sample_rate(&self) -> std::num::NonZero<u32> {
+        std::num::NonZero::new(44100u32).unwrap()
+    }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        None // live: unbounded
+    }
+}
+
+/// Direct HTTP path: ONE open-ended GET pumped into the capped buffer.
+/// No Icy-MetaData (pure raw AAC/MP3 frames for symphonia), per-phase
+/// timeouts only — a live broadcast never gets a total lifetime cap.
+fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
+    use std::io::Read as _;
+    let buffer = std::sync::Arc::new(crate::audio::StreamBuffer::new());
+    buffer.set_live_cap(LIVE_STREAM_BUFFER_CAP);
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        // IPv4 only: Windows IPv6 stalls (no route / broken NDP) are the
+        // main cause of "timeout: connect" on these stations.
+        .ip_family(ureq::config::IpFamily::Ipv4Only)
+        // Diagnostics show revma needs ~12-25s (multiple A-record tries +
+        // TLS + edge redirect); 6s/15s were too tight.
+        .timeout_connect(Some(std::time::Duration::from_secs(25)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(25)))
+        .max_redirects(5)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .build()
+        .into();
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("connect failed ({e})"))?;
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    // Validate BEFORE decoding: HTML error pages and .m3u8 HLS playlists
+    // must advance to the next fallback instead of entering rodio.
+    if content_type.contains("text/html") {
+        return Err("endpoint returned an HTML page (not audio)".to_owned());
+    }
+    if content_type.contains("mpegurl") || content_type.contains("playlist") {
+        return Err("endpoint returned an HLS playlist (.m3u8), not audio".to_owned());
+    }
+    let mut reader = response.into_body().into_reader();
+    eprintln!(
+        "[radio] connected ({}), probing with initial bytes...",
+        content_type
+    );
+
+    // Initial chunk: 8 KB is enough for symphonia to sync ADTS/MP3 frames
+    // (a full 32 KB took 3-4s at the measured ~9 KB/s radio bitrate — the
+    // direct cause of stations sticking on "buffering stream").
+    const PROBE_BYTES: usize = 8 * 1024;
+    let mut initial = Vec::with_capacity(PROBE_BYTES);
+    let mut chunk = vec![0u8; 32 * 1024];
+    while initial.len() < PROBE_BYTES {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("radio stream read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        initial.extend_from_slice(&chunk[..n]);
+    }
+    eprintln!("[radio] probe bytes received: {}", initial.len());
+    if initial.is_empty() {
+        return Err("radio stream was empty".to_owned());
+    }
+    // AAC/ADTS streams: discard any leading bytes BEFORE the first valid
+    // ADTS sync header (0xFFF...) so the decoder starts on a clean frame.
+    // A connection opened mid-frame (or server-side prepend) makes
+    // new_aac stall or end silently otherwise.
+    let initial = if content_type.contains("aac") {
+        let sync_pos = initial
+            .windows(2)
+            .position(|w| w[0] == 0xFF && (w[1] & 0xF0) == 0xF0);
+        match sync_pos {
+            Some(0) => initial, // already starts on a frame boundary
+            Some(p) => {
+                eprintln!("[radio] skipped {} pre-sync bytes", p);
+                initial.split_off(p)
+            }
+            None => {
+                // No sync header in the first chunk: let the decoder try
+                // anyway (could be an ID3 tag the reader skips itself).
+                initial
+            }
+        }
+    } else {
+        initial
+    };
+    buffer.push(initial);
+
+    // Pump the broadcast forever (until abort): 64 KB reads into the
+    // capped buffer. Errors stall the decoder just like the YouTube path.
+    let buffer_for_pump = buffer.clone();
+    std::thread::spawn(move || {
+        loop {
+            if buffer_for_pump.is_aborted() {
+                break;
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buffer_for_pump.push(chunk[..n].to_vec()),
+                Err(_) => break, // stall/transport error: decoder stalls too
+            }
+        }
+        buffer_for_pump.finish();
+    });
+
+    finish_live_stream(&content_type, buffer)
+}
+
+/// A rodio Source over ffmpeg's s16le stereo PCM stdout: reads raw i16
+/// samples at 44100 Hz, converting endianness-neutral little-endian pairs.
+/// Killing/reaping the ffmpeg child happens on Drop (and on explicit
+/// `kill()`), so no orphan ffmpeg.exe survives a station switch or Stop.
+struct FfmpegPcmSource {
+    reader: std::process::ChildStdout,
+    child: Option<std::process::Child>,
+    /// Single leftover i16 from an odd byte read (pipe boundaries).
+    pending_byte: Option<u8>,
+}
+
+impl FfmpegPcmSource {
+    fn kill(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.child = None;
+    }
+}
+
+impl Drop for FfmpegPcmSource {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl Iterator for FfmpegPcmSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        use std::io::Read as _;
+        // Two bytes per sample, little-endian (s16le). Interleave-safe:
+        // an odd leftover byte pairs with the next read's first byte.
+        // rodio 0.23's Source requires Item = Sample (= f32).
+        let lo = self.pending_byte.take().or_else(|| {
+            let mut b = [0u8; 1];
+            self.reader.read_exact(&mut b).ok()?;
+            Some(b[0])
+        })?;
+        let mut hi = [0u8; 1];
+        self.reader.read_exact(&mut hi).ok()?;
+        Some(f32::from(i16::from_le_bytes([lo, hi[0]])))
+    }
+}
+
+impl rodio::Source for FfmpegPcmSource {
+    fn current_span_len(&self) -> Option<usize> {
+        // Unknown span boundaries for a pipe: let rodio poll naturally.
+        None
+    }
+    fn channels(&self) -> std::num::NonZero<u16> {
+        std::num::NonZero::new(2).unwrap()
+    }
+    fn sample_rate(&self) -> std::num::NonZero<u32> {
+        std::num::NonZero::new(44100u32).unwrap()
+    }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        None // live: unbounded
+    }
+}
+
+/// ffmpeg path: spawn the transcoder and wrap its stdout (s16le 44100 Hz
+/// stereo PCM) directly as a rodio source — Revma AAC, StreamTheWorld, and
+/// HLS streams all decode identically, no symphonia AAC stalls possible.
+fn open_live_stream_ffmpeg(ffmpeg: &Path, url: &str) -> Result<OpenedStream, String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "2",
+        "-i",
+        url,
+        "-vn",
+        "-f",
+        "s16le",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "pipe:1",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
+    let reader = child.stdout.take().ok_or("ffmpeg stdout unavailable")?;
+
+    // Abort handle semantics: when the decode chain is torn down (station
+    // switch / Stop), the source is dropped → Drop kills + reaps ffmpeg.
+    // The handle exists for interface compatibility with the native path.
+    let abort = crate::audio::StreamAbortHandle::new(std::sync::Arc::new(
+        crate::audio::StreamBuffer::new(),
+    ));
+    abort.abort(); // native buffer unused on this path
+    let source = FfmpegPcmSource {
+        reader,
+        child: Some(child),
+        pending_byte: None,
+    };
+    let decoder =
+        Box::new(source) as Box<dyn rodio::Source<Item = f32> + Send>;
+    Ok(OpenedStream { decoder, abort })
+}
+
+/// Shared tail of both live-stream paths: build the rodio decoder over
+/// the capped buffer, choosing a specialized reader when the Content-Type
+/// says AAC (ADTS) or MP3 — raw ADTS streams can fail generic format
+/// probing. The probe reads at most 32 KB (never EOF, never the 32 MB
+/// cap); a failed decode aborts the stream immediately so the UI never
+/// hangs on "Connecting...", and the exact error is returned for the
+/// toast so network vs. decoder failures are distinguishable.
+fn finish_live_stream(
+    content_type: &str,
+    buffer: std::sync::Arc<crate::audio::StreamBuffer>,
+) -> Result<OpenedStream, String> {
+    let make_cursor = || crate::audio::StreamCursor::new(buffer.clone(), u64::MAX);
+    let built = if content_type.contains("aac") {
+        // audio/aac, audio/aacp — raw ADTS AAC frames.
+        rodio::Decoder::new_aac(make_cursor())
+    } else if content_type.contains("mpeg") {
+        // audio/mpeg — MP3.
+        rodio::Decoder::new_mp3(make_cursor())
+    } else {
+        // Unknown type (playlist/redirect edge cases): full probe.
+        rodio::Decoder::builder()
+            .with_data(make_cursor())
+            .with_seekable(false)
+            .build()
+    };
+    let decoder: Box<dyn rodio::Source<Item = f32> + Send> = match built {
+        Ok(d) => Box::new(d),
+        Err(e) => {
+            // Kill the pump/connection right away and surface the exact
+            // error instead of an endless Connecting state.
+            buffer.abort();
+            return Err(format!("Audio decode error: {e}"));
+        }
+    };
+    Ok(OpenedStream {
+        decoder: Box::new(decoder),
+        abort: crate::audio::StreamAbortHandle::new(buffer),
+    })
 }
 
 /// Open `url` for progressive playback. googlevideo URLs fetch in 1 MB
@@ -1178,7 +1743,7 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
             let total = buffer.final_len().unwrap_or(0) as u64;
             let decoder = decoder_over(buffer.clone(), Some(total))?;
             return Ok(OpenedStream {
-                decoder,
+                decoder: Box::new(decoder),
                 abort: crate::audio::StreamAbortHandle::new(buffer),
             });
         }
@@ -1261,7 +1826,7 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
 
     let decoder = decoder_over(buffer.clone(), total)?;
     Ok(OpenedStream {
-        decoder,
+        decoder: Box::new(decoder),
         abort: crate::audio::StreamAbortHandle::new(buffer),
     })
 }
@@ -1380,7 +1945,7 @@ fn open_stream_url_chunked(
 
     let decoder = decoder_over(buffer.clone(), total)?;
     Ok(OpenedStream {
-        decoder,
+        decoder: Box::new(decoder),
         abort: crate::audio::StreamAbortHandle::new(buffer),
     })
 }

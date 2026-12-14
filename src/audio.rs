@@ -38,6 +38,13 @@ struct StreamBufferState {
     data: Vec<u8>,
     /// Set when the download finished (data is now complete) or failed.
     finished: bool,
+    /// Live-stream cap: when Some, `push` drops the OLDEST bytes once the
+    /// buffer exceeds this size so a multi-hour live radio stream keeps
+    /// RAM flat. `trimmed` counts how many bytes were dropped; cursors add
+    /// it back to translate absolute stream offsets into buffer indices.
+    max_len: Option<usize>,
+    /// Bytes dropped from the front due to the live cap.
+    trimmed: usize,
 }
 
 /// A growable, thread-shared byte buffer for progressive playback: the
@@ -79,11 +86,27 @@ impl StreamBuffer {
         self.initial_probe_mode.load(Ordering::SeqCst)
     }
 
-    /// Downloader side: append the next chunk of stream data.
+    /// Downloader side: append the next chunk of stream data. When a live
+    /// cap is set, the oldest bytes beyond the cap are dropped so RAM stays
+    /// flat over multi-hour listening (the decoder only ever reads near the
+    /// head of a live stream, so trimmed bytes are never re-read).
     pub fn push(&self, chunk: Vec<u8>) {
         let mut state = self.state.lock().unwrap();
         state.data.extend_from_slice(&chunk);
+        if let Some(cap) = state.max_len {
+            if state.data.len() > cap {
+                let drop = state.data.len() - cap;
+                state.data.drain(..drop);
+                state.trimmed += drop;
+            }
+        }
         self.data_available.notify_all();
+    }
+
+    /// Enable the live-stream byte cap (`bytes` of history retained).
+    /// Called before the first push of a live radio stream.
+    pub fn set_live_cap(&self, bytes: usize) {
+        self.state.lock().unwrap().max_len = Some(bytes);
     }
 
     /// Downloader side: mark the buffer complete. Shrinks the backing
@@ -120,16 +143,17 @@ impl StreamBuffer {
         self.state.lock().unwrap().finished
     }
 
-    /// Wait until at least `target` bytes are available (or the buffer is
-    /// finished/aborted). Returns the currently available length; 0 when
-    /// aborted.
+    /// Wait until absolute stream offset `target` is readable (accounting
+    /// for live-cap trims), or the buffer is finished/aborted. Returns the
+    /// buffer-local available length; 0 when aborted.
     fn wait_for(&self, target: usize) -> usize {
         let mut state = self.state.lock().unwrap();
         loop {
             if *self.aborted.lock().unwrap() {
                 return 0;
             }
-            if state.data.len() >= target || state.finished {
+            let local_target = target.saturating_sub(state.trimmed);
+            if state.data.len() >= local_target || state.finished {
                 return state.data.len();
             }
             // Bounded waits keep the wait loop responsive to `abort()`,
@@ -184,10 +208,19 @@ impl StreamBuffer {
                 // Aborted (track switch): EOF immediately.
                 return Vec::new();
             }
-            if offset < available {
-                let end = (offset + up_to).min(available);
+            // Translate the absolute stream offset into buffer-local
+            // coordinates (live-cap trims shift the window forward). A
+            // cursor position below the trim point means the reader fell
+            // behind the live window: clamp to the front of the buffer
+            // rather than starving.
+            let local = {
                 let state = self.state.lock().unwrap();
-                return state.data[offset..end].to_vec();
+                offset.saturating_sub(state.trimmed)
+            };
+            if local < available {
+                let end = (local + up_to).min(available);
+                let state = self.state.lock().unwrap();
+                return state.data[local..end].to_vec();
             }
             // offset >= available: the reader caught up with the download.
             // If the download is genuinely complete (or failed), that's EOF.
@@ -424,6 +457,11 @@ pub struct AudioPlayer {
     /// must NEVER be read as end-of-track, otherwise tick() returns true
     /// on the very first frames and the queue chain-skips uncontrollably.
     has_started_playback: bool,
+    /// True while the active source is a LIVE radio stream: tick() never
+    /// reports end-of-track (radio never "finishes"), and the UI hides the
+    /// seek/scrub controls. Set by `play_live_stream`, cleared by
+    /// play_file / play_audio_stream / stop.
+    pub is_live_stream: bool,
 }
 
 impl Default for AudioPlayer {
@@ -466,6 +504,7 @@ impl AudioPlayer {
             silent_restore: false,
             last_seek_at: None,
             has_started_playback: false,
+            is_live_stream: false,
         }
     }
 
@@ -799,6 +838,7 @@ impl AudioPlayer {
             self.source = PlaybackSource::File(path.to_path_buf());
             self.current_path = Some(path.to_path_buf());
             self.streaming = false;
+            self.is_live_stream = false;
             self.has_started_playback = false;
             // Never overwrite a valid metadata duration with ZERO (e.g. a
             // caller that couldn't read tags): keep the previous value so
@@ -816,6 +856,7 @@ impl AudioPlayer {
             self.source = PlaybackSource::File(path.to_path_buf());
             self.current_path = Some(path.to_path_buf());
             self.streaming = false;
+            self.is_live_stream = false;
             self.has_started_playback = false;
             self.last_tick = Some(Instant::now());
             true
@@ -848,20 +889,20 @@ impl AudioPlayer {
     /// decoder-reported value is used only when metadata is missing.
     pub fn play_audio_stream(
         &mut self,
-        decoder: Decoder<StreamCursor>,
+        source: Box<dyn rodio::Source<Item = f32> + Send>,
         abort: StreamAbortHandle,
         duration: Duration,
     ) -> bool {
         match &self.backend {
             Backend::Live { player, .. } => {
-                let reported = decoder.total_duration().unwrap_or(Duration::ZERO);
+                let reported = source.total_duration().unwrap_or(Duration::ZERO);
                 // New stream: clear any previous track's premature-end flag.
                 self.stream_premature_end = false;
                 // Reported audio format for the stats overlay: streams are
                 // m4a (YouTube bestaudio) or webm/opus containers.
                 self.active_format = Some((
-                    decoder.sample_rate().get(),
-                    decoder.channels().get(),
+                    source.sample_rate().get(),
+                    source.channels().get(),
                     "m4a/webm (YouTube stream)".to_owned(),
                 ));
                 player.stop();
@@ -872,7 +913,7 @@ impl AudioPlayer {
                     player.set_volume(0.0);
                     player.pause();
                 }
-                player.append(decoder);
+                player.append(source);
                 if !self.silent_restore {
                     player.set_volume(self.effective_volume());
                     player.play();
@@ -885,6 +926,7 @@ impl AudioPlayer {
                 self.source = PlaybackSource::OnlineBytes;
                 self.current_path = None;
                 self.streaming = true;
+                self.is_live_stream = false;
                 self.has_started_playback = false;
                 self.stream_abort = Some(abort);
                 // Metadata duration wins; the decoder-reported value (which
@@ -909,6 +951,57 @@ impl AudioPlayer {
                 self.current_path = None;
                 self.has_started_playback = false;
                 self.streaming = true;
+                self.is_live_stream = false;
+                self.last_tick = Some(Instant::now());
+                true
+            }
+        }
+    }
+
+    /// Start a LIVE radio stream (ffmpeg PCM pipe or symphonia decoder
+    /// over the byte-capped buffer). `is_live_stream` is set (tick() never
+    /// fires end-of-track, the UI swaps the seek bar for the LIVE pill),
+    /// the metadata duration is ignored (radio runs open-ended), and RAM
+    /// stays flat over multi-hour listening.
+    pub fn play_live_stream(
+        &mut self,
+        source: Box<dyn rodio::Source<Item = f32> + Send>,
+        abort: StreamAbortHandle,
+    ) -> bool {
+        match &self.backend {
+            Backend::Live { player, .. } => {
+                self.stream_premature_end = false;
+                self.active_format = Some((
+                    source.sample_rate().get(),
+                    source.channels().get(),
+                    "live radio (ffmpeg PCM / aac stream)".to_owned(),
+                ));
+                player.stop();
+                player.append(source);
+                player.set_volume(self.effective_volume());
+                player.play();
+                self.transport = Transport::Playing;
+                self.source = PlaybackSource::OnlineBytes;
+                self.current_path = None;
+                self.streaming = true;
+                self.is_live_stream = true;
+                self.has_started_playback = false;
+                self.stream_abort = Some(abort);
+                // Live streams have no meaningful duration; position keeps
+                // running but the bar is replaced by the LIVE pill.
+                self.duration = Duration::ZERO;
+                true
+            }
+            Backend::Simulated => {
+                abort.abort();
+                self.sim_position = Duration::ZERO;
+                self.duration = Duration::ZERO;
+                self.transport = Transport::Playing;
+                self.source = PlaybackSource::OnlineBytes;
+                self.current_path = None;
+                self.has_started_playback = false;
+                self.streaming = true;
+                self.is_live_stream = true;
                 self.last_tick = Some(Instant::now());
                 true
             }
@@ -1086,6 +1179,7 @@ impl AudioPlayer {
         self.stream_premature_end = false;
         self.streaming = false;
         self.has_started_playback = false;
+        self.is_live_stream = false;
         self.abort_current_stream();
     }
 
@@ -1325,6 +1419,13 @@ impl AudioPlayer {
             // Inside the post-seek grace window: never report end-of-track.
             // (A seek that transiently empties the sink — especially
             // seek-to-0:00 — must not skip to the next track.)
+            return false;
+        }
+        // LIVE radio never "finishes": a mid-song network stall or decoder
+        // hiccup empties the sink but must not tear down playback or skip
+        // to a queue that doesn't exist. Reconnection (fresh tune-in) is
+        // the only recovery path, handled by the UI.
+        if self.is_live_stream {
             return false;
         }
         match &self.backend {
