@@ -5,8 +5,8 @@
 
 use eframe::egui;
 use eframe::egui::{
-    Align2, Color32, FontId, Id, Key, Layout, Mesh, Pos2, Rect, Response, RichText, Sense, Shape,
-    Stroke, TextureId, Ui, Vec2,
+    Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Mesh, Pos2, Rect, Response, RichText,
+    Sense, Shape, Stroke, TextureId, Ui, Vec2,
 };
 
 use crate::audio::{format_duration, AudioPlayer, Transport};
@@ -86,6 +86,55 @@ fn set_keep_awake(_active: bool) {}
 /// so Enter/Space meant for the IME never leak into playback or search.
 fn ime_active(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+}
+
+/// Pill-shaped `⟳ Refresh` button shared by the Home recommendation
+/// sections. Shows `⟳  Updating...` while a background fetch runs and
+/// `⟳  Refresh` otherwise; points the cursor at it on hover. Returns true
+/// on click. The caller is responsible for the 16px scrollbar margin.
+fn draw_refresh_pill_button(ui: &mut Ui, is_loading: bool) -> bool {
+    let label = if is_loading {
+        "⟳  Updating..."
+    } else {
+        "⟳  Refresh"
+    };
+    let (fill, stroke) = if ui.rect_contains_pointer(ui.max_rect()) && ui.ui_contains_pointer() {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+        )
+    };
+    let button = egui::Button::new(RichText::new(label).small().color(TEXT))
+        .corner_radius(egui::CornerRadius::same(16))
+        .fill(fill)
+        .stroke(stroke);
+    let response = ui.add(button);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
+/// Round-robin interleave of per-query result groups so the recommendation
+/// feed alternates between artists/queries instead of showing query 1's
+/// whole block first (mirrors `recommend::interleave_results`, kept local
+/// because the group boundaries only exist in the fetch thread).
+fn interleave_groups(groups: Vec<Vec<crate::youtube::OnlineTrack>>) -> Vec<crate::youtube::OnlineTrack> {
+    let max_len = groups.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..max_len {
+        for group in &groups {
+            if let Some(track) = group.get(i) {
+                out.push(track.clone());
+            }
+        }
+    }
+    out
 }
 
 /// A navigation history entry: which view was shown, plus enough context
@@ -491,6 +540,29 @@ pub struct PlayerApp {
     keep_awake_active: bool,
     /// The online track currently being buffered/played, for the bottom bar.
     online_now_playing: Option<crate::youtube::OnlineTrack>,
+    /// Local taste model + recommendation cache (recommend.rs). Loaded from
+    /// recommendations_cache.json, seeded from Liked Songs / playlists, and
+    /// refreshed in the background every 4 hours.
+    recommender: crate::recommend::RecommendationEngine,
+    /// Filtered candidate tracks for the Home "Recommended For You" shelf.
+    recommendation_tracks: Vec<crate::youtube::OnlineTrack>,
+    /// Filtered chart hits for the Home "Trending Now" shelf.
+    trending_tracks: Vec<crate::youtube::OnlineTrack>,
+    /// Incoming recommendation fetches: (queries, interleaved raw results).
+    recommend_rx:
+        std::sync::mpsc::Receiver<(Vec<String>, Vec<crate::youtube::OnlineTrack>)>,
+    recommend_tx:
+        std::sync::mpsc::Sender<(Vec<String>, Vec<crate::youtube::OnlineTrack>)>,
+    /// True while the background recommendation fetch is running.
+    recommend_fetching: bool,
+    /// Monotonic stamp of the last completed recommendation fetch (used to
+    /// enforce the one-attempt-per-session rule).
+    recommend_last_fetch: Option<std::time::Instant>,
+    /// Incoming trending fetches: flattened chart-hit search results.
+    trending_rx: std::sync::mpsc::Receiver<Vec<crate::youtube::OnlineTrack>>,
+    trending_tx: std::sync::mpsc::Sender<Vec<crate::youtube::OnlineTrack>>,
+    /// True while the background trending fetch is running.
+    trending_fetching: bool,
     /// Search result cache keyed by normalized (lowercased, trimmed) query —
     /// repeats and back/forward navigation return instantly.
     /// Cached searches: all fetched pages plus the remaining continuation
@@ -609,6 +681,8 @@ impl Default for PlayerApp {
         let (yt_meta_tx, yt_meta_rx) = std::sync::mpsc::channel();
         let (prewarm_tx, prewarm_rx) = std::sync::mpsc::channel();
         let (monitor_tx, monitor_rx) = std::sync::mpsc::channel::<()>();
+        let (recommend_tx, recommend_rx) = std::sync::mpsc::channel();
+        let (trending_tx, trending_rx) = std::sync::mpsc::channel();
         let monitor_pending: std::sync::Arc<std::sync::atomic::AtomicBool> =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Saved window geometry: seeded here so every playback-state save
@@ -754,6 +828,16 @@ impl Default for PlayerApp {
             lyrics_fetched_key: None,
             lyrics_request_id: 0,
             online_now_playing: None,
+            recommender: crate::recommend::RecommendationEngine::default(),
+            recommendation_tracks: Vec::new(),
+            trending_tracks: Vec::new(),
+            recommend_rx,
+            recommend_tx,
+            recommend_fetching: false,
+            recommend_last_fetch: None,
+            trending_rx,
+            trending_tx,
+            trending_fetching: false,
             search_cache: std::collections::HashMap::new(),
             stream_prefetch: crate::youtube::PrefetchCache::new(),
             stream_buffering: false,
@@ -781,6 +865,40 @@ impl Default for PlayerApp {
         // context lands in the shared slot on the first update() frame).
         let pending = monitor_pending.clone();
         app.spawn_minimized_playback_monitor(monitor_tx, pending);
+        // Local taste model: restore cached scores/results, then seed artist
+        // scores from Liked Songs and playlist artists when the cache is
+        // empty, so a brand-new session already has meaningful queries.
+        app.recommender = crate::recommend::RecommendationEngine::load();
+        if app.recommender.artist_scores_empty() {
+            let liked_artists: Vec<String> = app
+                .favorites
+                .iter()
+                .filter_map(|id| app.library.track(*id))
+                .map(|t| t.artist.clone())
+                .collect();
+            let mut playlist_artists: Vec<String> = Vec::new();
+            for pl in &app.library.playlists {
+                for (_key, track) in pl.resolve_full(&app.library, &app.online_tracks) {
+                    playlist_artists.push(track.artist);
+                }
+            }
+            app.recommender.seed_from_library(&liked_artists, &playlist_artists);
+            // Playlist titles are often artist names ("Charlie Puth",
+            // "Bee Gees") — the strongest artist signal in the library.
+            let playlist_names: Vec<String> = app
+                .library
+                .playlists
+                .iter()
+                .map(|pl| pl.name.clone())
+                .collect();
+            app.recommender.seed_from_playlist_names(&playlist_names);
+            app.recommender.save();
+        }
+        app.maybe_fetch_recommendations(false);
+        // Trending: hydrate the UI list from the persisted cache (the 6-hour
+        // TTL lives inside the engine) and fetch in the background when stale.
+        app.trending_tracks = app.recommender.trending_tracks().to_vec();
+        app.maybe_fetch_trending();
         app
     }
 }
@@ -1067,7 +1185,10 @@ impl PlayerApp {
             } else if let Some(t) = track {
                 self.online_tracks
                     .insert(format!("yt:{}", video_id), t.clone());
-                self.online_liked.insert(video_id);
+                self.online_liked.insert(video_id.clone());
+                // Taste model: a like is the strongest positive signal.
+                self.recommender.record_like(&t.channel, &format!("yt:{}", t.id));
+                self.recommender.save();
             }
         } else if let Some(id) = id {
             // Local library track: like keyed by library id.
@@ -1075,6 +1196,11 @@ impl PlayerApp {
                 self.favorites.remove(&id);
             } else {
                 self.favorites.insert(id);
+                if let Some(t) = self.library.track(id) {
+                    self.recommender
+                        .record_like(&t.artist, &format!("loc:{}", t.stable_key()));
+                    self.recommender.save();
+                }
             }
         }
         self.save_state();
@@ -1620,6 +1746,35 @@ impl PlayerApp {
             } else if let Some(track) = self.library.track_by_key(key) {
                 self.favorites.insert(track.id);
             }
+        }
+        // Startup seeding: run here (right after playlists + liked tracks
+        // are restored from disk) so the taste model never seeds against an
+        // empty library. Only fills scores that are still empty — e.g. a
+        // first run where PlayerApp::default() ran before state restore.
+        if self.recommender.artist_scores_empty() {
+            let liked_artists: Vec<String> = self
+                .favorites
+                .iter()
+                .filter_map(|id| self.library.track(*id))
+                .map(|t| t.artist.clone())
+                .collect();
+            let mut playlist_artists: Vec<String> = Vec::new();
+            for pl in &self.library.playlists {
+                for (_key, track) in pl.resolve_full(&self.library, &self.online_tracks) {
+                    playlist_artists.push(track.artist);
+                }
+            }
+            self.recommender.seed_from_library(&liked_artists, &playlist_artists);
+            // Playlist titles are often artist names ("Charlie Puth",
+            // "Bee Gees") — the strongest artist signal in the library.
+            let playlist_names: Vec<String> = self
+                .library
+                .playlists
+                .iter()
+                .map(|pl| pl.name.clone())
+                .collect();
+            self.recommender.seed_from_playlist_names(&playlist_names);
+            self.recommender.save();
         }
         // Auto-heal stale saved online entries (placeholder titles, raw
         // video ids, missing durations): queue background yt-dlp metadata
@@ -4975,6 +5130,534 @@ impl PlayerApp {
 
     /// Drain YouTube Music radio recommendations and append new unique
     /// tracks to the queue and search results list ("Up Next").
+    // ---------- Recommendation feed (Home "Recommended For You") ----------
+
+    /// Feed the taste model with the just-played track's artist. `complete`
+    /// distinguishes a finished play (+3, pushes recency) from an early
+    /// skip (−3, blacklists the key); the skip case is handled in
+    /// `skip_next` separately.
+    fn record_play_signal(&mut self, complete: bool) {
+        if let Some(track) = self.current_track() {
+            let key = format!("loc:{}", track.stable_key());
+            let artist = track.artist.clone();
+            if complete {
+                self.recommender.record_complete_play(&artist, &key);
+            } else {
+                self.recommender.record_early_skip(&artist, &key);
+            }
+            self.recommender.save();
+            return;
+        }
+        if let Some(track) = self.online_now_playing.clone() {
+            let key = format!("yt:{}", track.id);
+            let artist = track.channel.clone();
+            if complete {
+                self.recommender.record_complete_play(&artist, &key);
+            } else {
+                self.recommender.record_early_skip(&artist, &key);
+            }
+            self.recommender.save();
+        }
+    }
+
+    /// Spawn the background recommendation fetch when the cache is empty or
+    /// older than 4 hours. Uses `recommender.build_search_queries()` and the
+    /// existing InnerTube/yt-dlp search helpers; results are drained by
+    /// `poll_recommendations`, filtered via `filter_candidates`, and stored
+    /// in both `recommender` (persisted) and `recommendation_tracks` (UI).
+    fn maybe_fetch_recommendations(&mut self, rotate: bool) {
+        // One fetch attempt per session (Refresh re-arms it by clearing the
+        // stamp). Retry whenever results are missing, regardless of the
+        // persisted cache's age — a failed or empty fetch must not leave the
+        // shelf permanently blank.
+        if self.recommend_fetching || self.recommend_last_fetch.is_some() {
+            return;
+        }
+        if !self.recommendation_tracks.is_empty()
+            && !self.recommender.cached_results().is_empty()
+        {
+            self.recommend_last_fetch = Some(std::time::Instant::now());
+            return;
+        }
+        // Persisted cache with results (e.g. fresh session start): show it
+        // immediately instead of re-hitting YouTube. If the cache filters
+        // down to nothing (stale entries, everything skipped/played), drop
+        // it and fall through to a real network fetch instead.
+        if self.recommendation_tracks.is_empty()
+            && !self.recommender.cached_results().is_empty()
+        {
+            let hydrated =
+                self.recommender
+                    .filter_candidates(self.recommender.cached_results().to_vec());
+            if !hydrated.is_empty() {
+                self.recommendation_tracks = hydrated;
+                self.recommend_last_fetch = Some(std::time::Instant::now());
+                return;
+            }
+            self.recommender.clear_cached_results();
+            self.recommender.save();
+        }
+        let queries = self.recommender.build_search_queries(rotate);
+        if queries.is_empty() {
+            return;
+        }
+        self.recommend_last_fetch = Some(std::time::Instant::now());
+        self.recommend_fetching = true;
+        let tx = self.recommend_tx.clone();
+        let cmd = self.ytdlp.clone().map(|(cmd, _)| cmd);
+        std::thread::spawn(move || {
+            // Run each query separately so group boundaries are known, then
+            // round-robin interleave the groups — no single query's block
+            // dominates the feed.
+            let groups: Vec<Vec<crate::youtube::OnlineTrack>> = queries
+                .iter()
+                .map(|q| {
+                    crate::youtube::innertube_song_search(q)
+                        .map(|(tracks, _cont)| tracks)
+                        .or_else(|_| match &cmd {
+                            Some(cmd) => crate::youtube::search(cmd, q, 10)
+                                .map(|pages| pages.into_iter().next().unwrap_or_default()),
+                            None => Err("yt-dlp.exe not found".to_owned()),
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            let interleaved = interleave_groups(groups);
+            let _ = tx.send((queries, interleaved));
+        });
+    }
+
+    /// Drain completed recommendation fetches: merge raw results across
+    /// queries, pass them through the taste filter, and cache both the
+    /// queries and the filtered candidates. `force` (Refresh button)
+    /// bypasses the 4-hour window.
+    fn poll_recommendations(&mut self) {
+        let mut completed = false;
+        while let Ok((queries, raw)) = self.recommend_rx.try_recv() {
+            self.recommend_fetching = false;
+            completed = true;
+            let mut zero_queries = 0;
+            for (query, tracks) in queries.iter().zip(raw.chunks(1)) {
+                if tracks.is_empty() {
+                    zero_queries += 1;
+                    eprintln!("[recommend] query returned 0 tracks: {:?}", query);
+                }
+            }
+            if raw.is_empty() {
+                eprintln!(
+                    "[recommend] fetch complete with 0 total tracks for queries {:?}",
+                    queries
+                );
+            } else if zero_queries > 0 {
+                eprintln!(
+                    "[recommend] {}/{} queries returned 0 tracks",
+                    zero_queries,
+                    queries.len()
+                );
+            }
+            let filtered = self.recommender.filter_candidates(raw);
+            self.recommender
+                .cache_search_results(queries.clone(), filtered.clone());
+            self.recommender.save();
+            self.recommendation_tracks = filtered;
+            self.recommend_last_fetch = Some(std::time::Instant::now());
+        }
+        if completed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Force a new fetch (Refresh button): wipe the in-memory list, the
+    /// persisted cached results, and the attempt stamp so
+    /// `maybe_fetch_recommendations` performs a REAL network fetch with
+    /// rotated artist seeds rather than hydrating from the cache it was
+    /// just handed.
+    fn refresh_recommendations(&mut self) {
+        self.recommendation_tracks.clear();
+        self.recommender.clear_cached_results();
+        self.recommend_last_fetch = None;
+        self.maybe_fetch_recommendations(true);
+    }
+
+    /// Spawn the background "Trending Now" fetch when the trending cache is
+    /// empty or older than 6 hours. Uses fixed chart-hit queries
+    /// ("Top Hits 2026", "Malaysia Top Pop Hits 2026") on the same
+    /// InnerTube/yt-dlp pipeline as the other search paths.
+    fn maybe_fetch_trending(&mut self) {
+        if self.trending_fetching || self.recommender.trending_fresh() {
+            return;
+        }
+        self.trending_fetching = true;
+        let tx = self.trending_tx.clone();
+        let cmd = self.ytdlp.clone().map(|(cmd, _)| cmd);
+        std::thread::spawn(move || {
+            let mut raw: Vec<crate::youtube::OnlineTrack> = Vec::new();
+            for q in crate::recommend::RecommendationEngine::trending_queries() {
+                let tracks = crate::youtube::innertube_song_search(&q)
+                    .map(|(tracks, _cont)| tracks)
+                    .or_else(|_| match &cmd {
+                        Some(cmd) => crate::youtube::search(cmd, &q, 10)
+                            .map(|pages| pages.into_iter().next().unwrap_or_default()),
+                        None => Err("yt-dlp.exe not found".to_owned()),
+                    })
+                    .unwrap_or_default();
+                if tracks.is_empty() {
+                    eprintln!("[trending] query returned 0 tracks: {:?}", q);
+                }
+                raw.extend(tracks);
+            }
+            if raw.is_empty() {
+                eprintln!("[trending] fetch complete with 0 total tracks");
+            }
+            let _ = tx.send(raw);
+        });
+    }
+
+    /// Drain completed trending fetches: filter (drop >10-minute album
+    /// compilations, dedupe, max 2 per artist, cap 10), persist, and show.
+    fn poll_trending(&mut self) {
+        let mut completed = false;
+        while let Ok(raw) = self.trending_rx.try_recv() {
+            self.trending_fetching = false;
+            completed = true;
+            let filtered = self.recommender.filter_trending(raw);
+            self.recommender.set_trending_tracks(filtered.clone());
+            self.recommender.save();
+            self.trending_tracks = filtered;
+        }
+        if completed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Force a new trending fetch (Refresh button): clear the cached list
+    /// and TTL stamp, then re-fetch immediately.
+    fn refresh_trending(&mut self) {
+        self.trending_tracks.clear();
+        self.recommender.set_trending_tracks(Vec::new());
+        self.maybe_fetch_trending();
+    }
+
+    /// Home "Recommended For You" shelf: the taste-filtered candidate list
+    /// rendered with the shared online result row. Clicking a row plays it
+    /// and queues the rest of the recommendations behind it (same unified
+    /// queue contract as playlist playback). The Refresh button forces a
+    /// new seed round.
+    fn draw_recommendations_section(&mut self, ui: &mut Ui) {
+        // Header row: title on the left, compact Refresh on the right with
+        // a subtle status label only while a fetch is actively running.
+        // The header always renders so Refresh stays accessible.
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Recommended For You")
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Keep the button clear of the vertical scrollbar track.
+                ui.add_space(16.0);
+                if draw_refresh_pill_button(ui, self.recommend_fetching) {
+                    self.refresh_recommendations();
+                }
+            });
+        });
+        ui.label(
+            RichText::new("Based on artists and playlists you love")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+
+        if self.recommendation_tracks.is_empty() {
+            if !self.recommend_fetching && self.recommend_last_fetch.is_some() {
+                // Fetch ran this session and produced nothing: one muted
+                // line inside the section body, never beside the button.
+                ui.label(
+                    RichText::new(
+                        "Couldn't load recommendations — check connection and hit Refresh",
+                    )
+                    .small()
+                    .color(TEXT_FAINT),
+                );
+            }
+            return;
+        }
+
+        // Stable ids so row interactions survive frame-to-frame rebuilds.
+        let tracks = self.recommendation_tracks.clone();
+        for (i, result) in tracks.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(7.0);
+            }
+            let loading = self.yt_loading.contains(&result.id);
+            let downloading = self.yt_downloading.contains(&result.id);
+            let saved = self.online_track_saved(&result.id, &result.title);
+            let liked = self.online_liked.contains(&result.id);
+            let is_current = self
+                .online_now_playing
+                .as_ref()
+                .map(|t| t.id == result.id)
+                .unwrap_or(false);
+            let result = result.clone();
+            let mut row_click_handled = false;
+            let action = online_result_row(
+                ui,
+                &result,
+                is_current,
+                loading,
+                downloading,
+                saved,
+                liked,
+                self.track_in_any_playlist(&result.id, &result.title),
+                self.thumbnail_for(&result).as_ref(),
+                false,
+                i,
+                &mut row_click_handled,
+                true, // compact: single click already plays
+            );
+            match action {
+                OnlineRowAction::Play
+                | OnlineRowAction::PlayDouble
+                | OnlineRowAction::SelectSolo(_) => {
+                    self.play_recommendation(i);
+                }
+                OnlineRowAction::ToggleLike => {
+                    if self.online_liked.contains(&result.id) {
+                        self.online_liked.remove(&result.id);
+                    } else {
+                        self.online_tracks
+                            .insert(format!("yt:{}", result.id), result.clone());
+                        self.online_liked.insert(result.id.clone());
+                        // Taste model: a like is the strongest positive signal.
+                        self.recommender
+                            .record_like(&result.channel, &format!("yt:{}", result.id));
+                        self.recommender.save();
+                    }
+                    self.save_state();
+                }
+                OnlineRowAction::AddToPlaylist => {
+                    let key = format!("yt:{}", result.id);
+                    self.online_tracks.insert(key.clone(), result.clone());
+                    self.online_add_menu = Some(result.id.clone());
+                    self.add_menu_track = Some((key, result.title.clone()));
+                    self.just_opened_add_modal = true;
+                }
+                OnlineRowAction::Save => {
+                    // Open the native folder picker (defaulting to the first
+                    // configured Sources folder); cancel = do nothing.
+                    let default_dir = self.sources.iter().find_map(|s| s.folder.clone());
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title("Choose folder to save audio");
+                    if let Some(dir) = &default_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(folder) = dialog.pick_folder() {
+                        self.download_online_track(
+                            result.id.clone(),
+                            result.title.clone(),
+                            result.channel.clone(),
+                            folder,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            ui.add_space(1.0);
+        }
+    }
+
+    /// Home "Trending Now" shelf: current chart hits from the 6-hour-TTL
+    /// trending cache, rendered with the same row component and
+    /// click-to-play queue behavior as Recommended For You. Its Refresh
+    /// button forces a new chart fetch.
+    fn draw_trending_section(&mut self, ui: &mut Ui) {
+        // Header always renders so Refresh stays accessible.
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Trending Now")
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Keep the button clear of the vertical scrollbar track.
+                ui.add_space(16.0);
+                if draw_refresh_pill_button(ui, self.trending_fetching) {
+                    self.refresh_trending();
+                }
+            });
+        });
+        ui.label(
+            RichText::new("Popular tracks right now")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+        if self.trending_tracks.is_empty() {
+            if !self.trending_fetching {
+                ui.label(
+                    RichText::new("Couldn't load trending hits — check connection and hit Refresh")
+                        .small()
+                        .color(TEXT_FAINT),
+                );
+            }
+            return;
+        }
+        let tracks = self.trending_tracks.clone();
+        for (i, result) in tracks.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(7.0);
+            }
+            let loading = self.yt_loading.contains(&result.id);
+            let downloading = self.yt_downloading.contains(&result.id);
+            let saved = self.online_track_saved(&result.id, &result.title);
+            let liked = self.online_liked.contains(&result.id);
+            let is_current = self
+                .online_now_playing
+                .as_ref()
+                .map(|t| t.id == result.id)
+                .unwrap_or(false);
+            let result = result.clone();
+            let mut row_click_handled = false;
+            let action = online_result_row(
+                ui,
+                &result,
+                is_current,
+                loading,
+                downloading,
+                saved,
+                liked,
+                self.track_in_any_playlist(&result.id, &result.title),
+                self.thumbnail_for(&result).as_ref(),
+                false,
+                i,
+                &mut row_click_handled,
+                true, // compact: single click already plays
+            );
+            match action {
+                OnlineRowAction::Play
+                | OnlineRowAction::PlayDouble
+                | OnlineRowAction::SelectSolo(_) => {
+                    self.play_trending(i);
+                }
+                OnlineRowAction::ToggleLike => {
+                    if self.online_liked.contains(&result.id) {
+                        self.online_liked.remove(&result.id);
+                    } else {
+                        self.online_tracks
+                            .insert(format!("yt:{}", result.id), result.clone());
+                        self.online_liked.insert(result.id.clone());
+                        // Taste model: a like is the strongest positive signal.
+                        self.recommender
+                            .record_like(&result.channel, &format!("yt:{}", result.id));
+                        self.recommender.save();
+                    }
+                    self.save_state();
+                }
+                OnlineRowAction::AddToPlaylist => {
+                    let key = format!("yt:{}", result.id);
+                    self.online_tracks.insert(key.clone(), result.clone());
+                    self.online_add_menu = Some(result.id.clone());
+                    self.add_menu_track = Some((key, result.title.clone()));
+                    self.just_opened_add_modal = true;
+                }
+                OnlineRowAction::Save => {
+                    let default_dir = self.sources.iter().find_map(|s| s.folder.clone());
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title("Choose folder to save audio");
+                    if let Some(dir) = &default_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(folder) = dialog.pick_folder() {
+                        self.download_online_track(
+                            result.id.clone(),
+                            result.title.clone(),
+                            result.channel.clone(),
+                            folder,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            ui.add_space(1.0);
+        }
+    }
+
+    /// Play the trending track at `index` and queue the rest of the
+    /// trending list behind it (same queue contract as
+    /// `play_recommendation`).
+    fn play_trending(&mut self, index: usize) {
+        if self.trending_tracks.is_empty() {
+            return;
+        }
+        let index = index.min(self.trending_tracks.len() - 1);
+        self.active_playlist_id = None;
+        self.playback_queue = self
+            .trending_tracks
+            .iter()
+            .map(|t| QueueItem::Online(t.clone()))
+            .collect();
+        self.pristine_queue = self.playback_queue.clone();
+        self.rebuild_shuffle_order();
+        self.queue_index = Some(index);
+        self.begin_queue_navigation();
+        let first = self.trending_tracks[index].clone();
+        self.online_tracks
+            .insert(format!("yt:{}", first.id), first.clone());
+        self.play_online_track(
+            first.id.clone(),
+            first.title.clone(),
+            first.channel.clone(),
+            first.duration_secs,
+        );
+        self.end_queue_navigation();
+        self.spawn_next_stream_prefetch();
+        // +3 taste signal for the clicked trending hit.
+        self.recommender
+            .record_complete_play(&first.channel, &format!("yt:{}", first.id));
+        self.recommender.save();
+    }
+
+    /// Play the recommended track at `index` and queue the rest of the
+    /// recommendations behind it. Mirrors `play_playlist_named`'s mixed
+    /// queue contract (suppress queue rebuild, unified queue, prefetch).
+    fn play_recommendation(&mut self, index: usize) {
+        if self.recommendation_tracks.is_empty() {
+            return;
+        }
+        let index = index.min(self.recommendation_tracks.len() - 1);
+        self.active_playlist_id = None;
+        self.playback_queue = self
+            .recommendation_tracks
+            .iter()
+            .map(|t| QueueItem::Online(t.clone()))
+            .collect();
+        self.pristine_queue = self.playback_queue.clone();
+        self.rebuild_shuffle_order();
+        self.queue_index = Some(index);
+        self.begin_queue_navigation();
+        let first = self.recommendation_tracks[index].clone();
+        self.online_tracks
+            .insert(format!("yt:{}", first.id), first.clone());
+        self.play_online_track(
+            first.id.clone(),
+            first.title.clone(),
+            first.channel.clone(),
+            first.duration_secs,
+        );
+        self.end_queue_navigation();
+        self.spawn_next_stream_prefetch();
+        // +3 taste signal for the clicked recommendation.
+        self.recommender
+            .record_complete_play(&first.channel, &format!("yt:{}", first.id));
+        self.recommender.save();
+    }
+
     fn poll_yt_radio(&mut self) {
         let mut changed = false;
         while let Ok((anchor_id, tracks)) = self.yt_radio_rx.try_recv() {
@@ -5005,6 +5688,12 @@ impl PlayerApp {
     }
 
     fn skip_next(&mut self) {
+        // Manual skip before 15 seconds: a −3 taste signal and the track is
+        // blacklisted from future recommendation feeds. (Later skips are not
+        // counted — the user gave the song a real chance.)
+        if self.player.position() < std::time::Duration::from_secs(15) {
+            self.record_play_signal(false);
+        }
         if self.playback_queue.is_empty() || self.queue_index.is_none() {
             // No unified queue (fresh start): legacy local navigation.
             let ids = self.queue_ids();
@@ -5662,6 +6351,8 @@ impl eframe::App for PlayerApp {
         // window — belt-and-braces with the drag guard in draw_bottom_bar.
         let seeking_now = self.seek_bar_dragging;
         if self.player.tick() && !stream_pending && !seeking_now {
+            // Track played to completion: a +3 taste signal for this artist.
+            self.record_play_signal(true);
             // A stream that died far short of its expected duration is a
             // decode/read failure, not a finished track: surface an error
             // (and offer the same track via the red banner) instead of
@@ -5698,6 +6389,8 @@ impl eframe::App for PlayerApp {
                 // advance_queue() directly here (the old behavior) bypassed
                 // all of those guards and advanced on mid-track stalls.
                 if self.player.tick() {
+                    // Minimized end-of-track: same +3 taste signal.
+                    self.record_play_signal(true);
                     if self.player.stream_premature_end {
                         self.player.stream_premature_end = false;
                         self.online_error = Some(
@@ -6199,6 +6892,12 @@ impl eframe::App for PlayerApp {
         self.poll_yt_search();
         self.poll_yt_stream();
         self.poll_yt_downloads();
+        self.poll_recommendations();
+        self.poll_trending();
+        // Refresh the recommendation feed when its attempt stamp clears.
+        self.maybe_fetch_recommendations(false);
+        // Refresh trending when its 6-hour TTL expires.
+        self.maybe_fetch_trending();
 
         self.draw_bottom_bar(ctx);
         if self.show_lyrics {
@@ -8819,6 +9518,25 @@ impl PlayerApp {
             // Room between the showcase row and the quick-pick track list.
             ui.add_space(24.0);
         }
+
+        // --- Recommended For You (taste model + cached YouTube results) ---
+        self.draw_recommendations_section(ui);
+
+        // Section divider: breathing room + a faint rule between the two
+        // online shelves and again before the local track list.
+        ui.add_space(24.0);
+        ui.separator();
+
+        // --- Trending Now (chart hits, 6-hour TTL) ---
+        self.draw_trending_section(ui);
+
+        ui.add_space(24.0);
+        ui.separator();
+
+        // Visually separate the recommended (online) songs from the local
+        // quick-pick list below.
+        ui.label(RichText::new("Your Tracks").size(16.0).strong().color(TEXT));
+        ui.add_space(6.0);
 
         let tracks = self.filtered_tracks();
         let favorites = self.favorites.clone();

@@ -7,9 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
+
 /// One search hit from `ytsearch8:` — enough metadata to display, stream,
 /// and query LRCLIB for synced lyrics.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OnlineTrack {
     pub id: String,
     pub title: String,
