@@ -280,6 +280,7 @@ pub struct PlayerApp {
     /// toward the active line's target every frame with `stable_dt` so the
     /// view glides instead of jumping. `None` = snap on the next update.
     lyrics_scroll_smooth: Option<f32>,
+    playlist_drag_from: Option<usize>,
     /// Global UI text/UI scale (1.0 = default; clamped 0.80..=1.50).
     pub ui_scale: f32,
     /// "Add to Playlist" submenu expanded inside the open context menu.
@@ -778,6 +779,7 @@ impl Default for PlayerApp {
             last_scrolled_track_id: None,
             lyrics_follow_disabled: false,
             lyrics_scroll_smooth: None,
+            playlist_drag_from: None,
             // Default text size 110% until a saved custom scale overrides it.
             ui_scale: 1.1,
             playlist_submenu_expanded: false,
@@ -6582,44 +6584,41 @@ fn bar_fraction_from_response(ui: &Ui, response: &Response, rect: Rect) -> Optio
 /// and a pointing-hand cursor; disabled buttons get a recessed #141414
 /// fill, a dimmed #525252 chevron, and the default cursor.
 fn nav_button(ui: &mut Ui, dir: &str, enabled: bool) -> bool {
-    let size = 34.0;
+    let size = 32.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = response.hovered() && enabled;
-    // Same elevated surface/border palette as the top search pill: #242424
-    // fill brightening to #2A2A2A on hover when active, slightly muted
-    // #1C1C1C when disabled (no hover brightening), crisp 1px #383838
-    // border (#2B2B2B disabled), plus the pill's faint drop shadow.
-    let fill = if enabled {
-        if hovered {
-            Color32::from_rgb(42, 42, 42) // #2A2A2A
-        } else {
-            Color32::from_rgb(36, 36, 36) // #242424
-        }
+    let fill = if !enabled {
+        Color32::from_rgba_unmultiplied(20, 22, 28, 110)
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(20, 22, 28, 175)
     } else {
-        Color32::from_rgb(28, 28, 28) // #1C1C1C (recessed, no hover change)
+        Color32::from_rgba_unmultiplied(20, 22, 28, 145)
     };
-    let border = if enabled {
-        Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)) // #383838
+    let rim_alpha = if !enabled {
+        20u8
+    } else if hovered {
+        85u8
     } else {
-        Stroke::new(1.0_f32, Color32::from_rgb(43, 43, 43)) // #2B2B2B
+        42u8
     };
-    // Faint drop shadow for depth, matching the search pill.
-    ui.painter().add(Shape::rect_filled(
-        rect.translate(egui::vec2(-0.0, 2.0)).expand(1.0),
-        egui::CornerRadius::same((size / 2.0) as u8),
-        Color32::from_black_alpha(60),
-    ));
-    ui.painter().add(Shape::rect_filled(
-        rect,
-        egui::CornerRadius::same((size / 2.0) as u8),
-        fill,
-    ));
-    ui.painter().add(Shape::rect_stroke(
-        rect,
-        egui::CornerRadius::same((size / 2.0) as u8),
-        border,
-        egui::StrokeKind::Inside,
-    ));
+    let center = rect.center();
+    let radius = size * 0.5;
+    ui.painter().circle_filled(center, radius, fill);
+    if enabled {
+        ui.painter().circle_filled(
+            Pos2::new(center.x, center.y - radius * 0.18),
+            radius * 0.72,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+        );
+    }
+    ui.painter().circle_stroke(
+        center,
+        radius - 0.5,
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, rim_alpha),
+        ),
+    );
     let color = if enabled {
         TEXT // #FFFFFF
     } else {
@@ -6653,6 +6652,37 @@ fn sidebar_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let hovered = response.hovered();
+    if selected || hovered {
+        let corner = egui::CornerRadius::same(8);
+        let fill_alpha = if selected { 18u8 } else { 12u8 };
+        ui.painter().add(Shape::rect_filled(
+            rect,
+            corner,
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_alpha),
+        ));
+        let mut mesh = egui::epaint::Mesh::default();
+        let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+            pos: Pos2::new(x, y),
+            uv: egui::epaint::WHITE_UV,
+            color,
+        };
+        let y_mid = rect.top() + rect.height() * 0.5;
+        mesh.vertices.extend([
+            v(rect.left(), rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+            v(rect.right(), rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+            v(rect.left(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+            v(rect.right(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+        ]);
+        mesh.indices.extend([0, 1, 2, 1, 3, 2]);
+        ui.painter().with_clip_rect(rect).add(Shape::mesh(mesh));
+        let rim_alpha = if selected { 50u8 } else { 28u8 };
+        ui.painter().add(Shape::rect_stroke(
+            rect,
+            corner,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, rim_alpha)),
+            egui::StrokeKind::Inside,
+        ));
+    }
     if selected {
         let indicator = Rect::from_min_max(
             Pos2::new(rect.left(), rect.top() + 10.0),
@@ -6699,39 +6729,47 @@ fn search_pill(ui: &mut Ui, search_text: &mut String, max_width: f32) -> bool {
     let height = pill_rect.height();
     let edit_id = Id::new("top-search");
     let focused = ui.memory(|m| m.has_focus(edit_id));
-    // Polished, elevated surface: #242424 fill brightening to #2A2A2A on
-    // hover/focus, crisp #383838 resting border transitioning to a soft
-    // emerald #1DB954 while focused, plus a faint drop shadow separating
-    // the pill from the header background.
     let hovered_pill = pill_rect
         .contains(ui.input(|i| i.pointer.hover_pos().unwrap_or_default()));
-    let bg = if focused || hovered_pill {
-        Color32::from_rgb(42, 42, 42) // #2A2A2A
-    } else {
-        Color32::from_rgb(36, 36, 36) // #242424
-    };
+    let corner = egui::CornerRadius::same((height / 2.0) as u8);
+    let bg = Color32::from_rgba_unmultiplied(
+        20,
+        22,
+        28,
+        if focused || hovered_pill { 175 } else { 145 },
+    );
     let border = if focused {
-        Stroke::new(1.0_f32, ACCENT) // #1DB954
+        Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 115))
+    } else if hovered_pill {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 72))
     } else {
-        Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 56)) // #383838
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42))
     };
-    // Faint drop shadow for depth against the header.
+    ui.painter().add(Shape::rect_filled(pill_rect, corner, bg));
+    // Subtle upper-half rounded specular highlight strictly inside the pill.
+    let sheen_rect = Rect::from_min_max(
+        Pos2::new(pill_rect.left() + 2.0, pill_rect.top() + 1.0),
+        Pos2::new(pill_rect.right() - 2.0, pill_rect.top() + pill_rect.height() * 0.48),
+    );
     ui.painter().add(Shape::rect_filled(
-        pill_rect.translate(egui::vec2(-0.0, 2.0)).expand(1.0),
-        egui::CornerRadius::same((height / 2.0) as u8),
-        Color32::from_black_alpha(60),
-    ));
-    ui.painter().add(Shape::rect_filled(
-        pill_rect,
-        egui::CornerRadius::same((height / 2.0) as u8),
-        bg,
+        sheen_rect,
+        egui::CornerRadius::same(((height * 0.45) as u8).max(4)),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
     ));
     ui.painter().add(Shape::rect_stroke(
         pill_rect,
-        egui::CornerRadius::same((height / 2.0) as u8),
+        corner,
         border,
         egui::StrokeKind::Inside,
     ));
+    let inset = height * 0.5;
+    ui.painter().line_segment(
+        [
+            Pos2::new(pill_rect.left() + inset, pill_rect.top() + 1.0),
+            Pos2::new(pill_rect.right() - inset, pill_rect.top() + 1.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
+    );
     // Crisp 16px magnifier icon, 14px from the left edge; muted gray
     // resting, bright white while focused.
     ui.painter().text(
@@ -6749,6 +6787,7 @@ fn search_pill(ui: &mut Ui, search_text: &mut String, max_width: f32) -> bool {
         Pos2::new(pill_rect.right() - 30.0, pill_rect.bottom() - 4.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+        ui.visuals_mut().extreme_bg_color = Color32::TRANSPARENT;
         let before = search_text.clone();
         // Placeholder #A7A7A7 vs. typed #FFFFFF is decided before the
         // builder borrows the string mutably.
@@ -7119,32 +7158,31 @@ impl eframe::App for PlayerApp {
             // bottom bar), matching the compact proportions of the
             // right-click context menu.
             let screen = ctx.content_rect();
-            const MENU_W: f32 = 248.0;
-            let btn_right = self
+            const MENU_W: f32 = 270.0;
+            let player_bar_top = self
                 .output_button_rect
-                .map(|r| r.right())
-                .unwrap_or(screen.right() - 120.0);
-            let x = (btn_right - MENU_W + 6.0)
-                .min(screen.right() - MENU_W - 8.0)
-                .max(screen.left() + 4.0);
-            let menu_h = 34.0 + (self.output_devices.len() as f32 + 1.0) * 30.0;
-            let btn_top = self.output_button_rect.map(|r| r.top()).unwrap_or(screen.bottom() - 60.0);
-            let y = (btn_top - menu_h - 6.0).max(screen.top() + 4.0);
+                .map(|r| r.top() - 10.0)
+                .unwrap_or(screen.bottom() - 78.0);
             let selected = self.player.selected_output_device().cloned();
             let mut picked: Option<Option<String>> = None;
             let mut close = false;
             egui::Area::new(Id::new("output-device-menu"))
                 .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(x, y))
+                .pivot(egui::Align2::RIGHT_BOTTOM)
+                .fixed_pos(egui::pos2(screen.right() - 20.0, player_bar_top - 12.0))
                 .show(ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(40, 40, 40))
-                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(62, 62, 62)))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(6, 6))
+                        .fill(Color32::from_rgba_unmultiplied(22, 25, 30, 195))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                        ))
+                        .corner_radius(12.0)
+                        .inner_margin(egui::Margin::symmetric(14, 10))
                         .shadow(egui::Shadow::NONE)
                         .show(ui, |ui| {
-                            ui.set_min_width(MENU_W - 12.0);
+                            ui.set_width(MENU_W - 28.0);
+                            ui.set_max_width(MENU_W - 28.0);
                             ui.label(
                                 RichText::new("Audio output")
                                     .size(13.0)
@@ -7567,23 +7605,43 @@ impl PlayerApp {
             )
         };
         egui::Area::new(Id::new("toast"))
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let frame = egui::Frame::new()
-                    .fill(fill)
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(18, 10))
-                    .stroke(Stroke::new(1.0_f32, border))
+                    .fill(if is_error {
+                        fill
+                    } else {
+                        Color32::from_rgba_unmultiplied(24, 28, 34, 185)
+                    })
+                    .corner_radius(18.0)
+                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_error {
+                            border
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 65)
+                        },
+                    ))
                     .shadow(egui::Shadow {
                         blur: 18,
                         offset: [0, 6],
-                        color: Color32::from_black_alpha(140),
+                        color: Color32::from_black_alpha(120),
                         ..Default::default()
                     });
                 frame.show(ui, |ui| {
-                    ui.label(RichText::new(icon).color(icon_color).size(15.0));
-                    ui.label(RichText::new(message).color(TEXT).size(13.5));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add(
+                            egui::Label::new(RichText::new(icon).color(icon_color).size(14.5))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(message).color(TEXT).size(13.5))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
                 });
             });
     }
@@ -7920,20 +7978,41 @@ impl PlayerApp {
                                 egui::vec2(w, 30.0),
                                 Sense::click(),
                             );
-                            let bg = if resp.hovered() {
-                                Color32::from_rgb(54, 54, 54)
+                            let corner = egui::CornerRadius::same(8);
+                            let fill_alpha = if resp.is_pointer_button_down_on() {
+                                34u8
+                            } else if resp.hovered() {
+                                26u8
                             } else {
-                                Color32::from_rgb(36, 36, 36)
+                                16u8
                             };
                             ui.painter().add(Shape::rect_filled(
                                 rect,
-                                egui::CornerRadius::same(6),
-                                bg,
+                                corner,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, fill_alpha),
                             ));
+                            let mut mesh = egui::epaint::Mesh::default();
+                            let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+                                pos: Pos2::new(x, y),
+                                uv: egui::epaint::WHITE_UV,
+                                color,
+                            };
+                            let y_mid = rect.top() + rect.height() * 0.5;
+                            mesh.vertices.extend([
+                                v(rect.left(), rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                                v(rect.right(), rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                                v(rect.left(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+                                v(rect.right(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+                            ]);
+                            mesh.indices.extend([0, 1, 2, 1, 3, 2]);
+                            ui.painter().with_clip_rect(rect).add(Shape::mesh(mesh));
                             ui.painter().add(Shape::rect_stroke(
                                 rect,
-                                egui::CornerRadius::same(6),
-                                egui::Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)),
+                                corner,
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+                                ),
                                 egui::StrokeKind::Inside,
                             ));
                             let text_color = if accent {
@@ -8015,10 +8094,14 @@ ui.add_space(8.0);
                         });
                     }
                     let mut delete_requested = false;
+                    let is_selected = (self.page == Page::Playlists
+                        && self.detail_playlist.as_deref() == Some(playlist.name.as_str()))
+                        || self.active_playlist_id.as_deref() == Some(playlist.name.as_str());
                     if sidebar_playlist_card(
                         ui,
                         &playlist,
                         &collage_thumbs,
+                        is_selected,
                         &mut delete_requested,
                     ) {
                         // Open this playlist in the full-page Playlist Detail
@@ -9348,24 +9431,33 @@ ui.add_space(8.0);
                             });
                     }
                     crate::lyrics::Lyrics::Synced(lines) => {
-                        let active_idx = crate::lyrics::active_line_index(&lines, pos);
-                        // Only line-level timestamps are stored by parse_lrc;
-                        // Enhanced LRC inline word tags (<mm:ss.xx>) were
-                        // stripped at parse time, so the sweep is always the
-                        // proportional interpolation between this line's
-                        // start and the next line's start.
+                        let sync_pos = pos + std::time::Duration::from_secs_f32(0.35);
+                        let active_idx = crate::lyrics::active_line_index(&lines, sync_pos);
                         let sweep_frac = active_idx.and_then(|a| {
-                            let start = lines[a].time.as_secs_f32();
-                            let end = lines
-                                .get(a + 1)
-                                .map(|l| l.time.as_secs_f32())
-                                .unwrap_or_else(|| {
-                                    start + 5.0 // hold the full sweep on the last line
-                                });
-                            if end > start {
-                                Some(((pos.as_secs_f32() - start) / (end - start)).clamp(0.0, 1.0))
+                            let line = &lines[a];
+                            let now_s = sync_pos.as_secs_f32();
+                            if let Some(words) = line.words.as_ref() {
+                                let total_chars: f32 = words
+                                    .iter()
+                                    .map(|w| w.text.chars().count() as f32)
+                                    .sum::<f32>()
+                                    .max(1.0);
+                                let mut swept = 0.0_f32;
+                                for w in words {
+                                    let w_chars = w.text.chars().count() as f32;
+                                    if now_s >= w.end_secs {
+                                        swept += w_chars;
+                                    } else if now_s > w.start_secs {
+                                        let span = (w.end_secs - w.start_secs).max(0.05);
+                                        swept += w_chars * ((now_s - w.start_secs) / span).clamp(0.0, 1.0);
+                                        break;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                Some((swept / total_chars).clamp(0.0, 1.0))
                             } else {
-                                Some(1.0)
+                                None
                             }
                         });
                         let playing = self.player.transport == Transport::Playing;
@@ -9425,6 +9517,7 @@ ui.add_space(8.0);
                                     self.lyrics_scroll_smooth =
                                         Some(smooth + (target_offset - smooth) * t);
                                 }
+                                ui.add_space(32.0);
                                 for (i, line) in lines.iter().enumerate() {
                                     let is_active = Some(i) == active_idx;
                                     // Depth hierarchy: distance from the
@@ -9480,34 +9573,30 @@ ui.add_space(8.0);
                                         );
                                         if let Some(frac) = sweep_frac {
                                             let rows = &galley.rows;
-                                            let total_chars: f32 = rows
-                                                .iter()
-                                                .map(|r| r.row.char_count_excluding_newline() as f32)
-                                                .sum();
-                                            let swept_chars = total_chars * frac;
-                                            let mut chars_left = swept_chars;
+                                            let total_text_width: f32 =
+                                                rows.iter().map(|r| r.rect().width()).sum();
+                                            let mut remaining_px = total_text_width * frac;
                                             for placed in rows {
                                                 let row_rect_local = placed.rect();
+                                                let row_w = row_rect_local.width();
+                                                if row_w <= 0.0 || remaining_px <= 0.0 {
+                                                    continue;
+                                                }
                                                 let row_rect = Rect::from_min_size(
                                                     draw_pos + row_rect_local.min.to_vec2(),
                                                     row_rect_local.size(),
                                                 );
-                                                let row_chars =
-                                                    placed.row.char_count_excluding_newline() as f32;
-                                                if row_chars <= 0.0 {
-                                                    continue;
-                                                }
-                                                let row_frac =
-                                                    (chars_left / row_chars).clamp(0.0, 1.0);
-                                                chars_left -= row_chars;
-                                                if row_frac <= 0.0 {
-                                                    continue;
-                                                }
-                                                let sweep_x = row_rect.left()
-                                                    + row_rect.width() * row_frac;
+                                                let highlight_w = if remaining_px >= row_w {
+                                                    remaining_px -= row_w;
+                                                    row_w
+                                                } else {
+                                                    let w = remaining_px;
+                                                    remaining_px = 0.0;
+                                                    w
+                                                };
                                                 let clip = Rect::from_min_max(
                                                     Pos2::new(row_rect.left(), row_rect.top()),
-                                                    Pos2::new(sweep_x, row_rect.bottom()),
+                                                    Pos2::new(row_rect.left() + highlight_w, row_rect.bottom()),
                                                 );
                                                 if clip.width() > 0.0 {
                                                     painter
@@ -9520,7 +9609,20 @@ ui.add_space(8.0);
                                                 }
                                             }
                                         } else {
-                                            // Before the first line: dim only.
+                                            // Standard line-level LRC: smooth ~0.15s fade-in
+                                            // from muted slate gray to crisp white.
+                                            let elapsed = (sync_pos.as_secs_f32()
+                                                - line.time.as_secs_f32())
+                                            .max(0.0);
+                                            let t = (elapsed / 0.15).clamp(0.0, 1.0);
+                                            let r = (82.0 + (255.0 - 82.0) * t) as u8;
+                                            let g = (86.0 + (255.0 - 86.0) * t) as u8;
+                                            let b = (94.0 + (255.0 - 94.0) * t) as u8;
+                                            painter.galley_with_override_text_color(
+                                                draw_pos,
+                                                galley.clone(),
+                                                Color32::from_rgb(r, g, b),
+                                            );
                                         }
                                     } else {
                                         // Muted gray dimming: only the
@@ -9583,6 +9685,7 @@ ui.add_space(8.0);
                                     }
                                     ui.add_space(15.0);
                                 }
+                                ui.add_space(48.0);
                             });
                         // Top & bottom edge fade masks: painted AFTER the
                         // scroll area, but ONLY over the ScrollArea viewport
@@ -10012,7 +10115,7 @@ ui.add_space(8.0);
                                 glyph,
                                 // Triangle ~46-50% of the 33px circle.
                                 FontId::proportional(if playing { 16.0 } else { 15.0 }),
-                                Color32::from_rgb(12, 12, 12),
+                                Color32::from_rgb(10, 10, 10),
                             );
                             play_clicked = resp.clicked();
                         } else {
@@ -10194,13 +10297,18 @@ ui.add_space(8.0);
                     // Commit: one seek per gesture — on drag release (with
                     // the last previewed fraction) or on a plain click.
                     if seek_resp.drag_stopped() {
+                        self.seek_bar_dragging = false;
                         if let Some(f) = self.seek_drag_fraction.take() {
                             self.player.seek(f);
                         }
                     } else if seek_resp.clicked() {
+                        self.seek_bar_dragging = false;
                         if let Some(f) = drag_fraction {
                             self.player.seek(f);
                         }
+                        self.seek_drag_fraction = None;
+                    } else if !seek_resp.dragged() {
+                        self.seek_bar_dragging = false;
                         self.seek_drag_fraction = None;
                     }
                     ui.painter().text(
@@ -10711,6 +10819,11 @@ impl PlayerApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+                            let pointer_released = ui.input(|i| i.pointer.any_released());
+                            let mut drop_target: Option<(usize, f32)> = None;
+                            let mut last_row_bottom = ui.cursor().top();
+                            let mut any_drag_stopped = false;
                             for (i, (track_key, track)) in tracks.iter().enumerate() {
                                 let thumb = row_thumbs[i].clone();
                                 let is_liked = if track.id == u32::MAX {
@@ -10734,15 +10847,30 @@ impl PlayerApp {
                                         _ => active_track_key.as_deref()
                                             == Some(track_key.as_str()),
                                     });
-                                let row = playlist_detail_track_row(
-                                    ui,
-                                    track,
-                                    track_key,
-                                    i,
-                                    thumb.as_ref(),
-                                    is_current,
-                                    is_liked,
-                                );
+                                let (row, row_rect, row_dragged, row_drag_stopped) =
+                                    playlist_detail_track_row(
+                                        ui,
+                                        track,
+                                        track_key,
+                                        i,
+                                        thumb.as_ref(),
+                                        is_current,
+                                        is_liked,
+                                    );
+                                last_row_bottom = row_rect.bottom();
+                                if row_dragged {
+                                    self.playlist_drag_from = Some(i);
+                                }
+                                if row_drag_stopped {
+                                    any_drag_stopped = true;
+                                }
+                                if self.playlist_drag_from.is_some() {
+                                    if let Some(p) = pointer_pos {
+                                        if drop_target.is_none() && p.y < row_rect.center().y {
+                                            drop_target = Some((i, row_rect.top()));
+                                        }
+                                    }
+                                }
                                 match row {
                                     PlaylistDetailRowAction::Play => {
                                         self.play_playlist_track_named(
@@ -10794,6 +10922,67 @@ impl PlayerApp {
                                         self.raise_context_menu();
                                     }
                                     PlaylistDetailRowAction::None => {}
+                                }
+                            }
+                            if self.playlist_drag_from.is_some() {
+                                if drop_target.is_none() {
+                                    drop_target = Some((tracks.len(), last_row_bottom));
+                                }
+                                if let Some((_to_idx, line_y)) = drop_target {
+                                    let x0 = ui.max_rect().left() + 8.0;
+                                    let x1 = ui.max_rect().right() - 8.0;
+                                    ui.painter().line_segment(
+                                        [Pos2::new(x0, line_y), Pos2::new(x1, line_y)],
+                                        Stroke::new(2.0_f32, Color32::from_rgb(30, 215, 96)),
+                                    );
+                                }
+                                if let Some(p) = pointer_pos {
+                                    let clip = ui.clip_rect();
+                                    if p.y < clip.top() + 28.0 {
+                                        ui.scroll_with_delta(Vec2::new(0.0, 6.0));
+                                    } else if p.y > clip.bottom() - 28.0 {
+                                        ui.scroll_with_delta(Vec2::new(0.0, -6.0));
+                                    }
+                                }
+                                if any_drag_stopped || pointer_released {
+                                    if let (Some(from_idx), Some((to_idx, _))) =
+                                        (self.playlist_drag_from.take(), drop_target)
+                                    {
+                                        let dest = if to_idx > from_idx {
+                                            to_idx.saturating_sub(1)
+                                        } else {
+                                            to_idx
+                                        };
+                                        if from_idx != dest {
+                                            if let Some(pl) = self
+                                                .library
+                                                .playlists
+                                                .iter_mut()
+                                                .find(|p| p.name == name)
+                                            {
+                                                if from_idx < pl.track_keys.len()
+                                                    && dest < pl.track_keys.len()
+                                                {
+                                                    let key = pl.track_keys.remove(from_idx);
+                                                    pl.track_keys.insert(dest, key);
+                                                }
+                                            }
+                                            if self.active_playlist_id.as_deref()
+                                                == Some(active_playlist.as_str())
+                                            {
+                                                if let Some(qi) = self.queue_index {
+                                                    if qi == from_idx {
+                                                        self.queue_index = Some(dest);
+                                                    } else if from_idx < qi && qi <= dest {
+                                                        self.queue_index = Some(qi - 1);
+                                                    } else if dest <= qi && qi < from_idx {
+                                                        self.queue_index = Some(qi + 1);
+                                                    }
+                                                }
+                                            }
+                                            self.save_state();
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -11530,15 +11719,23 @@ impl PlayerApp {
     /// clicked.
     fn device_menu_row(&mut self, ui: &mut Ui, name: &str, active: bool) -> bool {
         let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 24.0),
+            Vec2::new(ui.available_width(), 28.0),
             Sense::click(),
         );
-        if resp.hovered() {
+        if active {
             ui.painter().add(Shape::rect_filled(
                 rect,
-                egui::CornerRadius::same(4),
-                Color32::from_rgb(62, 62, 62),
+                egui::CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(30, 215, 96, 24),
             ));
+        } else if resp.hovered() {
+            ui.painter().add(Shape::rect_filled(
+                rect,
+                egui::CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            ));
+        }
+        if resp.hovered() {
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
         }
         ui.painter().text(
@@ -11546,15 +11743,15 @@ impl PlayerApp {
             Align2::LEFT_CENTER,
             truncate(name, 30.0),
             FontId::proportional(13.0),
-            if active { ACCENT } else { TEXT },
+            if active { Color32::from_rgb(30, 215, 96) } else { TEXT },
         );
         if active {
             ui.painter().text(
-                Pos2::new(rect.right() - 10.0, rect.center().y),
+                Pos2::new(rect.right() - 16.0, rect.center().y),
                 Align2::CENTER_CENTER,
                 "\u{2713}",
                 FontId::proportional(13.0),
-                ACCENT,
+                Color32::from_rgb(30, 215, 96),
             );
         }
         resp.clicked()
@@ -12451,36 +12648,22 @@ impl PlayerApp {
                 }
                 ui.add_space(6.0);
             }
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                // Keep the search box clear of the vertical scrollbar track.
-                ui.add_space(16.0);
-                let _search = ui.add_sized(
-                    [220.0, 26.0],
-                    egui::TextEdit::singleline(&mut self.radio_search_text)
-                        .hint_text("Search stations..."),
-                );
-            });
         });
+        self.radio_search_text.clear();
         ui.add_space(12.0);
 
         // --- Station cards grid ---
-        let query = self.radio_search_text.trim().to_lowercase();
         let stations: Vec<crate::radio::RadioStation> = self
             .radio_manager
             .stations
             .iter()
             .filter(|s| {
-                (self.radio_language_filter == "All"
-                    || s.language == self.radio_language_filter)
-                    && (query.is_empty()
-                        || s.name.to_lowercase().contains(&query)
-                        || s.genre.to_lowercase().contains(&query)
-                        || s.frequency.to_lowercase().contains(&query))
+                self.radio_language_filter == "All" || s.language == self.radio_language_filter
             })
             .cloned()
             .collect();
         let card_w = 230.0_f32;
-        let card_h = 118.0_f32;
+        let card_h = 130.0_f32;
         let mut tune: Option<crate::radio::RadioStation> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
@@ -12500,56 +12683,8 @@ impl PlayerApp {
                     Vec2::new(card_w, card_h),
                     Sense::click(),
                 );
-                // "Liquid glass" card base: dark translucent glass with a
-                // subtle station-accent tint (slightly stronger when hovered
-                // or tuned in). Alpha stays low enough that white text on
-                // top remains fully crisp.
                 let highlighted = resp.hovered() || active;
-                let tint_alpha = if highlighted { 20u8 } else { 14u8 };
-                let fill = Color32::from_rgba_unmultiplied(24, 24, 28, 185);
-                ui.painter().add(Shape::rect_filled(
-                    rect,
-                    egui::CornerRadius::same(10),
-                    fill,
-                ));
-                ui.painter().add(Shape::rect_filled(
-                    rect,
-                    egui::CornerRadius::same(10),
-                    Color32::from_rgba_unmultiplied(
-                        accent.r(),
-                        accent.g(),
-                        accent.b(),
-                        tint_alpha,
-                    ),
-                ));
-                // Specular glass rim: crisp semi-transparent white border,
-                // brightening on hover / active station.
-                let rim_alpha = if highlighted { 58u8 } else { 32u8 };
-                ui.painter().add(Shape::rect_stroke(
-                    rect,
-                    egui::CornerRadius::same(10),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, rim_alpha)),
-                    egui::StrokeKind::Inside,
-                ));
-                // Top-edge specular sheen: a highlight line along the upper
-                // edge fading to nothing across the top ~35% of the card —
-                // curved-glass light catch that never touches the text area.
-                let sheen_h = card_h * 0.35;
-                for i in 0..8 {
-                    let t = i as f32 / 8.0;
-                    let alpha = (22.0 * (1.0 - t)) as u8;
-                    if alpha == 0 {
-                        break;
-                    }
-                    let y = rect.top() + sheen_h * t;
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(rect.left() + 4.0, y),
-                            Pos2::new(rect.right() - 4.0, y),
-                        ],
-                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
-                    );
-                }
+                paint_liquid_glass_card(ui.painter(), rect, 10, Some(accent), highlighted);
                 // Accent bar on the left edge.
                 ui.painter().add(Shape::rect_filled(
                     Rect::from_min_size(rect.left_top(), Vec2::new(4.0, card_h)),
@@ -12602,9 +12737,10 @@ impl PlayerApp {
                     FontId::proportional(12.0),
                     TEXT_MUTED,
                 );
-                // Play/Stop button (bottom-left, aligned under the text).
+                // Play/Stop button (bottom-left, aligned under the text with
+                // 12px bottom breathing room).
                 let btn_rect = Rect::from_center_size(
-                    Pos2::new(rect.left() + pad + 15.0, rect.bottom() - 24.0),
+                    Pos2::new(rect.left() + pad + 15.0, rect.bottom() - 27.0),
                     Vec2::splat(30.0),
                 );
                 let btn_resp = ui.interact(
@@ -14086,6 +14222,7 @@ fn sidebar_playlist_card(
     ui: &mut Ui,
     playlist: &Playlist,
     collage_thumbs: &[Option<egui::TextureHandle>],
+    is_selected: bool,
     delete_requested: &mut bool,
 ) -> bool {
     let mut row_clicked = false;
@@ -14110,7 +14247,36 @@ fn sidebar_playlist_card(
             )
             .on_hover_text(&playlist.name);
         let row_hovered = row_resp.hovered() || rect_contains_pointer(ui, row_hit_rect);
-        if row_hovered {
+        if is_selected {
+            let corner = egui::CornerRadius::same(8);
+            let fill_alpha = if row_hovered { 24u8 } else { 16u8 };
+            ui.painter().add(Shape::rect_filled(
+                row_rect,
+                corner,
+                Color32::from_rgba_unmultiplied(255, 255, 255, fill_alpha),
+            ));
+            let mut mesh = egui::epaint::Mesh::default();
+            let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+                pos: Pos2::new(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color,
+            };
+            let y_mid = row_rect.top() + row_rect.height() * 0.5;
+            mesh.vertices.extend([
+                v(row_rect.left(), row_rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                v(row_rect.right(), row_rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                v(row_rect.left(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+                v(row_rect.right(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+            ]);
+            mesh.indices.extend([0, 1, 2, 1, 3, 2]);
+            ui.painter().with_clip_rect(row_rect).add(Shape::mesh(mesh));
+            ui.painter().add(Shape::rect_stroke(
+                row_rect,
+                corner,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+                egui::StrokeKind::Inside,
+            ));
+        } else if row_hovered {
             ui.painter().add(Shape::rect_filled(
                 row_hit_rect,
                 egui::CornerRadius::same(6),
@@ -14944,6 +15110,73 @@ fn playlist_initials(name: &str) -> String {
     }
 }
 
+/// Paint a smooth Apple "Liquid Glass" card surface: frosted dark glass base,
+/// optional accent tint, continuous vertical specular `Mesh` sheen, crisp 1px
+/// glass rim, and a thin inner top-edge catchlight.
+fn paint_liquid_glass_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: u8,
+    accent: Option<Color32>,
+    highlighted: bool,
+) {
+    let corner = egui::CornerRadius::same(radius);
+    painter.add(Shape::rect_filled(
+        rect,
+        corner,
+        Color32::from_rgba_unmultiplied(20, 22, 28, 145),
+    ));
+    if let Some(accent) = accent {
+        let tint_alpha = if highlighted { 30u8 } else { 18u8 };
+        painter.add(Shape::rect_filled(
+            rect,
+            corner,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), tint_alpha),
+        ));
+    }
+
+    // Smooth vertical specular sheen via Mesh (top 28 -> 45% 0 -> bottom 10).
+    let y0 = rect.top();
+    let y1 = rect.top() + rect.height() * 0.45;
+    let y2 = rect.bottom();
+    let top_col = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+    let mid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 0);
+    let bot_col = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+    let mut mesh = egui::epaint::Mesh::default();
+    let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+        pos: Pos2::new(x, y),
+        uv: egui::epaint::WHITE_UV,
+        color,
+    };
+    mesh.vertices.extend([
+        v(rect.left(), y0, top_col),
+        v(rect.right(), y0, top_col),
+        v(rect.left(), y1, mid_col),
+        v(rect.right(), y1, mid_col),
+        v(rect.left(), y2, bot_col),
+        v(rect.right(), y2, bot_col),
+    ]);
+    mesh.indices.extend([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4]);
+    painter.with_clip_rect(rect).add(Shape::mesh(mesh));
+
+    // Crisp 1.0px outer glass rim + thin inner top-edge catchlight.
+    let rim_alpha = if highlighted { 80u8 } else { 42u8 };
+    painter.add(Shape::rect_stroke(
+        rect,
+        corner,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, rim_alpha)),
+        egui::StrokeKind::Inside,
+    ));
+    let inset = (radius as f32 * 0.6).max(4.0);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + inset, rect.top() + 1.0),
+            Pos2::new(rect.right() - inset, rect.top() + 1.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 75)),
+    );
+}
+
 /// Home-page YouTube Music-style playlist card: 164x164 2x2 thumbnail
 /// collage (82x82 quadrants, 12px outer corner radius), centered bold
 /// playlist name, muted `Playlist • N tracks • M min` subtitle, and a
@@ -14960,21 +15193,12 @@ fn playlist_showcase_card(
     const CARD_W: f32 = 200.0;
     let mut action = PlaylistShowcaseAction::None;
 
-    // 24px beneath the play button: keeps dark card background under the
-    // green circle instead of the border kissing it.
-    let card_h = ART + 116.0;
+    // 12px beneath the play button and extra breathing room below subtitle.
+    let card_h = ART + 128.0;
     let (card_rect, card_resp) =
         ui.allocate_exact_size(Vec2::new(CARD_W, card_h), Sense::click());
     let hovered = card_resp.hovered() || ui.rect_contains_pointer(card_rect);
-    ui.painter().add(Shape::rect_filled(
-        card_rect,
-        egui::CornerRadius::same(10),
-        if hovered {
-            Color32::from_rgb(42, 42, 42)
-        } else {
-            Color32::from_rgb(30, 30, 30)
-        },
-    ));
+    paint_liquid_glass_card(ui.painter(), card_rect, 10, None, hovered);
     if card_resp.clicked() {
         action = PlaylistShowcaseAction::Open;
     }
@@ -15017,7 +15241,7 @@ fn playlist_showcase_card(
     );
 
     // Centered 38x38 circular play button.
-    let btn_center = Pos2::new(card_rect.center().x, title_y + 58.0);
+    let btn_center = Pos2::new(card_rect.center().x, title_y + 66.0);
     let btn_rect = Rect::from_center_size(btn_center, Vec2::splat(38.0));
     let btn_resp = ui.interact(
         btn_rect,
@@ -15041,7 +15265,7 @@ fn playlist_showcase_card(
             Pos2::new(c.x - 5.0_f32, c.y + 7.0_f32),
             Pos2::new(c.x + 8.0_f32, c.y),
         ],
-        Color32::from_rgb(12, 12, 12),
+        Color32::from_rgb(10, 10, 10),
         egui::Stroke::NONE,
     ));
     if btn_resp.clicked() {
@@ -15239,7 +15463,7 @@ fn playlist_detail_hero(
                     Pos2::new(c.x - 5.0_f32, c.y + 8.0_f32),
                     Pos2::new(c.x + 9.0_f32, c.y),
                 ],
-                Color32::from_rgb(12, 12, 12),
+                Color32::from_rgb(10, 10, 10),
                 egui::Stroke::NONE,
             ));
             if play_resp.clicked() {
@@ -15326,19 +15550,70 @@ fn playlist_detail_track_row(
     thumbnail: Option<&egui::TextureHandle>,
     is_current: bool,
     is_fav: bool,
-) -> PlaylistDetailRowAction {
+) -> (PlaylistDetailRowAction, Rect, bool, bool) {
     const ROW_H: f32 = 56.0;
     let mut action = PlaylistDetailRowAction::None;
     let full_width = ui.available_width();
     let (row_rect, row_resp) =
-        ui.allocate_exact_size(Vec2::new(full_width, ROW_H), Sense::click());
+        ui.allocate_exact_size(Vec2::new(full_width, ROW_H), Sense::click_and_drag());
     let hovered = row_resp.hovered() || ui.rect_contains_pointer(row_rect);
-    if is_current {
+    let dragging = row_resp.dragged();
+    if dragging {
         ui.painter().add(Shape::rect_filled(
             row_rect,
             egui::CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        ));
+        ui.painter().add(Shape::rect_stroke(
+            row_rect,
+            egui::CornerRadius::same(6),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+            egui::StrokeKind::Inside,
+        ));
+    } else if is_current {
+        let corner = egui::CornerRadius::same(8);
+        ui.painter().add(Shape::rect_filled(
+            row_rect,
+            corner,
+            Color32::from_rgba_unmultiplied(24, 34, 28, 165),
+        ));
+        ui.painter().add(Shape::rect_filled(
+            row_rect,
+            corner,
             Color32::from_rgba_unmultiplied(30, 215, 96, 18),
         ));
+        let mut mesh = egui::epaint::Mesh::default();
+        let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+            pos: Pos2::new(x, y),
+            uv: egui::epaint::WHITE_UV,
+            color,
+        };
+        let y0 = row_rect.top();
+        let y1 = row_rect.top() + row_rect.height() * 0.45;
+        let y2 = row_rect.bottom();
+        mesh.vertices.extend([
+            v(row_rect.left(), y0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+            v(row_rect.right(), y0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+            v(row_rect.left(), y1, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+            v(row_rect.right(), y1, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+            v(row_rect.left(), y2, Color32::from_rgba_unmultiplied(255, 255, 255, 8)),
+            v(row_rect.right(), y2, Color32::from_rgba_unmultiplied(255, 255, 255, 8)),
+        ]);
+        mesh.indices.extend([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4]);
+        ui.painter().with_clip_rect(row_rect).add(Shape::mesh(mesh));
+        ui.painter().add(Shape::rect_stroke(
+            row_rect,
+            corner,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(30, 215, 96, 75)),
+            egui::StrokeKind::Inside,
+        ));
+        ui.painter().line_segment(
+            [
+                Pos2::new(row_rect.left() + 6.0, row_rect.top() + 1.0),
+                Pos2::new(row_rect.right() - 6.0, row_rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+        );
     } else if hovered {
         ui.painter().add(Shape::rect_filled(
             row_rect,
@@ -15346,12 +15621,27 @@ fn playlist_detail_track_row(
             Color32::from_rgb(36, 36, 36),
         ));
     }
-    if hovered {
+    if dragging {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+    } else if hovered {
         ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
     }
 
+    if hovered || dragging {
+        let dot_color = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
+        let cx = row_rect.left() + 11.0;
+        let cy = row_rect.center().y;
+        for row_i in -1..=1 {
+            for col_i in 0..=1 {
+                let x = cx + (col_i as f32 - 0.5) * 4.0;
+                let y = cy + (row_i as f32) * 4.0;
+                ui.painter().circle_filled(Pos2::new(x, y), 1.4, dot_color);
+            }
+        }
+    }
+
     let art_rect = Rect::from_min_size(
-        Pos2::new(row_rect.left() + 12.0, row_rect.center().y - 20.0),
+        Pos2::new(row_rect.left() + 24.0, row_rect.center().y - 20.0),
         Vec2::splat(40.0),
     );
     draw_track_art(ui.painter(), art_rect, &track.title, thumbnail);
@@ -15445,10 +15735,10 @@ fn playlist_detail_track_row(
         // Right-click: raise the SHARED app track context menu for this
         // row (same menu as Home/Tracks). Must NOT also play.
         action = PlaylistDetailRowAction::ContextSelect;
-    } else if row_resp.clicked() {
+    } else if row_resp.clicked() && row_resp.drag_delta().length() < 4.0 {
         action = PlaylistDetailRowAction::Play;
     }
-    action
+    (action, row_rect, dragging, row_resp.drag_stopped())
 }
 
 fn source_row(

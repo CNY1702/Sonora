@@ -2380,12 +2380,12 @@ fn open_stream_url_chunked(
             let chunk_url = url_with_range(&url, offset, end);
             let want = (end - offset + 1) as usize;
             let mut chunk_ok = None;
-            for attempt in 0..3 {
+            for attempt in 0..5 {
                 if buffer_for_pump.is_aborted() {
                     break;
                 }
                 if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    std::thread::sleep(std::time::Duration::from_millis(150));
                 }
                 if let Ok(mut res) = agent.get(&chunk_url).call() {
                     let mut body = Vec::with_capacity(want);
@@ -2467,7 +2467,7 @@ fn call_get_with_403_backoff(
 /// Size of each `&range=`-chunked GET for googlevideo streams: plain
 /// open-ended GETs on YouTube's CDN are throttled to ~27 KB/s, whereas a
 /// bounded `&range=` query URL downloads at ~2.4 MB/s.
-const GOOGLEVIDEO_CHUNK: u64 = 1_048_576;
+const GOOGLEVIDEO_CHUNK: u64 = 512 * 1024;
 
 /// Append `range={start}-{end}` to a googlevideo URL as a query parameter
 /// (NOT the HTTP `Range:` header — YouTube's CDN honors the query form at
@@ -3272,18 +3272,26 @@ fn resolve_stream_url_ex(
 /// per-read timeout (a stalled connection errors out instead of hanging
 /// forever; a slow-but-flowing stream is unaffected).
 fn stream_agent(user_agent: &str) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .ip_family(ureq::config::IpFamily::Ipv4Only)
-        .user_agent(user_agent)
-        .timeout_per_read(Some(std::time::Duration::from_secs(15)))
-        .build()
-        .into()
+    static DEFAULT_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let build = |ua: &str| -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .user_agent(ua)
+            .timeout_per_read(Some(std::time::Duration::from_secs(15)))
+            .build()
+            .into()
+    };
+    if user_agent == DESKTOP_STREAM_UA {
+        DEFAULT_AGENT.get_or_init(|| build(DESKTOP_STREAM_UA)).clone()
+    } else {
+        build(user_agent)
+    }
 }
 
 /// Directory of the on-disk stream cache: `%TEMP%\rustify-stream-cache`.

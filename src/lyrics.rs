@@ -11,9 +11,18 @@ use lofty::probe::read_from_path;
 use lofty::tag::ItemKey;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LyricWord {
+    pub text: String,
+    pub start_secs: f32,
+    pub end_secs: f32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LyricLine {
     pub time: Duration,
     pub text: String,
+    #[serde(default)]
+    pub words: Option<Vec<LyricWord>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -325,22 +334,31 @@ fn pick_best_search_result(
     };
     let want_title = norm(wanted_title);
     let want_artist = norm(wanted_artist);
-    // 0 = exact artist+title, 1 = exact title only, 2 = everything else.
+    let qualifiers = ["alternate", "acoustic", "demo", "live", "remix", "version"];
+    let wanted_lower = wanted_title.to_lowercase();
+    let wanted_qual: Option<&str> = qualifiers
+        .iter()
+        .copied()
+        .find(|q| wanted_lower.contains(q));
+    // 0 = exact artist+title, 1 = exact title only, 2 = qualifier match, 3 = everything else.
     let match_tier = |item: &LrcLibSearchItem| -> u8 {
-        let title_ok = item
-            .trackName
-            .as_deref()
-            .map(|t| norm(t) == want_title)
-            .unwrap_or(false);
-        if !title_ok {
-            return 2;
-        }
+        let item_title = item.trackName.as_deref().unwrap_or("");
+        let title_ok = norm(item_title) == want_title;
         let artist_ok = item
             .artistName
             .as_deref()
             .map(|a| norm(a) == want_artist)
             .unwrap_or(false);
-        if artist_ok { 0 } else { 1 }
+        if title_ok {
+            return if artist_ok { 0 } else { 1 };
+        }
+        if let Some(q) = wanted_qual {
+            if item_title.to_lowercase().contains(q) {
+                return if artist_ok { 1 } else { 2 };
+            }
+            return 4;
+        }
+        3
     };
     let rank = |item: &LrcLibSearchItem| -> (u8, u64) {
         (match_tier(item), {
@@ -419,7 +437,11 @@ pub fn fetch_online(
     // the "Artist - Song" split embedded in the title (its song half with
     // the extracted artist, then song-only).
     let mut get_pairs: Vec<(String, String)> = Vec::new();
+    let raw_title = title.trim().to_owned();
     if !is_placeholder_artist(&cleaned_artist) {
+        if !raw_title.is_empty() && raw_title != cleaned_title {
+            get_pairs.push((raw_title, cleaned_artist.clone()));
+        }
         get_pairs.push((cleaned_title.clone(), cleaned_artist.clone()));
     }
     if let Some((embedded_artist, song)) = split_artist_song(&cleaned_title) {
@@ -726,7 +748,7 @@ fn parse_vtt(body: &str) -> Vec<LyricLine> {
         if line.starts_with("WEBVTT") || line.is_empty() {
             if let Some(cue) = current.take() {
                 if !cue.text.is_empty() {
-                    out.push(LyricLine { time: cue.start, text: cue.text });
+                    out.push(LyricLine { time: cue.start, text: cue.text, words: None });
                 }
             }
             continue;
@@ -783,7 +805,7 @@ fn parse_vtt(body: &str) -> Vec<LyricLine> {
     }
     if let Some(cue) = current.take() {
         if !cue.text.is_empty() {
-            out.push(LyricLine { time: cue.start, text: cue.text });
+            out.push(LyricLine { time: cue.start, text: cue.text, words: None });
         }
     }
     out
@@ -1008,19 +1030,89 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
             }
             rest = &rest[end + 1..];
         }
-        let text = rest.trim();
+        let (text, words) = parse_inline_word_tags(rest);
         if text.is_empty() {
             continue;
         }
         for time in times {
             lines.push(LyricLine {
                 time,
-                text: text.to_owned(),
+                text: text.clone(),
+                words: words.clone(),
             });
         }
     }
     lines.sort_by_key(|l| l.time);
     lines
+}
+
+/// Strip inline Enhanced LRC word tags (`<mm:ss.xx>` or `<mm:ss.xxx>`) from a
+/// lyric line. If any valid word tags are present, returns `(clean_text, Some(words))`;
+/// otherwise returns `(raw.trim().to_owned(), None)`.
+fn parse_inline_word_tags(raw: &str) -> (String, Option<Vec<LyricWord>>) {
+    let mut clean = String::with_capacity(raw.len());
+    let mut tagged_segments: Vec<(f32, String)> = Vec::new();
+    let mut rest = raw;
+    let mut current_ts: Option<f32> = None;
+
+    while let Some(open) = rest.find('<') {
+        let before = &rest[..open];
+        if let Some(ts) = current_ts {
+            if let Some(last) = tagged_segments.last_mut() {
+                last.1.push_str(before);
+            } else {
+                tagged_segments.push((ts, before.to_owned()));
+            }
+        }
+        clean.push_str(before);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let inner = &after_open[..close];
+            if let Some(dur) = parse_timestamp(inner) {
+                let secs = dur.as_secs_f32();
+                current_ts = Some(secs);
+                tagged_segments.push((secs, String::new()));
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        // Not a valid `<mm:ss.xx>` tag: keep `<` literally.
+        clean.push('<');
+        if let Some(last) = tagged_segments.last_mut() {
+            last.1.push('<');
+        }
+        rest = after_open;
+    }
+    clean.push_str(rest);
+    if let Some(last) = tagged_segments.last_mut() {
+        last.1.push_str(rest);
+    }
+
+    let clean_trimmed = clean.trim().to_owned();
+    if tagged_segments.is_empty() {
+        return (clean_trimmed, None);
+    }
+
+    let mut words = Vec::with_capacity(tagged_segments.len());
+    for i in 0..tagged_segments.len() {
+        let (start_secs, ref text) = tagged_segments[i];
+        let end_secs = tagged_segments
+            .get(i + 1)
+            .map(|(next_s, _)| *next_s)
+            .unwrap_or(start_secs + 0.45);
+        if !text.is_empty() {
+            words.push(LyricWord {
+                text: text.clone(),
+                start_secs,
+                end_secs: end_secs.max(start_secs + 0.05),
+            });
+        }
+    }
+    if words.is_empty() {
+        (clean_trimmed, None)
+    } else {
+        (clean_trimmed, Some(words))
+    }
 }
 
 /// Parse `mm:ss`, `mm:ss.xx`, or `mm:ss:xx` (some writers use colons).

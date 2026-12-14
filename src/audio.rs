@@ -17,7 +17,7 @@ use rodio::cpal::traits::{DeviceTrait, HostTrait};
 /// M4A audio — enough for symphonia's format probe (container header plus a
 /// first packet) to succeed, so playback starts on the very first network
 /// packets while the background pump keeps streaming the rest.
-pub const STREAM_INITIAL_BYTES: usize = 32 * 1024;
+pub const STREAM_INITIAL_BYTES: usize = 8 * 1024;
 
 /// How many bytes the format probe may consume before we conclude the
 /// stream is not progressively decodable (e.g. a non-streamable MP4 whose
@@ -1343,25 +1343,28 @@ impl AudioPlayer {
             _ => None,
         };
         if let Some(player) = live_player {
+            let was_playing = !player.is_paused() || self.transport == Transport::Playing;
             if let Err(err) = player.try_seek(target) {
                 if self.source == PlaybackSource::OnlineBytes {
-                    // Online streams: the progressive decoder usually
-                    // can't seek (it reads a growing shared buffer).
-                    // Rebuild a fresh cursor + decoder over the SAME
-                    // buffer and append it, preserving play/pause —
-                    // the online counterpart of play_file's restart
-                    // fallback for local tracks.
                     eprintln!("audio: online seek failed, restarting stream ({err})");
                     self.restart_online_stream(&player, target);
                 } else {
                     eprintln!("audio: seek failed, restarting track ({err})");
-                    // Safe fallback: restart from the beginning (local
-                    // files only).
                     if let Some(path) = self.current_path.clone() {
                         let duration = self.duration;
                         self.play_file(&path, duration);
+                        if let Some(p) = self.live_player() {
+                            let _ = p.try_seek(target);
+                            if was_playing {
+                                p.play();
+                            } else {
+                                p.pause();
+                            }
+                        }
                     }
                 }
+            } else if was_playing {
+                player.play();
             }
         } else {
             self.sim_position = target;
@@ -1380,8 +1383,9 @@ impl AudioPlayer {
         let total = buffer.final_len().map(|n| n as u64);
         let cursor = StreamCursor::new(buffer.clone(), total.unwrap_or(u64::MAX));
         let mut builder = Decoder::builder().with_data(cursor);
-        if let Some(t) = total {
-            builder = builder.with_byte_len(t);
+        match total {
+            Some(t) => builder = builder.with_byte_len(t),
+            None => builder = builder.with_seekable(false),
         }
         let Ok(decoder) = builder.build() else {
             eprintln!("audio: online restart-at-zero failed (decode error)");
@@ -1421,8 +1425,9 @@ impl AudioPlayer {
         let total = buffer.final_len().map(|n| n as u64);
         let cursor = StreamCursor::new(buffer.clone(), total.unwrap_or(u64::MAX));
         let mut builder = Decoder::builder().with_data(cursor);
-        if let Some(t) = total {
-            builder = builder.with_byte_len(t);
+        match total {
+            Some(t) => builder = builder.with_byte_len(t),
+            None => builder = builder.with_seekable(false),
         }
         let Ok(decoder) = builder.build() else {
             eprintln!("audio: online stream restart failed (decode error)");
@@ -1438,7 +1443,18 @@ impl AudioPlayer {
         player.stop();
         player.append(decoder);
         if !target.is_zero() {
-            let _ = player.try_seek(target);
+            if player.try_seek(target).is_err() {
+                let cursor2 = StreamCursor::new(buffer.clone(), total.unwrap_or(u64::MAX));
+                let mut b2 = Decoder::builder().with_data(cursor2);
+                match total {
+                    Some(t) => b2 = b2.with_byte_len(t),
+                    None => b2 = b2.with_seekable(false),
+                }
+                if let Ok(dec2) = b2.build() {
+                    player.stop();
+                    player.append(dec2.skip_duration(target));
+                }
+            }
         }
         if was_playing {
             player.play();
