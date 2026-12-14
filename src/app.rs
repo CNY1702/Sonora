@@ -563,6 +563,9 @@ pub struct PlayerApp {
     trending_tx: std::sync::mpsc::Sender<Vec<crate::youtube::OnlineTrack>>,
     /// True while the background trending fetch is running.
     trending_fetching: bool,
+    /// Monotonic stamp of the last trending fetch (drives the 30-minute
+    /// in-session refresh cadence).
+    trending_last_fetch: Option<std::time::Instant>,
     /// Search result cache keyed by normalized (lowercased, trimmed) query —
     /// repeats and back/forward navigation return instantly.
     /// Cached searches: all fetched pages plus the remaining continuation
@@ -838,6 +841,7 @@ impl Default for PlayerApp {
             trending_rx,
             trending_tx,
             trending_fetching: false,
+            trending_last_fetch: None,
             search_cache: std::collections::HashMap::new(),
             stream_prefetch: crate::youtube::PrefetchCache::new(),
             stream_buffering: false,
@@ -894,10 +898,18 @@ impl Default for PlayerApp {
             app.recommender.seed_from_playlist_names(&playlist_names);
             app.recommender.save();
         }
-        app.maybe_fetch_recommendations(false);
-        // Trending: hydrate the UI list from the persisted cache (the 6-hour
-        // TTL lives inside the engine) and fetch in the background when stale.
+        // Startup hydration: fill both shelves from recommendations_cache.json
+        // so Home shows cached tracks instantly (no empty flash). The fetch
+        // stamps stay None, so the first update() frames immediately launch a
+        // fresh background fetch for each shelf, bypassing any multi-hour
+        // disk TTL on launch; the cached tracks stay visible until the new
+        // results atomically replace them (and re-save the cache).
+        let hydrated = app.recommender.cached_results().to_vec();
+        if !hydrated.is_empty() {
+            app.recommendation_tracks = app.recommender.filter_candidates(hydrated);
+        }
         app.trending_tracks = app.recommender.trending_tracks().to_vec();
+        app.maybe_fetch_recommendations(false);
         app.maybe_fetch_trending();
         app
     }
@@ -5166,36 +5178,21 @@ impl PlayerApp {
     /// `poll_recommendations`, filtered via `filter_candidates`, and stored
     /// in both `recommender` (persisted) and `recommendation_tracks` (UI).
     fn maybe_fetch_recommendations(&mut self, rotate: bool) {
-        // One fetch attempt per session (Refresh re-arms it by clearing the
-        // stamp). Retry whenever results are missing, regardless of the
-        // persisted cache's age — a failed or empty fetch must not leave the
-        // shelf permanently blank.
-        if self.recommend_fetching || self.recommend_last_fetch.is_some() {
+        // One fetch at a time. The stamp drives the refresh cadence: never
+        // fetched this session = fetch immediately (startup auto-refresh;
+        // Refresh re-arms by clearing the stamp); otherwise refetch every
+        // 30 minutes while the app is open. Hydration from the persisted
+        // cache happens at startup (see PlayerApp::new), so the UI keeps
+        // showing cached tracks until the fresh fetch atomically replaces
+        // them in poll_recommendations.
+        if self.recommend_fetching {
             return;
         }
-        if !self.recommendation_tracks.is_empty()
-            && !self.recommender.cached_results().is_empty()
+        if !self
+            .recommend_last_fetch
+            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(30 * 60))
         {
-            self.recommend_last_fetch = Some(std::time::Instant::now());
             return;
-        }
-        // Persisted cache with results (e.g. fresh session start): show it
-        // immediately instead of re-hitting YouTube. If the cache filters
-        // down to nothing (stale entries, everything skipped/played), drop
-        // it and fall through to a real network fetch instead.
-        if self.recommendation_tracks.is_empty()
-            && !self.recommender.cached_results().is_empty()
-        {
-            let hydrated =
-                self.recommender
-                    .filter_candidates(self.recommender.cached_results().to_vec());
-            if !hydrated.is_empty() {
-                self.recommendation_tracks = hydrated;
-                self.recommend_last_fetch = Some(std::time::Instant::now());
-                return;
-            }
-            self.recommender.clear_cached_results();
-            self.recommender.save();
         }
         let queries = self.recommender.build_search_queries(rotate);
         if queries.is_empty() {
@@ -5281,14 +5278,23 @@ impl PlayerApp {
         self.maybe_fetch_recommendations(true);
     }
 
-    /// Spawn the background "Trending Now" fetch when the trending cache is
-    /// empty or older than 6 hours. Uses fixed chart-hit queries
-    /// ("Top Hits 2026", "Malaysia Top Pop Hits 2026") on the same
-    /// InnerTube/yt-dlp pipeline as the other search paths.
+    /// Spawn the background "Trending Now" fetch when never fetched this
+    /// session (startup auto-refresh, Refresh re-arms) or when the last
+    /// fetch is 30+ minutes old. Uses fixed chart-hit queries ("Top Hits
+    /// 2026", "Malaysia Top Pop Hits 2026") on the same InnerTube/yt-dlp
+    /// pipeline as the other search paths. The 6-hour disk TTL only governs
+    /// hydration; in-session refreshes bypass it so the shelf stays current.
     fn maybe_fetch_trending(&mut self) {
-        if self.trending_fetching || self.recommender.trending_fresh() {
+        if self.trending_fetching {
             return;
         }
+        if !self
+            .trending_last_fetch
+            .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(30 * 60))
+        {
+            return;
+        }
+        self.trending_last_fetch = Some(std::time::Instant::now());
         self.trending_fetching = true;
         let tx = self.trending_tx.clone();
         let cmd = self.ytdlp.clone().map(|(cmd, _)| cmd);

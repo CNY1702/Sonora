@@ -289,6 +289,9 @@ impl RecommendationEngine {
     }
 
     /// Seconds since trending was last written (u64::MAX when never).
+    /// The in-session refresh cadence lives in app.rs; this helper is kept
+    /// for tools/tests inspecting cache age.
+    #[allow(dead_code)]
     pub fn trending_age_secs(&self) -> u64 {
         if self.trending_updated_epoch == 0 {
             u64::MAX
@@ -298,6 +301,8 @@ impl RecommendationEngine {
     }
 
     /// True when the trending cache is populated and under 6 hours old.
+    /// Governs hydration only; in-session refreshes bypass it.
+    #[allow(dead_code)]
     pub fn trending_fresh(&self) -> bool {
         !self.trending_tracks.is_empty() && self.trending_age_secs() < 6 * 3600
     }
