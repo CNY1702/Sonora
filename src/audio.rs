@@ -739,6 +739,48 @@ impl AudioPlayer {
         }
     }
 
+    /// Replace the live Player with a fresh one on the SAME device mixer.
+    /// rodio's mixer wraps every appended source in a UniformSourceIterator
+    /// whose SampleRateConverter is bootstrapped from the source's reported
+    /// rate; a stale 22050 Hz radio queue that gets stop()ed while the next
+    /// 44100 Hz source is appended can leave the converter (and the queue's
+    /// rate peeking) locked to the old rate — the next song then plays at
+    /// half speed. A brand-new Player starts with a clean queue + converter
+    /// chain, so whatever is appended next is resampled from ITS OWN rate.
+    /// Must be called while the transport is being torn down anyway (before
+    /// any append); in-flight sample-rate/channel changes on the SAME source
+    /// are not affected.
+    fn recreate_player(&mut self) -> Option<std::sync::Arc<Player>> {
+        // Take the sink out of the backend so it can be moved into the new
+        // one (MixerDeviceSink is not Clone; the mixer it hands out stays
+        // valid for as long as the sink itself is alive).
+        let (old_player, sink) = match std::mem::replace(
+            &mut self.backend,
+            Backend::Simulated,
+        ) {
+            Backend::Live { player, _sink } => (player, _sink),
+            Backend::Simulated => {
+                // Never actually happens (we only call this from Live paths
+                // guarded by live_player()), but restore state just in case.
+                self.backend = Backend::Simulated;
+                return None;
+            }
+        };
+        let volume = old_player.volume();
+        let was_paused = old_player.is_paused();
+        let new_player = std::sync::Arc::new(Player::connect_new(sink.mixer()));
+        old_player.stop(); // silence the old queue's residual sounds
+        new_player.set_volume(volume);
+        if was_paused {
+            new_player.pause();
+        }
+        self.backend = Backend::Live {
+            player: new_player.clone(),
+            _sink: sink,
+        };
+        Some(new_player)
+    }
+
     /// Cloneable handle to the live rodio player for the minimized-playback
     /// monitor thread. `None` under the simulated backend. All rodio
     /// methods take `&self`, so the Arc can be polled from any thread.
@@ -854,8 +896,7 @@ impl AudioPlayer {
                     .unwrap_or("audio")
                     .to_ascii_lowercase(),
             ));
-            if let Some(player) = self.live_player() {
-                player.stop();
+            if let Some(player) = self.recreate_player() {
                 // Startup session restore: a rodio sink starts playing the
                 // moment append() is called. Pause AND mute BEFORE the
                 // append so the freshly-decoded audio never pops out loud;
@@ -935,7 +976,7 @@ impl AudioPlayer {
         duration: Duration,
     ) -> bool {
         match &self.backend {
-            Backend::Live { player, .. } => {
+            Backend::Live { .. } => {
                 let reported = source.total_duration().unwrap_or(Duration::ZERO);
                 // New stream: clear any previous track's premature-end flag.
                 self.stream_premature_end = false;
@@ -946,7 +987,9 @@ impl AudioPlayer {
                     source.channels().get(),
                     "m4a/webm (YouTube stream)".to_owned(),
                 ));
-                player.stop();
+                let Some(player) = self.recreate_player() else {
+                    return false;
+                };
                 // Startup session restore: pause AND mute BEFORE the append
                 // so the stream's first decoded samples stay silent until
                 // the seek lands and the volume is restored.
@@ -1010,14 +1053,16 @@ impl AudioPlayer {
         abort: StreamAbortHandle,
     ) -> bool {
         match &self.backend {
-            Backend::Live { player, .. } => {
+            Backend::Live { .. } => {
                 self.stream_premature_end = false;
                 self.active_format = Some((
                     source.sample_rate().get(),
                     source.channels().get(),
                     "live radio (ffmpeg PCM / aac stream)".to_owned(),
                 ));
-                player.stop();
+                let Some(player) = self.recreate_player() else {
+                    return false;
+                };
                 let shared = std::sync::Arc::new(std::sync::Mutex::new(source));
                 self.live_shared_source = Some(shared.clone());
                 player.append(SharedLiveSource(shared));

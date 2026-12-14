@@ -5458,6 +5458,10 @@ impl PlayerApp {
         self.player.stop();
         self.online_now_playing = None;
         self.current_track_id = None;
+        // Clear the queue's "active track" marker too: the green highlight
+        // on previously played playlist rows (and the Stats for Nerds
+        // "Next:" YouTube prefetch line) must not linger while radio is on.
+        self.active_track_key = None;
         self.stream_buffering = false;
         // Live-stream flag goes up BEFORE connecting so the seek bar swaps
         // for ● LIVE instantly; the lyrics panel is gated off by the same
@@ -11770,21 +11774,26 @@ impl PlayerApp {
             "n/a (local playback)".to_owned()
         };
         // Next-track prefetch status: fresh resolved URL in the shared
-        // prefetch registry, on-disk audio prewarm, or nothing.
-        let next_line = self
-            .next_queue_item_id()
-            .map(|next_id| {
-                if crate::youtube::has_cached_audio(&next_id) {
-                    format!("yt:{next_id} — audio prewarmed")
-                } else if self.stream_prefetch.peek_fresh(&next_id).is_some() {
-                    format!("yt:{next_id} — URL ready")
-                } else if self.audio_prewarming.contains(&next_id) {
-                    format!("yt:{next_id} — prewarming…")
-                } else {
-                    format!("yt:{next_id} — not prefetched")
-                }
-            })
-            .unwrap_or_else(|| "no next track".to_owned());
+        // prefetch registry, on-disk audio prewarm, or nothing. Suppressed
+        // during live radio: the queue is paused, not advancing, so the
+        // stale YouTube id from the last playlist session is noise.
+        let next_line = if self.player.is_live_stream {
+            "— (live radio)".to_owned()
+        } else {
+            self.next_queue_item_id()
+                .map(|next_id| {
+                    if crate::youtube::has_cached_audio(&next_id) {
+                        format!("yt:{next_id} — audio prewarmed")
+                    } else if self.stream_prefetch.peek_fresh(&next_id).is_some() {
+                        format!("yt:{next_id} — URL ready")
+                    } else if self.audio_prewarming.contains(&next_id) {
+                        format!("yt:{next_id} — prewarming…")
+                    } else {
+                        format!("yt:{next_id} — not prefetched")
+                    }
+                })
+                .unwrap_or_else(|| "no next track".to_owned())
+        };
         let device_line = self
             .player
             .selected_output_device()

@@ -1323,10 +1323,10 @@ fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
         content_type
     );
 
-    // Initial chunk: 8 KB is enough for symphonia to sync ADTS/MP3 frames
-    // (a full 32 KB took 3-4s at the measured ~9 KB/s radio bitrate — the
-    // direct cause of stations sticking on "buffering stream").
-    const PROBE_BYTES: usize = 8 * 1024;
+    // Initial chunk: 2 KB is enough for symphonia to sync the first
+    // ADTS/MP3 frame (8 KB took ~1s at the measured ~9 KB/s radio bitrate —
+    // the direct cause of stations sticking on "buffering stream").
+    const PROBE_BYTES: usize = 2 * 1024;
     let mut initial = Vec::with_capacity(PROBE_BYTES);
     let mut chunk = vec![0u8; 32 * 1024];
     while initial.len() < PROBE_BYTES {
@@ -1554,17 +1554,33 @@ fn finish_live_stream(
 
 struct AdtsAacSource {
     cursor: crate::audio::StreamCursor,
-    decoder: Box<dyn symphonia::core::codecs::Decoder>,
     sample_rate: u32,
     channels: u16,
     samples: Vec<f32>,
     idx: usize,
+    /// Windows Media Foundation AAC/HE-AAC decoder (preferred). `None`
+    /// means the symphonia fallback below is in charge.
+    #[cfg(windows)]
+    mft: Option<MftAacDecoder>,
+    /// Pure-Rust symphonia AAC decoder, created lazily on non-Windows or
+    /// when the Media Foundation path fails at init or mid-stream.
+    sym: Option<Box<dyn symphonia::core::codecs::Decoder>>,
+}
+
+/// One parsed ADTS frame: header fields plus the raw AAC payload.
+struct AdtsFrame {
+    sample_rate: u32,
+    channels: u16,
+    /// Frequency index from the ADTS header (for the AudioSpecificConfig).
+    freq_idx: u8,
+    /// MPEG-4 audio object type: 2 = AAC-LC.
+    profile_objecttype: u8,
+    chan_cfg: u8,
+    payload: Vec<u8>,
 }
 
 impl AdtsAacSource {
-    fn read_next_frame_parts(
-        cursor: &mut crate::audio::StreamCursor,
-    ) -> Result<(u32, u16, Vec<u8>), String> {
+    fn read_next_frame(cursor: &mut crate::audio::StreamCursor) -> Result<AdtsFrame, String> {
         use std::io::Read as _;
         const RATES: [u32; 13] = [
             96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
@@ -1600,8 +1616,9 @@ impl AdtsAacSource {
                 .read_exact(&mut crc)
                 .map_err(|e| format!("ADTS CRC EOF: {e}"))?;
         }
-        let rate_idx = ((hdr[2] >> 2) & 0x0F) as usize;
-        let sample_rate = *RATES.get(rate_idx).unwrap_or(&44100);
+        let freq_idx = (hdr[2] >> 2) & 0x0F;
+        let sample_rate = *RATES.get(freq_idx as usize).unwrap_or(&44100);
+        let profile_objecttype = (hdr[2] >> 6) + 1;
         let chan_cfg = ((hdr[2] & 0x01) << 2) | (hdr[3] >> 6);
         let channels = if chan_cfg == 1 { 1 } else { 2 };
         let frame_len = (((hdr[3] & 0x03) as usize) << 11)
@@ -1614,14 +1631,66 @@ impl AdtsAacSource {
         cursor
             .read_exact(&mut payload)
             .map_err(|e| format!("ADTS payload EOF: {e}"))?;
-        Ok((sample_rate, channels, payload))
+        Ok(AdtsFrame {
+            sample_rate,
+            channels,
+            freq_idx,
+            profile_objecttype,
+            chan_cfg,
+            payload,
+        })
     }
 
     fn new(mut cursor: crate::audio::StreamCursor) -> Result<Self, String> {
+        let first = Self::read_next_frame(&mut cursor)?;
+        let mut src = Self {
+            cursor,
+            sample_rate: first.sample_rate,
+            channels: first.channels,
+            samples: Vec::new(),
+            idx: 0,
+            #[cfg(windows)]
+            mft: None,
+            sym: None,
+        };
+        // Windows first: the built-in CMSAACDecMFT handles HE-AAC + SBR
+        // (output at 44100 Hz) which symphonia cannot; fall back to
+        // symphonia on any init or decode failure.
+        #[cfg(windows)]
+        {
+            match MftAacDecoder::new(&first) {
+                Ok(mut mft) => match mft.decode(&first.payload) {
+                    Ok(decoded) => {
+                        src.sample_rate = mft.sample_rate;
+                        src.channels = mft.channels;
+                        src.samples = decoded;
+                        src.mft = Some(mft);
+                        return Ok(src);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[radio] CMSAACDecMFT fallback reason: {err:?} (first-frame decode failed); using symphonia"
+                        );
+                        drop(mft);
+                    }
+                },
+                Err(err) => {
+                    eprintln!(
+                        "[radio] CMSAACDecMFT fallback reason: {err:?} (init failed); using symphonia"
+                    );
+                }
+            }
+        }
+        src.decode_payload(&first.payload)?;
+        Ok(src)
+    }
+
+    fn make_sym_decoder(
+        &self,
+    ) -> Result<Box<dyn symphonia::core::codecs::Decoder>, String> {
         use symphonia::core::audio::Channels;
         use symphonia::core::codecs::{CODEC_TYPE_AAC, CodecParameters, DecoderOptions};
-        let (sample_rate, channels, first_payload) = Self::read_next_frame_parts(&mut cursor)?;
-        let ch_mask = if channels == 1 {
+        let ch_mask = if self.channels == 1 {
             Channels::FRONT_CENTRE
         } else {
             Channels::FRONT_LEFT | Channels::FRONT_RIGHT
@@ -1629,29 +1698,40 @@ impl AdtsAacSource {
         let mut params = CodecParameters::new();
         params
             .for_codec(CODEC_TYPE_AAC)
-            .with_sample_rate(sample_rate)
+            .with_sample_rate(self.sample_rate)
             .with_channels(ch_mask);
-        let decoder = symphonia::default::get_codecs()
+        symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
-            .map_err(|e| format!("symphonia AAC init: {e}"))?;
-        let mut src = Self {
-            cursor,
-            decoder,
-            sample_rate,
-            channels,
-            samples: Vec::new(),
-            idx: 0,
-        };
-        src.decode_payload(&first_payload)?;
-        Ok(src)
+            .map_err(|e| format!("symphonia AAC init: {e}"))
     }
 
     fn decode_payload(&mut self, payload: &[u8]) -> Result<(), String> {
+        // Media Foundation path; a mid-stream decode failure permanently
+        // switches to the symphonia decoder for the rest of the stream.
+        #[cfg(windows)]
+        if let Some(mft) = &mut self.mft {
+            match mft.decode(payload) {
+                Ok(decoded) => {
+                    self.samples = decoded;
+                    self.idx = 0;
+                    return Ok(());
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[radio] CMSAACDecMFT fallback reason: {err:?} (mid-stream decode failed); switching to symphonia"
+                    );
+                    self.mft = None;
+                }
+            }
+        }
+        if self.sym.is_none() {
+            self.sym = Some(self.make_sym_decoder()?);
+        }
+        let sym = self.sym.as_mut().unwrap();
         use symphonia::core::audio::SampleBuffer;
         use symphonia::core::formats::Packet;
         let pkt = Packet::new_from_slice(0, 0, 0, payload);
-        let decoded = self
-            .decoder
+        let decoded = sym
             .decode(&pkt)
             .map_err(|e| format!("symphonia AAC decode: {e}"))?;
         let spec = *decoded.spec();
@@ -1664,12 +1744,420 @@ impl AdtsAacSource {
     }
 }
 
+impl Drop for AdtsAacSource {
+    fn drop(&mut self) {
+        // Dropping the MFT wrapper releases the IMFTransform and balances
+        // the CoInitializeEx call made on the decode thread.
+        #[cfg(windows)]
+        {
+            self.mft = None;
+        }
+    }
+}
+
+/// Windows-only AAC/HE-AAC decoder built on the OS CMSAACDecMFT transform:
+/// raw AAC payload type (MF_MT_AAC_PAYLOAD_TYPE = 0) so multi-block HE-AAC
+/// + SBR frames decode natively at 44100 Hz.
+#[cfg(windows)]
+struct MftAacDecoder {
+    mft: windows::Win32::Media::MediaFoundation::IMFTransform,
+    sample_rate: u32,
+    channels: u16,
+    out_bytes_per_sample: u32,
+    out_is_float: bool,
+    /// Caller-allocated output sample + buffer. CMSAACDecMFT does NOT set
+    /// MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, so ProcessOutput requires
+    /// pSample to point at a pre-allocated IMFSample of at least
+    /// GetOutputStreamInfo().cbSize bytes — passing None fails with
+    /// E_INVALIDARG (0x80070057).
+    out_sample: windows::Win32::Media::MediaFoundation::IMFSample,
+    out_buf: windows::Win32::Media::MediaFoundation::IMFMediaBuffer,
+    /// True when this thread's CoInitializeEx succeeded (S_OK/S_FALSE) and
+    /// must be balanced with CoUninitialize.
+    owns_com: bool,
+}
+
+#[cfg(windows)]
+impl MftAacDecoder {
+    fn new(frame: &AdtsFrame) -> Result<Self, String> {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+            MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MFCreateMediaType,
+            MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFAudioFormat_AAC,
+            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+            IMFTransform,
+        };
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoInitializeEx};
+
+        // AudioSpecificConfig: 5-bit object type + 4-bit freq index +
+        // 4-bit channel config, packed into 2 bytes.
+        let asc: [u8; 2] = [
+            ((frame.profile_objecttype << 3) | (frame.freq_idx >> 1)) as u8,
+            (((frame.freq_idx & 0x01) << 7) | (frame.chan_cfg << 3)) as u8,
+        ];
+        // CMSAACDecMFT expects MF_MT_USER_DATA to be a full HEAACWAVEINFO:
+        // a 12-byte WAVEFORMATEX-style header (wFormatTag/payload type 0,
+        // profile level 0xFE = unspecified, struct type 0, reserved) with
+        // the 2-byte AudioSpecificConfig appended — 14 bytes total. A bare
+        // 2-byte ASC makes the MFT reject the input type on some streams.
+        let mut user_data = vec![0u8; 14];
+        user_data[2] = 0xFE; // wAudioProfileLevelIndication = unspecified
+        user_data[12] = asc[0];
+        user_data[13] = asc[1];
+
+        // MTA: the AAC MFT is free-threaded; S_OK/S_FALSE means we must
+        // balance with CoUninitialize, a changed-mode failure means COM
+        // was already up on this thread (leave it alone).
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let owns_com = hr.is_ok() || hr == windows::core::HRESULT(1);
+
+        let init = || -> Result<Self, String> {
+            let clsid = windows::core::GUID::from_u128(0x32D186A7_218F_4C75_8876_DD77273A8999);
+            let mft: IMFTransform = unsafe {
+                windows::Win32::System::Com::CoCreateInstance::<_, IMFTransform>(
+                    &clsid,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+            }
+            .map_err(|e| format!("CoCreateInstance(CMSAACDecMFT): {e}"))?;
+
+            // Input type: raw AAC payload with the ASC in MF_MT_USER_DATA.
+            let in_type = unsafe { MFCreateMediaType() }
+                .map_err(|e| format!("MFCreateMediaType: {e}"))?;
+            unsafe {
+                in_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                    .map_err(|e| format!("SetGUID(MAJOR_TYPE): {e}"))?;
+                in_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)
+                    .map_err(|e| format!("SetGUID(SUBTYPE): {e}"))?;
+                in_type
+                    .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
+                    .map_err(|e| format!("SetUINT32(PAYLOAD_TYPE): {e}"))?;
+                in_type
+                    .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, frame.sample_rate)
+                    .map_err(|e| format!("SetUINT32(SAMPLES_PER_SECOND): {e}"))?;
+                in_type
+                    .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, frame.channels as u32)
+                    .map_err(|e| format!("SetUINT32(NUM_CHANNELS): {e}"))?;
+                in_type
+                    .SetBlob(&MF_MT_USER_DATA, &user_data)
+                    .map_err(|e| format!("SetBlob(USER_DATA): {e}"))?;
+                mft.SetInputType(0, &in_type, 0)
+                    .map_err(|e| format!("SetInputType: {e}"))?;
+            }
+
+            // Output type: scan ALL available output types (not just index
+            // 0 — the MFT exposes the 22050 Hz core rate first for HE-AAC)
+            // and pick float over PCM, preferring rates >= 44100 (SBR
+            // output) or the highest available rate.
+            let mut best: Option<(u32, bool, windows::Win32::Media::MediaFoundation::IMFMediaType)> =
+                None; // (sample_rate, is_float, type)
+            for idx in 0..16u32 {
+                let t = match unsafe { mft.GetOutputAvailableType(0, idx) } {
+                    Ok(t) => t,
+                    Err(_) => break,
+                };
+                let sub = unsafe { t.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
+                let is_float = sub == windows::Win32::Media::MediaFoundation::MFAudioFormat_Float;
+                let is_pcm = sub == windows::Win32::Media::MediaFoundation::MFAudioFormat_PCM;
+                if !is_float && !is_pcm {
+                    continue;
+                }
+                let rate = unsafe { t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
+                let better = match &best {
+                    None => true,
+                    Some((best_rate, best_float, _)) => {
+                        // Float beats PCM; among same format, >=44100 beats
+                        // below, then simply the higher rate.
+                        (*best_float, *best_rate >= 44100, *best_rate)
+                            < (is_float, rate >= 44100, rate)
+                    }
+                };
+                if better {
+                    best = Some((rate, is_float, t));
+                }
+            }
+            let (rate_hint, out_is_float, out_type) =
+                best.ok_or("no PCM/float output type on CMSAACDecMFT")?;
+            unsafe {
+                mft.SetOutputType(0, &out_type, 0)
+                    .map_err(|e| format!("SetOutputType: {e}"))?;
+            }
+
+            // Read back the ACTUAL negotiated output: HE-AAC with implicit
+            // SBR reports 44100 here even for a 22050 Hz core stream.
+            let cur = unsafe { mft.GetOutputCurrentType(0) }
+                .map_err(|e| format!("GetOutputCurrentType: {e}"))?;
+            let sample_rate = unsafe { cur.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }
+                .unwrap_or(rate_hint.max(frame.sample_rate));
+            let channels = unsafe { cur.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }
+                .unwrap_or(frame.channels as u32)
+                .max(1);
+            let out_bytes_per_sample = if out_is_float { 4 } else { 2 };
+            eprintln!(
+                "[radio] MFT init ok: input {} Hz -> output {} Hz, {} ch, {}",
+                frame.sample_rate,
+                sample_rate,
+                channels,
+                if out_is_float { "f32" } else { "s16" }
+            );
+
+            unsafe {
+                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                    .map_err(|e| format!("BEGIN_STREAMING: {e}"))?;
+                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                    .map_err(|e| format!("START_OF_STREAM: {e}"))?;
+            }
+
+            // Allocate the caller-side output sample up front (see the
+            // field docs): size comes from GetOutputStreamInfo, floored at
+            // 32 KB so an SBR rate switch never outgrows it.
+            let out_info = unsafe {
+                mft
+                    .GetOutputStreamInfo(0)
+                    .map_err(|e| format!("GetOutputStreamInfo: {e}"))?
+            };
+            let out_cap = out_info.cbSize.max(32 * 1024);
+            let out_buf = unsafe {
+                MFCreateMemoryBuffer(out_cap)
+                    .map_err(|e| format!("MFCreateMemoryBuffer(out): {e}"))?
+            };
+            let out_sample = unsafe {
+                MFCreateSample().map_err(|e| format!("MFCreateSample(out): {e}"))?
+            };
+            unsafe {
+                out_sample
+                    .AddBuffer(&out_buf)
+                    .map_err(|e| format!("out AddBuffer: {e}"))?;
+            }
+            eprintln!(
+                "[radio] MFT init/decode status: output sample allocated ({} bytes)",
+                out_cap
+            );
+
+            Ok(Self {
+                mft,
+                sample_rate,
+                channels: channels as u16,
+                out_bytes_per_sample,
+                out_is_float,
+                out_sample,
+                out_buf,
+                owns_com,
+            })
+        };
+        match init() {
+            Ok(dec) => Ok(dec),
+            Err(err) => {
+                eprintln!("[radio] MFT init/decode status: init failed — {err:?}");
+                if owns_com {
+                    unsafe { windows::Win32::System::Com::CoUninitialize() };
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Feed one raw AAC payload (ADTS header already stripped) and drain
+    /// all available output as interleaved f32 samples.
+    fn decode(&mut self, payload: &[u8]) -> Result<Vec<f32>, String> {
+        use windows::Win32::Media::MediaFoundation::{
+            MFCreateMemoryBuffer, MFCreateSample, MF_E_TRANSFORM_NEED_MORE_INPUT,
+            MF_E_TRANSFORM_STREAM_CHANGE, MFT_OUTPUT_DATA_BUFFER,
+        };
+        unsafe {
+            let sample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+            let buf = MFCreateMemoryBuffer(payload.len().max(1) as u32)
+                .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let _ = buf
+                .Lock(&mut ptr, None, None)
+                .map_err(|e| format!("buffer Lock: {e}"))?;
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+            let _ = buf.Unlock();
+            let _ = buf.SetCurrentLength(payload.len() as u32);
+            sample
+                .AddBuffer(&buf)
+                .map_err(|e| format!("AddBuffer: {e}"))?;
+            self.mft
+                .ProcessInput(0, &sample, 0)
+                .map_err(|e| format!("ProcessInput: {e}"))?;
+
+            let mut out_samples: Vec<f32> = Vec::new();
+            loop {
+                // Caller-allocated output sample (CMSAACDecMFT does not set
+                // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES): reset its length to 0
+                // so the MFT writes into it from the start each call.
+                let _ = self.out_buf.SetCurrentLength(0);
+                let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(Some(self.out_sample.clone())),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                match self.mft.ProcessOutput(0, &mut out, &mut status) {
+                    Ok(()) => {
+                        // Release the ManuallyDrop wrappers without dropping
+                        // the COM references we still own in self.
+                        let released_sample =
+                            std::mem::ManuallyDrop::take(&mut out[0].pSample);
+                        drop(released_sample);
+                        let _ = std::mem::ManuallyDrop::take(&mut out[0].pEvents);
+                        let len = self
+                            .out_buf
+                            .GetCurrentLength()
+                            .map_err(|e| format!("out GetCurrentLength: {e}"))?;
+                        if len > 0 {
+                            let mut optr: *mut u8 = std::ptr::null_mut();
+                            self.out_buf
+                                .Lock(&mut optr, None, None)
+                                .map_err(|e| format!("output Lock: {e}"))?;
+                            let bytes = std::slice::from_raw_parts(optr, len as usize);
+                            if self.out_is_float {
+                                for chunk in bytes.chunks_exact(4) {
+                                    out_samples.push(f32::from_le_bytes([
+                                        chunk[0], chunk[1], chunk[2], chunk[3],
+                                    ]));
+                                }
+                            } else {
+                                for chunk in bytes.chunks_exact(2) {
+                                    let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+                                    out_samples.push(v as f32 / 32768.0);
+                                }
+                            }
+                            let _ = self.out_buf.Unlock();
+                        }
+                        continue;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        // HE-AAC SBR detected mid-stream: the output rate
+                        // doubles (22050 -> 44100). Re-negotiate the output
+                        // type and refresh our reported rate/channels so the
+                        // rodio Source keeps resampling correctly.
+                        self.renegotiate_output()?;
+                        continue;
+                    }
+                    Err(e) => {
+                        let msg = format!("ProcessOutput: {e}");
+                        eprintln!("[radio] MFT init/decode status: {msg}");
+                        return Err(msg);
+                    }
+                }
+            }
+            Ok(out_samples)
+        }
+    }
+
+    /// Re-negotiate the output type after `MF_E_TRANSFORM_STREAM_CHANGE`
+    /// (HE-AAC SBR rate switch) and update the reported rate/channels so
+    /// rodio keeps resampling correctly.
+    fn renegotiate_output(&mut self) -> Result<(), String> {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_SUBTYPE,
+            MFAudioFormat_Float, MFAudioFormat_PCM,
+        };
+        unsafe {
+            let mut best: Option<(u32, bool, windows::Win32::Media::MediaFoundation::IMFMediaType)> =
+                None;
+            for idx in 0..16u32 {
+                let t = match self.mft.GetOutputAvailableType(0, idx) {
+                    Ok(t) => t,
+                    Err(_) => break,
+                };
+                let sub = t.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+                let is_float = sub == MFAudioFormat_Float;
+                let is_pcm = sub == MFAudioFormat_PCM;
+                if !is_float && !is_pcm {
+                    continue;
+                }
+                let rate = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0);
+                let better = match &best {
+                    None => true,
+                    Some((best_rate, best_float, _)) => {
+                        (*best_float, *best_rate >= 44100, *best_rate)
+                            < (is_float, rate >= 44100, rate)
+                    }
+                };
+                if better {
+                    best = Some((rate, is_float, t));
+                }
+            }
+            let (rate, is_float, out_type) =
+                best.ok_or("STREAM_CHANGE: no PCM/float output type available")?;
+            self.mft
+                .SetOutputType(0, &out_type, 0)
+                .map_err(|e| format!("STREAM_CHANGE SetOutputType: {e}"))?;
+            let cur = self
+                .mft
+                .GetOutputCurrentType(0)
+                .map_err(|e| format!("STREAM_CHANGE GetOutputCurrentType: {e}"))?;
+            let actual_rate = cur
+                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                .unwrap_or(rate);
+            let channels = cur
+                .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                .unwrap_or(self.channels as u32)
+                .max(1);
+            eprintln!(
+                "[radio] MFT init/decode status: STREAM_CHANGE renegotiated output {} Hz, {} ch (was {} Hz)",
+                actual_rate, channels, self.sample_rate
+            );
+            self.sample_rate = actual_rate;
+            self.channels = channels as u16;
+            self.out_is_float = is_float;
+            self.out_bytes_per_sample = if is_float { 4 } else { 2 };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MftAacDecoder {
+    fn drop(&mut self) {
+        // Dropping the struct releases the IMFTransform COM reference.
+        if self.owns_com {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+// SAFETY: the decoder is created, used, and dropped entirely on the audio
+// decode thread; the IMFTransform interface pointer never crosses threads
+// even though the windows crate's blanket Send impl is conservative.
+#[cfg(windows)]
+unsafe impl Send for MftAacDecoder {}
+
 impl Iterator for AdtsAacSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         while self.idx >= self.samples.len() {
-            let (_sr, _ch, payload) = Self::read_next_frame_parts(&mut self.cursor).ok()?;
-            if self.decode_payload(&payload).is_err() {
+            let frame = Self::read_next_frame(&mut self.cursor).ok()?;
+            if frame.sample_rate != self.sample_rate || frame.channels != self.channels {
+                // Config change mid-stream: symphonia's decoder was built on
+                // the first frame's parameters, so it must be rebuilt. (The
+                // MFT path reconfigures itself and is left alone.)
+                if self.sym.is_some() {
+                    #[cfg(windows)]
+                    if self.mft.is_some() {
+                        // MFT still active: it handles reconfig internally.
+                    } else {
+                        self.sample_rate = frame.sample_rate;
+                        self.channels = frame.channels;
+                        self.sym = None;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.sample_rate = frame.sample_rate;
+                        self.channels = frame.channels;
+                        self.sym = None;
+                    }
+                }
+            }
+            if self.decode_payload(&frame.payload).is_err() {
                 continue;
             }
         }

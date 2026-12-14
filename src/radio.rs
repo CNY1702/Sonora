@@ -81,6 +81,11 @@ impl MalaysiaRadioManager {
     /// repeats between songs), and the outgoing current track moves into
     /// `previous_tracks` with the current local time.
     pub fn push_now_playing(&mut self, station_name: &str, raw_stream_title: &str) {
+        // Ad-break injection tokens ("...adContext=...") are not songs:
+        // never let them into the bottom bar or Previously Played.
+        if raw_stream_title.to_lowercase().contains("adcontext") {
+            return;
+        }
         let Some((artist, title)) = parse_stream_title(raw_stream_title) else {
             return;
         };
