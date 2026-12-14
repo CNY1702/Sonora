@@ -63,6 +63,7 @@ pub struct StreamBuffer {
     /// during this window and errors once they exceed `STREAM_PROBE_LIMIT`,
     /// so a non-streamable MP4 fails the open instead of hanging forever.
     initial_probe_mode: AtomicBool,
+    probe_limit: std::sync::atomic::AtomicU64,
 }
 
 impl StreamBuffer {
@@ -72,7 +73,12 @@ impl StreamBuffer {
             data_available: Condvar::new(),
             aborted: Mutex::new(false),
             initial_probe_mode: AtomicBool::new(true),
+            probe_limit: std::sync::atomic::AtomicU64::new(STREAM_PROBE_LIMIT),
         }
+    }
+
+    pub fn set_probe_limit(&self, bytes: u64) {
+        self.probe_limit.store(bytes, Ordering::SeqCst);
     }
 
     /// Called once `Decoder::new` succeeded: the format is decodable, so
@@ -290,7 +296,7 @@ impl Read for StreamCursor {
         // and callers fall back immediately.
         if self.buffer.is_probing() {
             self.probe_consumed += chunk.len() as u64;
-            if self.probe_consumed > crate::audio::STREAM_PROBE_LIMIT {
+            if self.probe_consumed > self.buffer.probe_limit.load(Ordering::SeqCst) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "stream not progressively decodable (probe exceeded limit)",
@@ -427,6 +433,12 @@ pub struct AudioPlayer {
     /// Reported audio format of the active track (sample rate Hz,
     /// channel count, container/codec label) for the stats overlay.
     pub active_format: Option<(u32, u16, String)>,
+    /// Shared live-radio PCM receiver `(rx, sample_rate, channels)` so
+    /// switching audio output devices can re-attach the live stream to the
+    /// new sink without re-connecting HTTP or re-buffering.
+    pub live_shared_source: Option<
+        std::sync::Arc<std::sync::Mutex<Box<dyn rodio::Source<Item = f32> + Send>>>,
+    >,
     /// Set by `tick()` when the online stream's sink emptied far short of
     /// the expected duration (mid-stream decode/read error). Consumed by
     /// the app to surface an error instead of silently auto-skipping.
@@ -497,6 +509,7 @@ impl AudioPlayer {
             streaming: false,
             stream_abort: None,
             active_format: None,
+            live_shared_source: None,
             stream_premature_end: false,
             last_tick: None,
             selected_output: None,
@@ -612,15 +625,43 @@ impl AudioPlayer {
             }
         };
         // Snapshot playback state before tearing down the old stream.
-        let was_playing = self.transport == Transport::Playing;
+        let was_playing = self
+            .live_player()
+            .map(|p| !p.is_paused())
+            .unwrap_or(self.transport == Transport::Playing);
         let pos = self.position();
         let duration = self.duration;
         // Online streams hold a decoder wired to the old mixer: switching
         // devices means re-decoding from scratch is impossible, so abort
         // the stream pump and let the caller re-resolve the track.
         let was_streaming = self.source == PlaybackSource::OnlineBytes;
-        self.abort_current_stream();
+        let live_shared = if self.is_live_stream {
+            self.live_shared_source.clone()
+        } else {
+            None
+        };
+        if live_shared.is_none() {
+            self.abort_current_stream();
+        }
         let new_player = std::sync::Arc::new(Player::connect_new(new_sink.mixer()));
+        if let Some(shared) = live_shared {
+            new_player.set_volume(self.effective_volume());
+            new_player.append(SharedLiveSource(shared));
+            if was_playing {
+                new_player.play();
+                self.transport = Transport::Playing;
+            } else {
+                new_player.pause();
+                self.transport = Transport::Paused;
+            }
+            self.is_live_stream = true;
+            self.backend = Backend::Live {
+                player: new_player,
+                _sink: new_sink,
+            };
+            self.selected_output = device_name;
+            return fell_back_to_default;
+        }
         self.backend = Backend::Live {
             player: new_player,
             _sink: new_sink,
@@ -977,7 +1018,9 @@ impl AudioPlayer {
                     "live radio (ffmpeg PCM / aac stream)".to_owned(),
                 ));
                 player.stop();
-                player.append(source);
+                let shared = std::sync::Arc::new(std::sync::Mutex::new(source));
+                self.live_shared_source = Some(shared.clone());
+                player.append(SharedLiveSource(shared));
                 player.set_volume(self.effective_volume());
                 player.play();
                 self.transport = Transport::Playing;
@@ -1180,6 +1223,7 @@ impl AudioPlayer {
         self.streaming = false;
         self.has_started_playback = false;
         self.is_live_stream = false;
+        self.live_shared_source = None;
         self.abort_current_stream();
     }
 
@@ -1226,7 +1270,10 @@ impl AudioPlayer {
         // try_seek(ZERO) alone can leave decoders empty/at-EOF; a fresh
         // append of the same source always plays from the top.
         if target <= Duration::from_millis(250) {
-            let was_playing = self.transport == Transport::Playing;
+            let was_playing = self
+            .live_player()
+            .map(|p| !p.is_paused())
+            .unwrap_or(self.transport == Transport::Playing);
             if self.source == PlaybackSource::OnlineBytes {
                 self.restart_online_stream_at_zero(was_playing);
             } else if let Some(path) = self.current_path.clone() {
@@ -1338,7 +1385,10 @@ impl AudioPlayer {
         };
         // The old decode chain is ended by player.stop(); abort its reads
         // so a network-stalled cursor cannot keep that thread alive.
-        let was_playing = self.transport == Transport::Playing;
+        let was_playing = self
+            .live_player()
+            .map(|p| !p.is_paused())
+            .unwrap_or(self.transport == Transport::Playing);
         self.stream_abort = Some(StreamAbortHandle::new(buffer.clone()));
         player.stop();
         player.append(decoder);
@@ -1703,5 +1753,40 @@ mod tests {
             total_read += n as u64;
         }
         assert_eq!(total_read, data.len() as u64);
+    }
+}
+
+/// Shared rodio Source wrapper for live-radio so switching audio output
+/// devices can re-attach the active decoder to the new sink without
+/// re-connecting HTTP or re-buffering.
+pub struct SharedLiveSource(
+    pub std::sync::Arc<std::sync::Mutex<Box<dyn rodio::Source<Item = f32> + Send>>>,
+);
+
+impl Iterator for SharedLiveSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        self.0.lock().ok()?.next()
+    }
+}
+
+impl rodio::Source for SharedLiveSource {
+    fn current_span_len(&self) -> Option<usize> {
+        self.0.lock().ok()?.current_span_len()
+    }
+    fn channels(&self) -> std::num::NonZero<u16> {
+        self.0
+            .lock()
+            .map(|g| g.channels())
+            .unwrap_or_else(|_| std::num::NonZero::new(2).unwrap())
+    }
+    fn sample_rate(&self) -> std::num::NonZero<u32> {
+        self.0
+            .lock()
+            .map(|g| g.sample_rate())
+            .unwrap_or_else(|_| std::num::NonZero::new(44100).unwrap())
+    }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        self.0.lock().ok()?.total_duration()
     }
 }

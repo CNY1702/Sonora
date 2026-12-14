@@ -600,6 +600,7 @@ pub struct PlayerApp {
     /// playing). Consumed once startup completes — tuning requires the
     /// full app (egui ctx, channels) to be live.
     radio_restore: Option<(String, bool)>,
+    radio_should_play: bool,
     /// Search result cache keyed by normalized (lowercased, trimmed) query —
     /// repeats and back/forward navigation return instantly.
     /// Cached searches: all fetched pages plus the remaining continuation
@@ -891,6 +892,7 @@ impl Default for PlayerApp {
             radio_language_filter: "All".to_owned(),
             radio_search_text: String::new(),
             radio_restore: None,
+            radio_should_play: false,
             search_cache: std::collections::HashMap::new(),
             stream_prefetch: crate::youtube::PrefetchCache::new(),
             stream_buffering: false,
@@ -960,32 +962,6 @@ impl Default for PlayerApp {
         app.trending_tracks = app.recommender.trending_tracks().to_vec();
         app.maybe_fetch_recommendations(false);
         app.maybe_fetch_trending();
-        // Radio session restore: if the app closed on the Radio page (or
-        // with a tuned station), return there and rejoin the broadcast.
-        // Was-playing stations re-tune automatically; paused ones show the
-        // station as active so the "⏸ PAUSED · Rejoin Live" pill appears.
-        if let Some((station_id, was_playing)) = app.radio_restore.take() {
-            if let Some(station) = app
-                .radio_manager
-                .stations
-                .iter()
-                .find(|s| s.id == station_id)
-                .cloned()
-            {
-                app.page = Page::Radio;
-                // Set the active station IMMEDIATELY so the bottom bar and
-                // hero card show it ("988 / Live Broadcast") from frame one
-                // — never the "No track playing" placeholder.
-                app.radio_active_station = Some(station.clone());
-                if was_playing {
-                    app.play_radio_station(station);
-                } else {
-                    // Paused state: live-mode UI (Rejoin pill) without
-                    // connecting a stream yet.
-                    app.player.is_live_stream = true;
-                }
-            }
-        }
         app
     }
 }
@@ -994,7 +970,9 @@ impl PlayerApp {
     pub fn new() -> Self {
         let mut app = Self::default();
         app.restore_state();
-        app.restore_playback_state();
+        if app.radio_restore.is_none() {
+            app.restore_playback_state();
+        }
         app
     }
 
@@ -1254,8 +1232,7 @@ impl PlayerApp {
             // Radio session memory: the tuned station (even while merely
             // selected/paused) and whether audio was actually playing.
             last_radio_station_id: self.radio_active_station.as_ref().map(|s| s.id.clone()),
-            last_radio_playing: self.radio_active_station.is_some()
-                && self.player.transport == Transport::Playing,
+            last_radio_playing: self.radio_should_play,
             lyrics,
         }
     }
@@ -3721,6 +3698,7 @@ impl PlayerApp {
                 // Persist immediately: a pause is a radio-session state
                 // change (Rejoin pill on the next launch).
                 if self.player.is_live_stream {
+                    self.radio_should_play = false;
                     self.save_state();
                 }
             }
@@ -3737,6 +3715,10 @@ impl PlayerApp {
                 self.player.play();
             }
             Transport::Stopped => {
+                if let Some(station) = self.radio_active_station.clone() {
+                    self.play_radio_station(station);
+                    return;
+                }
                 // A parked restored-session stream (metadata + position
                 // preset, no decoder) plays through the parked-restart
                 // hook: the transport-guarded play() below would no-op.
@@ -5482,6 +5464,7 @@ impl PlayerApp {
         // flag (its saved on/off state is untouched, so it returns on
         // normal tracks).
         self.player.is_live_stream = true;
+        self.radio_should_play = true;
         self.radio_active_station = Some(station.clone());
         self.radio_connecting = true;
         // Persist immediately: a tune-in is a radio-session state change.
@@ -6839,6 +6822,25 @@ impl eframe::App for PlayerApp {
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());
         }
+        // Radio session restore on the first update() frame (after the
+        // audio output stream is initialized).
+        if let Some((station_id, was_playing)) = self.radio_restore.take() {
+            if let Some(station) = self
+                .radio_manager
+                .stations
+                .iter()
+                .find(|s| s.id == station_id)
+                .cloned()
+            {
+                self.page = Page::Radio;
+                self.radio_active_station = Some(station.clone());
+                if was_playing {
+                    self.play_radio_station(station);
+                } else {
+                    self.player.is_live_stream = true;
+                }
+            }
+        }
         // Startup visibility gate: the window is spawned HIDDEN (main.rs).
         // Reveal only after 4 frames — the Maximized(true) resize and the
         // initial dark-frame swap have both completed by then — so Windows
@@ -7162,9 +7164,12 @@ impl eframe::App for PlayerApp {
                     None => "Output: System Default".to_owned(),
                 };
                 // Snapshot what's playing BEFORE the switch: an online
-                // stream can't survive a sink rebuild, so it must be
-                // re-dispatched right after with its exact position.
+                // stream or live radio can't survive a sink rebuild, so it
+                // must be re-dispatched right after.
                 let now_playing_online = self.online_now_playing.clone();
+                let active_radio = self.radio_active_station.clone();
+                let radio_was_playing =
+                    self.player.is_live_stream && self.player.transport == Transport::Playing;
                 let fell_back = self.player.set_output_device(choice);
                 // Persist the new device choice immediately so it survives
                 // restarts (state.json round-trips it via build_state).
@@ -7181,7 +7186,13 @@ impl eframe::App for PlayerApp {
                         std::time::Instant::now(),
                     ));
                 }
-                if let Some((pos, resume)) = self.player.take_online_resume() {
+                if let Some(station) = active_radio {
+                    if !self.player.is_live_stream && radio_was_playing {
+                        self.play_radio_station(station);
+                    } else {
+                        self.player.is_live_stream = true;
+                    }
+                } else if let Some((pos, resume)) = self.player.take_online_resume() {
                     if let Some(track) = now_playing_online {
                         // Seamless device switch: re-resolve the stream and
                         // seek straight back to the interruption point once
@@ -7674,9 +7685,16 @@ impl PlayerApp {
                 .map(|pl| self.playlist_cover_tint_cached(&pl)),
             None => None,
         };
-        let ambient_tint = match (&detail_name, detail_tint) {
-            (Some(_), Some(tint)) => Some(tint),
-            _ => self.now_playing_accent(),
+        let ambient_tint = if self.page == Page::Radio {
+            self.radio_active_station
+                .as_ref()
+                .map(|s| Color32::from_rgb(s.accent_color[0], s.accent_color[1], s.accent_color[2]))
+                .or_else(|| self.now_playing_accent())
+        } else {
+            match (&detail_name, detail_tint) {
+                (Some(_), Some(tint)) => Some(tint),
+                _ => self.now_playing_accent(),
+            }
         };
         // ALWAYS frame-less: the page background (ambient gradient on
         // Playlist Detail, solid dark elsewhere) is painted edge-to-edge
@@ -9606,8 +9624,8 @@ ui.add_space(8.0);
                             artist_galley.clone(),
                             if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
                         );
-                        // Heart toggle: 32x32 hitbox vertically centered,
-                        // anchored at the panel's right edge (reserved above).
+                        // Heart toggle & "+" add-to-playlist: hidden during live radio.
+                        if !self.player.is_live_stream {
                         let heart_rect =
                             Rect::from_center_size(heart_center, Vec2::splat(32.0));
                         let heart_resp =
@@ -9685,6 +9703,7 @@ ui.add_space(8.0);
                             }
                         }
                         self.bar_add_button_rect = Some(add_rect);
+                        }
                     } else {
                         // Idle placeholder: muted 50x50 rounded square with a
                         // music note, mirroring the active-layout geometry.
@@ -9729,7 +9748,7 @@ ui.add_space(8.0);
                     // gaps. On the Radio page ONLY the central Play/Pause
                     // renders — shuffle/prev/next/repeat are meaningless
                     // for a broadcast (all 5 render on every other page).
-                    let radio_mode = self.page == Page::Radio || self.player.is_live_stream;
+                    let radio_mode = self.player.is_live_stream;
                     // Radio center geometry: a centered horizontal strip of
                     // exact width play_sz + 12 + pill_w, anchored to the
                     // bar's center — two non-overlapping rects, never
@@ -9757,7 +9776,7 @@ ui.add_space(8.0);
                         (Rect::NOTHING, Rect::NOTHING)
                     };
                     let icons: [(&str, f32); 5] = if radio_mode {
-                        [("", 0.0), ("", 0.0), ("", 0.0), ("", 0.0), ("", 0.0)]
+                        [("", 0.0), ("", 0.0), ("PLAY", 34.0), ("", 0.0), ("", 0.0)]
                     } else {
                         [
                             ("🔀", 18.0),

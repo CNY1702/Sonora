@@ -319,7 +319,7 @@ fn curated_stations() -> Vec<RadioStation> {
         station(
             "melody", "MELODY", "103.0 FM", "Chinese",
             "Mandopop & Cantopop Classics", [231, 111, 81],
-            "",
+            "https://stream.rcs.revma.com/2u1n6dtbv4uvv",
         ),
         station(
             "hitz", "HITZ", "92.9 FM", "English",
