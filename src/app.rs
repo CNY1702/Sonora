@@ -10153,12 +10153,15 @@ ui.add_space(8.0);
         } else {
             meta_duration
         };
+        // Lock-free telemetry snapshot: never blocks on the audio thread
+        // (rodio's position mutex is owned by the decode chain, which can
+        // be stalled on network bytes — polling it inline froze the UI).
+        let (telemetry_pos, _telemetry_dur, _telemetry_playing, _telemetry_buf) =
+            self.player.ui_telemetry();
         let pos_fraction = if total_duration.is_zero() {
             0.0
         } else {
-            (self.player.position().as_secs_f32()
-                / total_duration.as_secs_f32())
-            .clamp(0.0, 1.0)
+            (telemetry_pos.as_secs_f32() / total_duration.as_secs_f32()).clamp(0.0, 1.0)
         };
         let volume = self.player.volume;
         // Track total duration label: rendered from the drag preview during
@@ -12491,8 +12494,8 @@ impl PlayerApp {
             .as_ref()
             .map(|(rate, ch, label)| format!("{rate} Hz · {ch} ch · {label}"))
             .unwrap_or_else(|| "—".to_owned());
-        // Buffer / lookahead for online streams.
-        let buffered = self.player.stream_buffered_len();
+        // Buffer / lookahead for online streams (lock-free telemetry).
+        let buffered = self.player.ui_telemetry().3 as usize;
         let buffer_line = if self.player.streaming && buffered > 0 {
             match self.player.active_format.as_ref() {
                 _ => format!("{} KB buffered", buffered / 1024),
