@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -741,6 +742,114 @@ pub fn resolve_metadata(cmd: &CommandTemplate, video_id: &str) -> Result<(String
 /// title automatically). No `-x`/`--audio-format` transcoding — that needs
 /// ffmpeg; the native bestaudio (m4a/webm) is saved as-is and plays fine
 /// via symphonia.
+/// One entry of a batch playlist download: either a local file to copy, or
+/// an online (YouTube) track to fetch via yt-dlp.
+pub enum PlaylistDownloadItem {
+    /// Copy this file into the target folder (name: `Artist - Title.ext`).
+    Local {
+        path: std::path::PathBuf,
+        base_name: String,
+    },
+    /// yt-dlp download into the target folder.
+    Online { video_id: String, base_name: String },
+}
+
+/// Outcome of one playlist-download entry.
+pub enum PlaylistDownloadOutcome {
+    Done,
+    Skipped,
+    Failed(String),
+}
+
+/// Build the OS-safe `"Artist - Title"` base filename for a track: strips
+/// invalid Windows characters (`\ / : * ? " < > |`), avoids duplicating the
+/// artist when the title already starts with it, and falls back to the bare
+/// title when the artist is unknown/empty.
+pub fn playlist_track_base_name(artist: &str, title: &str) -> String {
+    let artist_known = !artist.trim().is_empty() && artist != "Unknown artist";
+    let title_starts_with_artist =
+        artist_known && title.to_lowercase().starts_with(&artist.to_lowercase());
+    if !artist_known || title_starts_with_artist {
+        sanitize_filename_part(title)
+    } else {
+        format!(
+            "{} - {}",
+            sanitize_filename_part(artist),
+            sanitize_filename_part(title)
+        )
+    }
+}
+
+/// Run the whole playlist download: `worker_count` concurrent worker threads
+/// pull job indices from a shared `AtomicUsize` cursor, sending each entry's
+/// outcome through `tx` as it completes. Returns when every job is done (or
+/// `cancel` flips). Channels keep the UI non-blocking; each message is
+/// `(job index, outcome)`.
+pub fn download_playlist_batch(
+    cmd: &CommandTemplate,
+    jobs: Vec<PlaylistDownloadItem>,
+    folder: std::path::PathBuf,
+    cancel: std::sync::Arc<AtomicBool>,
+    tx: std::sync::mpsc::Sender<(usize, PlaylistDownloadOutcome)>,
+) {
+    const WORKER_COUNT: usize = 3;
+    let cursor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let jobs = std::sync::Arc::new(jobs);
+    let folder = std::sync::Arc::new(folder);
+    let mut handles = Vec::new();
+    for _ in 0..WORKER_COUNT.min(jobs.len().max(1)) {
+        let cmd = cmd.clone();
+        let cursor = cursor.clone();
+        let jobs = jobs.clone();
+        let folder = folder.clone();
+        let cancel = cancel.clone();
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = jobs.get(index) else {
+                return; // queue drained
+            };
+            let outcome = match item {
+                PlaylistDownloadItem::Local { path, base_name } => {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("m4a");
+                    let dest = folder.join(format!("{base_name}.{ext}"));
+                    if dest.exists() {
+                        PlaylistDownloadOutcome::Skipped
+                    } else if std::fs::copy(path, &dest).is_ok() {
+                        PlaylistDownloadOutcome::Done
+                    } else {
+                        PlaylistDownloadOutcome::Failed(format!(
+                            "copy failed: {}",
+                            path.display()
+                        ))
+                    }
+                }
+                PlaylistDownloadItem::Online { video_id, base_name } => {
+                    let template = folder.join(format!("{base_name}.%(ext)s"));
+                    match download_audio_with_template(
+                        &cmd,
+                        video_id,
+                        &template.display().to_string(),
+                    ) {
+                        DownloadOutcome::Saved => PlaylistDownloadOutcome::Done,
+                        DownloadOutcome::Failed(e) => PlaylistDownloadOutcome::Failed(e),
+                    }
+                }
+            };
+            let _ = tx.send((index, outcome));
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
 pub fn download_audio(
     cmd: &CommandTemplate,
     video_id: &str,
@@ -2322,10 +2431,18 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
     })
 }
 
-/// googlevideo-specific open: fetch the initial probe bytes, then pump the
-/// rest in 1 MB `&range=`-chunked GETs on a background thread. `clen` in
-/// the URL query caps the final chunk and gives exact EOF; a short chunk
-/// (0 bytes or fewer than requested) also ends the stream cleanly.
+/// googlevideo-specific open: fetch the initial probe bytes, then fill the
+/// rest of the buffer with up to 3 PARALLEL `&range=`-chunked GETs pulling
+/// sequential chunk indices from a shared `AtomicU64` cursor (parallel
+/// workers multiply throughput; the cursor guarantees each chunk is fetched
+/// exactly once). Workers write into the shared buffer via `push_at`, which
+/// accepts out-of-order chunks; `total` (`clen`) is known up front for
+/// googlevideo URLs, so chunk boundaries are computed from absolute offsets
+/// and no worker depends on another's progress. Any abort (track switch) or
+/// error retires the workers; the last one out finishes the buffer and, on
+/// a fully-received stream, persists the cache. All workers share the ONE
+/// pooled `ureq::Agent` (keep-alive), so the parallel connections reuse
+/// TLS sessions instead of re-handshaking.
 fn open_stream_url_chunked(
     _video_id: &str,
     url: &str,
@@ -2334,14 +2451,14 @@ fn open_stream_url_chunked(
     cache_path: std::path::PathBuf,
 ) -> Result<OpenedStream, String> {
     use std::io::Read as _;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
     let total = url_clen(url);
 
-    // Initial fetch: first 256 KB chunk for the format probe plus enough
-    // audio that M4A headers and `moov` metadata buffer cleanly. Smaller
-    // than the background 1 MB chunks so playback starts sooner; the pump
-    // loop resumes from wherever the initial fetch ended.
-    const INITIAL_CHUNK: u64 = 256 * 1024;
+    // Initial 128 KB burst for the format probe plus enough audio that
+    // playback starts immediately (see `STREAM_INITIAL_BYTES`). Smaller
+    // than the background chunks so startup never waits on a full 1.5 MB.
+    const INITIAL_CHUNK: u64 = crate::audio::STREAM_INITIAL_BYTES as u64;
     let first_end = INITIAL_CHUNK.min(total.unwrap_or(INITIAL_CHUNK)).saturating_sub(1);
     let mut initial = Vec::new();
     let first_url = url_with_range(url, 0, first_end);
@@ -2356,32 +2473,165 @@ fn open_stream_url_chunked(
     let received = initial.len() as u64;
     buffer.push(initial);
 
-    // Pump the rest: one bounded GET per 1 MB chunk, pushing into the
-    // shared buffer as data arrives (each push wakes the decoder).
-    let buffer_for_pump = buffer.clone();
-    let url = url.to_owned();
-    let agent = agent.clone();
+    // Unknown total: parallel chunk boundaries can't be precomputed, so a
+    // single adaptive-chunk sequential pump fills the rest (chunk size
+    // scaled up below — round trips are cheap relative to streaming).
+    let Some(total) = total else {
+        spawn_sequential_pump(url.to_owned(), agent.clone(), buffer.clone(), cache_path, received);
+        let decoder = decoder_over(buffer.clone(), None)?;
+        return Ok(OpenedStream {
+            decoder: Box::new(decoder),
+            abort: crate::audio::StreamAbortHandle::new(buffer),
+        });
+    };
+
+    if received >= total {
+        buffer.finish();
+        if let Err(e) = std::fs::write(&cache_path, buffer.snapshot()) {
+            eprintln!("stream: cache write failed: {e}");
+        }
+        let decoder = decoder_over(buffer.clone(), Some(total))?;
+        return Ok(OpenedStream {
+            decoder: Box::new(decoder),
+            abort: crate::audio::StreamAbortHandle::new(buffer),
+        });
+    }
+
+    // Chunk N starts at BURST + N * CHUNK (absolute offsets — every worker
+    // can compute its chunk independently). The startup burst covered
+    // [0, received); chunks before that offset are already buffered.
+    let cursor = std::sync::Arc::new(AtomicU64::new(0));
+    let done = std::sync::Arc::new(AtomicU64::new(0));
+    let failed = std::sync::Arc::new(AtomicBool::new(false));
+    let first_chunk_start = received;
+    let chunk_count = total.saturating_sub(first_chunk_start).div_ceil(ADAPTIVE_CHUNK);
+    let url = std::sync::Arc::new(url.to_owned());
+    let retired = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let completed_bytes = std::sync::Arc::new(AtomicU64::new(0));
+
+    for _worker in 0..PARALLEL_RANGE_WORKERS {
+        let cursor = cursor.clone();
+        let done = done.clone();
+        let failed = failed.clone();
+        let buffer = buffer.clone();
+        let url = url.clone();
+        let agent = agent.clone();
+        let cache_path = cache_path.clone();
+        let completed_bytes = completed_bytes.clone();
+        let retired = retired.clone();
+        std::thread::spawn(move || {
+            loop {
+                if buffer.is_aborted() || failed.load(AtomicOrdering::Relaxed) {
+                    break;
+                }
+                let index = cursor.fetch_add(1, AtomicOrdering::Relaxed);
+                if index >= chunk_count {
+                    break; // every chunk claimed by some worker
+                }
+                let offset = first_chunk_start + index * ADAPTIVE_CHUNK;
+                let end = (offset + ADAPTIVE_CHUNK - 1).min(total - 1);
+                let chunk_url = url_with_range(&url, offset, end);
+                let want = (end - offset + 1) as usize;
+                let mut chunk_ok = None;
+                for attempt in 0..5u32 {
+                    if buffer.is_aborted() || failed.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    if let Ok(mut res) = agent.get(&chunk_url).call() {
+                        let mut body = Vec::with_capacity(want);
+                        if let Ok(n) = res.body_mut().as_reader().read_to_end(&mut body) {
+                            chunk_ok = Some((n, body));
+                            break;
+                        }
+                    }
+                }
+                match chunk_ok {
+                    Some((n, body)) if n == want => {
+                        buffer.push_at(offset as usize, body);
+                        completed_bytes.fetch_add(n as u64, AtomicOrdering::Relaxed);
+                        let d = done.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                        if d == chunk_count {
+                            // Last chunk received: finish + persist cache.
+                            buffer.finish();
+                            if !buffer.is_aborted() {
+                                if let Err(e) =
+                                    std::fs::write(&cache_path, buffer.snapshot())
+                                {
+                                    eprintln!("stream: cache write failed: {e}");
+                                } else {
+                                    enforce_stream_cache_limit(&[cache_path.clone()]);
+                                }
+                            }
+                        }
+                    }
+                    // Short/empty chunk or retries exhausted: any failed
+                    // chunk retires every worker (decoder stalls too) —
+                    // but only a fully-received stream persists to cache.
+                    _ => {
+                        failed.store(true, AtomicOrdering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            // Retire path: if every worker is out and the last chunk never
+            // arrived, finish the buffer so blocked readers get EOF.
+            let d = done.load(AtomicOrdering::Relaxed);
+            let retired = retired.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if retired as u64 == PARALLEL_RANGE_WORKERS as u64
+                && d < chunk_count
+                && !failed.load(AtomicOrdering::Relaxed)
+            {
+                // Impossible under normal operation (chunks were all
+                // claimed); defensive EOF so readers never hang.
+                buffer.finish();
+            }
+        });
+    }
+
+    let decoder = decoder_over(buffer.clone(), Some(total))?;
+    Ok(OpenedStream {
+        decoder: Box::new(decoder),
+        abort: crate::audio::StreamAbortHandle::new(buffer),
+    })
+}
+
+/// Parallel worker count for googlevideo `&range=` streaming: 3 concurrent
+/// GETs saturate available bandwidth without tripping YouTube's 403 rate
+/// limits (the pooled agent reuses connections across workers).
+const PARALLEL_RANGE_WORKERS: usize = 3;
+
+/// Adaptive background chunk size for `&range=` streaming: after the 128 KB
+/// startup burst, chunks scale up from the old 512 KB to 1.5 MB per request
+/// to cut HTTP round-trip overhead and keep the pipe saturated.
+const ADAPTIVE_CHUNK: u64 = 1536 * 1024;
+
+/// Sequential fallback pump for streams with unknown total length: one
+/// adaptive (1.5 MB) `&range=` GET per chunk into the shared buffer. Kept
+/// as its own function so the parallel path above stays readable.
+fn spawn_sequential_pump(
+    url: String,
+    agent: ureq::Agent,
+    buffer: std::sync::Arc<crate::audio::StreamBuffer>,
+    cache_path: std::path::PathBuf,
+    received: u64,
+) {
+    use std::io::Read as _;
     std::thread::spawn(move || {
         let mut offset = received;
         let mut complete = false;
         loop {
-            if buffer_for_pump.is_aborted() {
+            if buffer.is_aborted() {
                 break;
             }
-            // If clen is known, stop when it's all received.
-            if let Some(t) = total {
-                if offset >= t {
-                    complete = true;
-                    break;
-                }
-            }
-            let end = offset + GOOGLEVIDEO_CHUNK - 1;
-            let end = total.map(|t| end.min(t - 1)).unwrap_or(end);
+            let end = offset + ADAPTIVE_CHUNK - 1;
             let chunk_url = url_with_range(&url, offset, end);
-            let want = (end - offset + 1) as usize;
+            let want = ADAPTIVE_CHUNK as usize;
             let mut chunk_ok = None;
             for attempt in 0..5 {
-                if buffer_for_pump.is_aborted() {
+                if buffer.is_aborted() {
                     break;
                 }
                 if attempt > 0 {
@@ -2396,21 +2646,13 @@ fn open_stream_url_chunked(
                 }
             }
             match chunk_ok {
-                // EOF only when clen is known (we've hit `t`); with
-                // unknown clen, a short/empty chunk is the end.
                 Some((0, _)) => {
-                    if total.is_some() {
-                        complete = offset >= total.unwrap();
-                    }
+                    complete = true;
                     break;
                 }
                 Some((n, body)) => {
-                    buffer_for_pump.push(body);
+                    buffer.push_at(offset as usize, body);
                     offset += n as u64;
-                    if total.is_some_and(|t| offset >= t) {
-                        complete = true;
-                        break;
-                    }
                     if n < want {
                         // Short chunk: treat as end-of-stream.
                         complete = true;
@@ -2420,25 +2662,16 @@ fn open_stream_url_chunked(
                 None => break, // retries exhausted: decoder stalls too
             }
         }
-        buffer_for_pump.finish();
+        buffer.finish();
         // Persist only a fully-received, non-aborted stream.
-        if complete
-            && !buffer_for_pump.is_aborted()
-            && total.is_none_or(|t| offset >= t)
-        {
-            if let Err(e) = std::fs::write(&cache_path, buffer_for_pump.snapshot()) {
+        if complete && !buffer.is_aborted() {
+            if let Err(e) = std::fs::write(&cache_path, buffer.snapshot()) {
                 eprintln!("stream: cache write failed: {e}");
             } else {
                 enforce_stream_cache_limit(&[cache_path.clone()]);
             }
         }
     });
-
-    let decoder = decoder_over(buffer.clone(), total)?;
-    Ok(OpenedStream {
-        decoder: Box::new(decoder),
-        abort: crate::audio::StreamAbortHandle::new(buffer),
-    })
 }
 
 /// Perform an initial stream GET, retrying briefly on HTTP 403 because
@@ -2463,11 +2696,6 @@ fn call_get_with_403_backoff(
     }
     unreachable!()
 }
-
-/// Size of each `&range=`-chunked GET for googlevideo streams: plain
-/// open-ended GETs on YouTube's CDN are throttled to ~27 KB/s, whereas a
-/// bounded `&range=` query URL downloads at ~2.4 MB/s.
-const GOOGLEVIDEO_CHUNK: u64 = 512 * 1024;
 
 /// Append `range={start}-{end}` to a googlevideo URL as a query parameter
 /// (NOT the HTTP `Range:` header — YouTube's CDN honors the query form at
@@ -2528,10 +2756,10 @@ pub fn prewarm_stream_audio(
 }
 
 /// Download a resolved stream fully into the on-disk cache. googlevideo URLs
-/// fetch in 1 MB `&range=` chunks (same strategy as playback); other hosts
-/// use one streaming GET. Bytes land in a `.part` file and are renamed into
-/// place only when complete, so a partial download can never be mistaken for
-/// a full cached track.
+/// fetch in adaptive (1.5 MB) `&range=` chunks (same strategy as playback);
+/// other hosts use one streaming GET. Bytes land in a `.part` file and are
+/// renamed into place only when complete, so a partial download can never be
+/// mistaken for a full cached track.
 fn download_to_cache(video_id: &str, resolved: &ResolvedStream) -> Result<u64, String> {
     use std::io::{Read as _, Write as _};
 
@@ -2551,7 +2779,7 @@ fn download_to_cache(video_id: &str, resolved: &ResolvedStream) -> Result<u64, S
                     break;
                 }
             }
-            let end = offset + GOOGLEVIDEO_CHUNK - 1;
+            let end = offset + ADAPTIVE_CHUNK - 1;
             let end = total.map(|t| end.min(t - 1)).unwrap_or(end);
             let chunk_url = url_with_range(&resolved.url, offset, end);
             let want = (end - offset + 1) as usize;
@@ -2832,6 +3060,10 @@ fn js_runtime_args() -> Vec<String> {
 fn common_ytdlp_args() -> Vec<String> {
     let mut args = vec!["-4".to_owned()];
     args.extend(js_runtime_args());
+    // Parallel fragment downloads (4 concurrent HTTP range requests per
+    // video) so native HLS/DASH formats download at full bandwidth.
+    args.push("--concurrent-fragments".to_owned());
+    args.push("4".to_owned());
     args
 }
 
@@ -3504,9 +3736,9 @@ not json
         assert_eq!(url_clen("https://example.com/audio?clen=abc"), None);
         // Chunk ends never pass the clen cap.
         let total = url_clen(url).unwrap();
-        let end = (1_048_576 + GOOGLEVIDEO_CHUNK - 1).min(total - 1);
-        assert_eq!(end, GOOGLEVIDEO_CHUNK * 2 - 1);
-        let last_end = (4 * GOOGLEVIDEO_CHUNK + GOOGLEVIDEO_CHUNK - 1).min(total - 1);
+        let end = (1_048_576 + ADAPTIVE_CHUNK - 1).min(total - 1);
+        assert_eq!(end, ADAPTIVE_CHUNK * 2 - 1);
+        let last_end = (4 * ADAPTIVE_CHUNK + ADAPTIVE_CHUNK - 1).min(total - 1);
         assert_eq!(last_end, total - 1, "final chunk is clen-truncated");
     }
 
@@ -3516,7 +3748,7 @@ not json
             "https://rr3---sn-abc.googlevideo.com/videoplayback?clen=1"
         ));
         assert!(!is_googlevideo_url("https://example.com/audio.m4a"));
-        assert_eq!(GOOGLEVIDEO_CHUNK, 1_048_576);
+        assert_eq!(ADAPTIVE_CHUNK, 1_572_864);
     }
 
     #[test]

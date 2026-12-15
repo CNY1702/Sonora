@@ -244,6 +244,10 @@ pub struct PlayerApp {
     selection_search_section: Option<SearchSection>,
     /// Ctrl held this frame (Shift+Click range preserving existing selection).
     ctrl_held: bool,
+    // --- Mouse-only multi-select (Spotify-style floating action bar) ---
+    /// Stable track keys ("loc:<id>" / "yt:<id>") currently multi-selected.
+    /// Key-based (not index-based) so Shift/Ctrl ranges and the batch
+    /// action bar resolve the EXACT tracks even if list indices shift.
     /// Open right-click context menu target (which view it was raised in).
     open_track_context_menu: Option<ContextMenuTarget>,
     /// EXACT track the user right-clicked, captured at the moment of the
@@ -266,6 +270,27 @@ pub struct PlayerApp {
     /// True when any track row handled a left/double/right click this frame
     /// (prevents empty-space click from clearing the selection).
     track_row_clicked_this_frame: bool,
+    // --- Playlist batch download state (non-blocking progress pill) ---
+    /// Pending download entries (local copies + online yt-dlp jobs).
+    pl_dl_jobs: Vec<crate::youtube::PlaylistDownloadItem>,
+    /// Cancellation token shared with the 3 download workers.
+    pl_dl_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Outcome channel drained each frame.
+    pl_dl_rx: Option<
+        std::sync::mpsc::Receiver<(usize, crate::youtube::PlaylistDownloadOutcome)>,
+    >,
+    /// Total job count for the "Downloading N/M" pill.
+    pl_dl_total: usize,
+    pl_dl_done: usize,
+    /// Label of the track currently being downloaded (latest claim).
+    pl_dl_current_label: String,
+    /// Target folder (also drives the "refresh local tracks" rescan on
+    /// completion).
+    pl_dl_folder: Option<std::path::PathBuf>,
+    pl_dl_failed: usize,
+    /// Folder to rescan once the batch fully completes (deferred out of the
+    /// drain loop to avoid re-entrant library mutation mid-frame).
+    pl_dl_refresh_folder: Option<std::path::PathBuf>,
     /// True when a click landed inside the open context menu this frame.
     context_menu_clicked_this_frame: bool,
     /// Lyrics auto-scroll: last lyric line index scrolled into view —
@@ -767,6 +792,16 @@ impl Default for PlayerApp {
             selection_playlist: None,
             selection_search_section: None,
             ctrl_held: false,
+            // --- Playlist batch download (3-worker concurrent) ---
+            pl_dl_jobs: Vec::new(),
+            pl_dl_cancel: None,
+            pl_dl_rx: None,
+            pl_dl_total: 0,
+            pl_dl_done: 0,
+            pl_dl_current_label: String::new(),
+            pl_dl_folder: None,
+            pl_dl_failed: 0,
+            pl_dl_refresh_folder: None,
             open_track_context_menu: None,
             context_menu_track: None,
             context_menu_playlist_key: None,
@@ -2690,7 +2725,9 @@ impl PlayerApp {
         ui.horizontal(|ui| {
             let prev_enabled = self.search_page_index > 0;
             let next_enabled = has_next && !self.search_page_loading;
-            // Rounded clickable page button.
+            // Rounded clickable page button — Apple Liquid Glass pill:
+            // emerald glass (top specular sheen + emerald-white rim) when
+            // enabled, frosted dark-white glass when disabled.
             let page_button = |ui: &mut Ui, label: &str, enabled: bool| -> bool {
                 let text_size = ui
                     .painter()
@@ -2704,18 +2741,36 @@ impl PlayerApp {
                     text_size + egui::vec2(24.0, 8.0),
                     Sense::click(),
                 );
-                let bg = if enabled && resp.hovered() {
-                    Color32::from_rgb(62, 62, 62)
-                } else if enabled {
-                    Color32::from_rgb(44, 44, 44)
+                let corner = egui::CornerRadius::same(14);
+                if enabled {
+                    let fill = if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(30, 215, 96, 60)
+                    } else {
+                        Color32::from_rgba_unmultiplied(30, 215, 96, 40)
+                    };
+                    ui.painter().add(Shape::rect_filled(rect, corner, fill));
+                    // Rounded-top specular Mesh sheen (traces the pill's
+                    // circular end arcs — nothing pokes past the corners).
+                    paint_rounded_top_sheen(ui.painter(), rect, 14, 24);
+                    ui.painter().rect_stroke(
+                        rect,
+                        corner,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(90, 240, 145, 105)),
+                        egui::StrokeKind::Inside,
+                    );
                 } else {
-                    Color32::from_rgb(36, 36, 36)
-                };
-                ui.painter().add(Shape::rect_filled(
-                    rect,
-                    egui::CornerRadius::same(6),
-                    bg,
-                ));
+                    ui.painter().add(Shape::rect_filled(
+                        rect,
+                        corner,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                    ));
+                    ui.painter().rect_stroke(
+                        rect,
+                        corner,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
@@ -3212,6 +3267,154 @@ impl PlayerApp {
             if ok {
                 self.audio_prewarmed.insert(video_id);
             }
+        }
+    }
+
+    /// Launch the playlist batch download: native folder picker (default
+    /// Music/Downloads), then a cancellable 3-worker background coordinator
+    /// that copies local tracks and yt-dlp-downloads online tracks into the
+    /// chosen folder as `"Artist - Title.ext"`.
+    fn start_playlist_download(&mut self, playlist_name: String) {
+        let Some(playlist) = self
+            .library
+            .playlists
+            .iter()
+            .find(|p| p.name == playlist_name)
+            .cloned()
+        else {
+            return;
+        };
+        let Some((cmd, _)) = self.ytdlp.clone() else {
+            self.online_error = Some("yt-dlp.exe not found".to_owned());
+            return;
+        };
+        // Default to the user's Music\Downloads folder.
+        let default_dir = std::env::var("USERPROFILE")
+            .map(|home| {
+                std::path::PathBuf::from(home)
+                    .join("Music")
+                    .join("Downloads")
+            })
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = std::fs::create_dir_all(&default_dir);
+        let chosen_dir = match rfd::FileDialog::new()
+            .set_title("Choose download folder")
+            .set_directory(&default_dir)
+            .pick_folder()
+        {
+            Some(f) => f,
+            None => return, // user cancelled the picker
+        };
+        // Dedicated subfolder per playlist: sanitized playlist name inside
+        // the chosen root ("My Mix" -> <root>/My Mix/Artist - Title.m4a).
+        let sanitized_playlist_name = sanitize_playlist_folder_name(&playlist_name);
+        let folder = chosen_dir.join(&sanitized_playlist_name);
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            self.online_error =
+                Some(format!("cannot create download folder: {e}"));
+            return;
+        }
+        // One job per playlist entry, in playlist order: local tracks copy
+        // straight from disk; online tracks resolve to "yt:<id>" jobs.
+        let mut jobs: Vec<crate::youtube::PlaylistDownloadItem> = Vec::new();
+        let mut labels: Vec<String> = Vec::new();
+        for key in &playlist.track_keys {
+            if let Some(track) = self.library.track_by_key(key) {
+                if let Some(path) = &track.path {
+                    jobs.push(crate::youtube::PlaylistDownloadItem::Local {
+                        path: path.clone(),
+                        base_name: crate::youtube::playlist_track_base_name(
+                            &track.artist,
+                            &track.title,
+                        ),
+                    });
+                    labels.push(track.title.clone());
+                }
+            } else if let Some(online) = key
+                .strip_prefix("yt:")
+                .and_then(|id| self.online_tracks.get(key).map(|t| (id, t)))
+            {
+                let (id, online) = online;
+                let artist = if online.channel == "Unknown artist" {
+                    String::new()
+                } else {
+                    online.channel.clone()
+                };
+                jobs.push(crate::youtube::PlaylistDownloadItem::Online {
+                    video_id: id.to_owned(),
+                    base_name: crate::youtube::playlist_track_base_name(
+                        &artist,
+                        &online.title,
+                    ),
+                });
+                labels.push(online.title.clone());
+            }
+        }
+        if jobs.is_empty() {
+            self.toast = Some((
+                "Nothing to download in this playlist".to_owned(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pl_dl_jobs = jobs;
+        self.pl_dl_total = self.pl_dl_jobs.len();
+        self.pl_dl_done = 0;
+        self.pl_dl_failed = 0;
+        self.pl_dl_current_label = labels.first().cloned().unwrap_or_default();
+        self.pl_dl_cancel = Some(cancel.clone());
+        self.pl_dl_rx = Some(rx);
+        self.pl_dl_folder = Some(folder.clone());
+        self.pl_dl_refresh_folder = Some(folder.clone());
+        let jobs_for_thread = std::mem::take(&mut self.pl_dl_jobs);
+        std::thread::spawn(move || {
+            crate::youtube::download_playlist_batch(&cmd, jobs_for_thread, folder, cancel, tx)
+        });
+    }
+
+    /// Drain playlist-download worker outcomes; when the batch completes
+    /// (or is cancelled), refresh the local library so copied/downloaded
+    /// files appear immediately.
+    fn poll_playlist_downloads(&mut self) {
+        let mut finished = false;
+        let mut toast_msg: Option<String> = None;
+        if let Some(rx) = &self.pl_dl_rx {
+            while let Ok((_index, outcome)) = rx.try_recv() {
+                self.pl_dl_done += 1;
+                match outcome {
+                    crate::youtube::PlaylistDownloadOutcome::Done
+                    | crate::youtube::PlaylistDownloadOutcome::Skipped => {}
+                    crate::youtube::PlaylistDownloadOutcome::Failed(_) => {
+                        self.pl_dl_failed += 1;
+                    }
+                }
+                if self.pl_dl_done >= self.pl_dl_total {
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            let failed = self.pl_dl_failed;
+            let total = self.pl_dl_total;
+            toast_msg = Some(if failed == 0 {
+                format!(
+                    "Playlist downloaded ({total} track{})",
+                    if total == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("Playlist downloaded — {failed} of {total} failed")
+            });
+        }
+        if let Some(msg) = toast_msg {
+            self.toast = Some((msg, std::time::Instant::now()));
+            if let Some(folder) = self.pl_dl_refresh_folder.take() {
+                self.add_or_rescan_folder(folder);
+            }
+            self.pl_dl_rx = None;
+            self.pl_dl_cancel = None;
+            self.pl_dl_jobs.clear();
         }
     }
     fn download_online_track(
@@ -4335,7 +4538,9 @@ impl PlayerApp {
             .collect()
     }
 
-    /// Row count of the currently visible list (for Ctrl+A).
+    /// Stable keys for every row of the currently visible list, aligned
+    /// with the row indices used by `selected_indices` (mirrors
+    /// `current_list_row_count`).
     fn current_list_row_count(&self) -> usize {
         match self.page {
             Page::Tracks => self.filtered_tracks().len(),
@@ -6463,6 +6668,65 @@ fn album_badge(painter: &egui::Painter, rect: Rect, seed_text: &str) {
     );
 }
 
+/// Same gradient monogram badge as `album_badge`, but clipped to rounded
+/// corners (`radius`) instead of the chamfered octagon — used for the
+/// Liquid Glass playlist cards' cover art.
+fn album_badge_rounded(painter: &egui::Painter, rect: Rect, seed_text: &str, radius: u8) {
+    let seed = seed_text.bytes().map(u32::from).sum::<u32>();
+    let (top, bottom) = BADGE_PALETTE[(seed % BADGE_PALETTE.len() as u32) as usize];
+    let corner = egui::CornerRadius::same(radius);
+    painter.add(Shape::rect_filled(rect, corner, top));
+    // Vertical gradient sheen inside the rounded rect.
+    let mut mesh = Mesh::with_texture(TextureId::Managed(0));
+    let (l, t, r, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+        pos: Pos2::new(x, y),
+        uv: egui::epaint::WHITE_UV,
+        color,
+    };
+    mesh.vertices.extend([
+        v(l, t, top),
+        v(r, t, top),
+        v(l, b, bottom),
+        v(r, b, bottom),
+    ]);
+    mesh.indices.extend([0, 1, 2, 1, 3, 2]);
+    painter
+        .with_clip_rect(rect)
+        .add(Shape::rect_filled(rect, corner, Color32::TRANSPARENT));
+    painter.add(Shape::Mesh(mesh.into()));
+    painter.add(Shape::rect_filled(
+        rect,
+        corner,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+    ));
+    let initials: String = {
+        let words: Vec<String> = seed_text
+            .split_whitespace()
+            .map(|w| {
+                w.trim_start_matches(|c: char| !c.is_alphanumeric())
+                    .trim_end_matches(|c: char| !c.is_alphanumeric())
+                    .to_owned()
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+        let first_letters: Vec<char> =
+            words.iter().filter_map(|w| w.chars().next()).take(2).collect();
+        if first_letters.is_empty() {
+            seed_text.chars().take(2).collect::<String>().to_uppercase()
+        } else {
+            first_letters.into_iter().collect::<String>().to_uppercase()
+        }
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initials,
+        FontId::proportional(rect.height() * 0.34),
+        Color32::WHITE,
+    );
+}
+
 /// Parse a persisted `#RRGGBB` playlist color, falling back to the accent.
 /// Clamp a HSV value channel into the ambient-tint brightness band.
 fn value_clamp(v: f32) -> f32 {
@@ -6746,16 +7010,9 @@ fn search_pill(ui: &mut Ui, search_text: &mut String, max_width: f32) -> bool {
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42))
     };
     ui.painter().add(Shape::rect_filled(pill_rect, corner, bg));
-    // Subtle upper-half rounded specular highlight strictly inside the pill.
-    let sheen_rect = Rect::from_min_max(
-        Pos2::new(pill_rect.left() + 2.0, pill_rect.top() + 1.0),
-        Pos2::new(pill_rect.right() - 2.0, pill_rect.top() + pill_rect.height() * 0.48),
-    );
-    ui.painter().add(Shape::rect_filled(
-        sheen_rect,
-        egui::CornerRadius::same(((height * 0.45) as u8).max(4)),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-    ));
+    // Subtle upper-half specular highlight: triangle fan tracing the
+    // pill's exact circular end arcs, strictly inside the outline.
+    paint_rounded_top_sheen(ui.painter(), pill_rect, ((height * 0.5) as u8).max(4), 14);
     ui.painter().add(Shape::rect_stroke(
         pill_rect,
         corner,
@@ -7081,6 +7338,9 @@ impl eframe::App for PlayerApp {
         // slot so the following advance warms the next-next track).
         self.poll_audio_prewarm();
 
+        // Pick up finished playlist-batch download outcomes (3 workers).
+        self.poll_playlist_downloads();
+
         // Pick up loaded thumbnails.
         self.poll_thumbnails(ctx);
 
@@ -7398,7 +7658,10 @@ impl eframe::App for PlayerApp {
             }
         }
         // Repaint while yt-dlp work is in flight so results appear promptly.
-        if !self.yt_loading.is_empty() || !self.yt_downloading.is_empty() {
+        if !self.yt_loading.is_empty()
+            || !self.yt_downloading.is_empty()
+            || self.pl_dl_rx.is_some()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         // Repaint while the debounce is counting down so it fires on time
@@ -7519,6 +7782,7 @@ impl eframe::App for PlayerApp {
         }
         self.draw_sidebar(ctx);
         self.draw_main(ctx);
+        self.draw_playlist_download_pill(ctx);
         self.draw_toast(ctx);
         self.draw_playlist_delete_modal(ctx);
         self.draw_track_delete_modal(ctx);
@@ -8078,43 +8342,51 @@ ui.add_space(8.0);
                 });
                 ui.add_space(8.0);
 
-                for i in 0..self.library.playlists.len() {
-                    let playlist = self.library.playlists[i].clone();
-                    // Preload the first 4 unique track covers for the 2x2
-                    // sidebar collage (async cache; None = not loaded yet,
-                    // which falls back to the colored initial badge).
-                    let ctx = ui.ctx().clone();
-                    let resolved = playlist.resolve_full(&self.library, &self.online_tracks);
-                    let mut collage_thumbs: Vec<Option<egui::TextureHandle>> = Vec::new();
-                    for (key, track) in resolved.iter().take(4) {
-                        let url = self.showcase_thumbnail_url(key, track);
-                        collage_thumbs.push(match url {
-                            Some(u) => self.thumbnail_texture(&ctx, &u, &track.title),
-                            None => None,
-                        });
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_library_playlists")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
+                    .show(ui, |ui| {
+                    for i in 0..self.library.playlists.len() {
+                        let playlist = self.library.playlists[i].clone();
+                        // Preload the first 4 unique track covers for the 2x2
+                        // sidebar collage (async cache; None = not loaded yet,
+                        // which falls back to the colored initial badge).
+                        let ctx = ui.ctx().clone();
+                        let resolved = playlist.resolve_full(&self.library, &self.online_tracks);
+                        let mut collage_thumbs: Vec<Option<egui::TextureHandle>> = Vec::new();
+                        for (key, track) in resolved.iter().take(4) {
+                            let url = self.showcase_thumbnail_url(key, track);
+                            collage_thumbs.push(match url {
+                                Some(u) => self.thumbnail_texture(&ctx, &u, &track.title),
+                                None => None,
+                            });
+                        }
+                        let mut delete_requested = false;
+                        let is_selected = (self.page == Page::Playlists
+                            && self.detail_playlist.as_deref() == Some(playlist.name.as_str()))
+                            || self.active_playlist_id.as_deref() == Some(playlist.name.as_str());
+                        if sidebar_playlist_card(
+                            ui,
+                            &playlist,
+                            &collage_thumbs,
+                            is_selected,
+                            &mut delete_requested,
+                        ) {
+                            // Open this playlist in the full-page Playlist Detail
+                            // two-column view (the sidebar stays visible for
+                            // seamless switching between playlists).
+                            self.navigate_to(Page::Playlists);
+                            self.detail_playlist = Some(playlist.name.clone());
+                        }
+                        if delete_requested {
+                            self.confirm_delete_playlist = Some(playlist.name.clone());
+                        }
+                        ui.add_space(4.0);
                     }
-                    let mut delete_requested = false;
-                    let is_selected = (self.page == Page::Playlists
-                        && self.detail_playlist.as_deref() == Some(playlist.name.as_str()))
-                        || self.active_playlist_id.as_deref() == Some(playlist.name.as_str());
-                    if sidebar_playlist_card(
-                        ui,
-                        &playlist,
-                        &collage_thumbs,
-                        is_selected,
-                        &mut delete_requested,
-                    ) {
-                        // Open this playlist in the full-page Playlist Detail
-                        // two-column view (the sidebar stays visible for
-                        // seamless switching between playlists).
-                        self.navigate_to(Page::Playlists);
-                        self.detail_playlist = Some(playlist.name.clone());
-                    }
-                    if delete_requested {
-                        self.confirm_delete_playlist = Some(playlist.name.clone());
-                    }
-                    ui.add_space(4.0);
-                }
+                });
             });
     }
 
@@ -8399,6 +8671,78 @@ ui.add_space(8.0);
     /// over a dimmed clickable backdrop (outside click / Esc cancels), a
     /// padded auto-focused TextEdit with all text pre-selected, and
     /// centered green Create / gray Cancel pills.
+    /// Non-blocking Liquid Glass progress pill for the 3-worker playlist
+    /// download ("Downloading 3/12: <Title>..." + Cancel). Anchored above
+    /// the bottom bar (left side, clear of the multi-select bar).
+    fn draw_playlist_download_pill(&mut self, ctx: &egui::Context) {
+        if self.pl_dl_rx.is_none() {
+            return;
+        }
+        let total = self.pl_dl_total;
+        let done = self.pl_dl_done;
+        let label = self.pl_dl_current_label.clone();
+        let mut cancel = false;
+        egui::Area::new(Id::new("pl_download_pill"))
+            .order(egui::Order::Foreground)
+            .anchor(
+                egui::Align2::LEFT_BOTTOM,
+                egui::vec2(240.0, -(Self::BAR_HEIGHT + 12.0)),
+            )
+            .show(ctx, |ui| {
+                let content_w = 320.0;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(content_w, 42.0), Sense::hover());
+                paint_liquid_glass_card(ui.painter(), rect, 21, Some(Color32::from_rgb(30, 215, 96)), true);
+                ui.painter().text(
+                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    truncate(
+                        &format!(
+                            "Downloading {}/{}: {}...",
+                            done.max(1),
+                            total,
+                            label
+                        ),
+                        38.0,
+                    ),
+                    FontId::proportional(12.5),
+                    TEXT,
+                );
+                let cancel_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 74.0, rect.center().y - 12.0),
+                    egui::vec2(60.0, 24.0),
+                );
+                let resp = ui
+                    .interact(cancel_rect, Id::new("pl-dl-cancel"), Sense::click());
+                ui.painter().add(Shape::rect_filled(
+                    cancel_rect,
+                    egui::CornerRadius::same(12),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 30 } else { 16 }),
+                ));
+                ui.painter().text(
+                    cancel_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Cancel",
+                    FontId::proportional(11.5),
+                    TEXT_MUTED,
+                );
+                if resp.clicked() {
+                    cancel = true;
+                }
+            });
+        if cancel {
+            if let Some(token) = &self.pl_dl_cancel {
+                token.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.pl_dl_rx = None;
+            self.pl_dl_cancel = None;
+            self.pl_dl_jobs.clear();
+            self.toast = Some((
+                "Playlist download cancelled".to_owned(),
+                std::time::Instant::now(),
+            ));
+        }
+    }
+
     fn draw_new_playlist_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.new_playlist_modal.clone() else {
             return;
@@ -11042,6 +11386,10 @@ impl PlayerApp {
             PlaylistDetailHeroAction::Delete => {
                 self.confirm_delete_playlist = Some(playlist.name.clone());
             }
+            PlaylistDetailHeroAction::DownloadPlaylist => {
+                let name = playlist.name.clone();
+                self.start_playlist_download(name);
+            }
         }
     }
 
@@ -12932,11 +13280,13 @@ impl PlayerApp {
 
         // --- Add Music Folder: native picker + recursive scan ---
         // Selecting an already-added folder rescans it in place.
-        if add_folder_button(ui) {
-            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                self.add_or_rescan_folder(folder);
+        ui.horizontal(|ui| {
+            if add_folder_button(ui) {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.add_or_rescan_folder(folder);
+                }
             }
-        }
+        });
         ui.add_space(10.0);
 
         // Index-based loop: rows can remove themselves.
@@ -12963,12 +13313,7 @@ impl PlayerApp {
             // Expanded: indented track list under the row.
             if self.expanded_sources.contains(&source.id) {
                 let favorites = self.favorites.clone();
-                match source_track_list(
-                    ui,
-                    &tracks,
-                    self.current_track_id,
-                    &favorites,
-                ) {
+                match source_track_list(ui, &tracks, self.current_track_id, &favorites) {
                     SourceTrackAction::None => {}
                     SourceTrackAction::Play(id) => self.play_track(id),
                     SourceTrackAction::ToggleFavorite(id) => {
@@ -13082,17 +13427,59 @@ fn source_track_list(
             Sense::click(),
         );
         if is_current {
-            ui.painter().add(Shape::rect_filled(
-                row_rect,
-                egui::CornerRadius::same(6),
-                Color32::from_rgb(44, 44, 44),
+            // Emerald Apple Liquid Glass active row (same style as the
+            // Playlist Detail / Home pages): translucent emerald base,
+            // top vertical specular Mesh sheen, 1.0px emerald glass rim,
+            // generous padding so cover art never crowds the border, and
+            // the same scrollbar-gutter clearance.
+            let mut glass_rect = row_rect.expand2(egui::vec2(6.0, 4.0));
+            glass_rect.max.x -= SCROLLBAR_GUTTER;
+            let corner = egui::CornerRadius::same(8);
+            let p = ui.painter();
+            p.add(Shape::rect_filled(
+                glass_rect,
+                corner,
+                Color32::from_rgba_unmultiplied(24, 34, 28, 165),
             ));
+            p.add(Shape::rect_filled(
+                glass_rect,
+                corner,
+                Color32::from_rgba_unmultiplied(30, 215, 96, 18),
+            ));
+            let mut mesh = egui::epaint::Mesh::default();
+            let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+                pos: Pos2::new(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color,
+            };
+            let y0 = glass_rect.top();
+            let y1 = glass_rect.top() + glass_rect.height() * 0.45;
+            let y2 = glass_rect.bottom();
+            mesh.vertices.extend([
+                v(glass_rect.left(), y0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                v(glass_rect.right(), y0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                v(glass_rect.left(), y1, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+                v(glass_rect.right(), y1, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
+                v(glass_rect.left(), y2, Color32::from_rgba_unmultiplied(255, 255, 255, 8)),
+                v(glass_rect.right(), y2, Color32::from_rgba_unmultiplied(255, 255, 255, 8)),
+            ]);
+            mesh.indices.extend([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4]);
+            p.with_clip_rect(glass_rect).add(Shape::mesh(mesh));
+            p.add(Shape::rect_stroke(
+                glass_rect,
+                corner,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(30, 215, 96, 75)),
+                egui::StrokeKind::Inside,
+            ));
+            p.line_segment(
+                [
+                    Pos2::new(glass_rect.left() + 6.0, glass_rect.top() + 1.0),
+                    Pos2::new(glass_rect.right() - 6.0, glass_rect.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+            );
         } else if row_response.hovered() {
-            ui.painter().add(Shape::rect_filled(
-                row_rect,
-                egui::CornerRadius::same(6),
-                Color32::from_rgb(36, 36, 36),
-            ));
+            paint_row_hover_glass(ui.painter(), row_rect, 6);
         }
 
         // Columns at absolute right-anchored X offsets (mirrors track_row).
@@ -13268,9 +13655,9 @@ fn source_track_list(
         // playback (right-clicks used to fall through to Play here).
         if row_response.secondary_clicked() {
             out = SourceTrackAction::ContextMenu(track.id);
-        } else if row_response.double_clicked()
-            || row_response.clicked_by(egui::PointerButton::Primary)
-        {
+        } else if row_response.double_clicked() {
+            out = SourceTrackAction::Play(track.id);
+        } else if row_response.clicked_by(egui::PointerButton::Primary) {
             out = SourceTrackAction::Play(track.id);
         }
         if out != SourceTrackAction::None {
@@ -13321,8 +13708,28 @@ const COL_X_ACTIONS_LEFT: f32 = -180.0; // from row right edge
 const COL_X_DURATION: f32 = -16.0; // from row right edge, RIGHT-aligned
 
 /// Track-table header row: `#  TITLE  FORMAT  [actions]  DURATION`.
-fn track_table_header(ui: &mut Ui, show_format: bool) {
-    const HEADER_H: f32 = 24.0;
+/// Sanitize a playlist name into an OS-safe subfolder name: strips the
+/// Windows-invalid filename characters `\ / : * ? " < > |`, trims trailing
+/// dots/spaces, and falls back to "Playlist" when nothing remains.
+fn sanitize_playlist_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        "Playlist".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn track_table_header(ui: &mut Ui, show_format: bool) {    const HEADER_H: f32 = 24.0;
     let full_width = ui.available_width();
     let (header_rect, _) =
         ui.allocate_exact_size(egui::vec2(full_width, HEADER_H), Sense::hover());
@@ -13628,8 +14035,26 @@ fn home_card(
     }
     result
 }
-fn paint_active_row_glass(painter: &egui::Painter, rect: Rect) {
-    let mut rect = rect.expand2(egui::vec2(6.0, 4.0));
+/// Scrollbar gutter: every highlighted/hovered song row pulls its right
+/// edge in by this many points so the highlight frame never touches or
+/// slides underneath the vertical scrollbar (same clearance the Home page
+/// uses via `paint_active_row_glass`).
+pub const SCROLLBAR_GUTTER: f32 = 14.0;
+
+/// Subtle white hover/selection fill for flush track rows, clipped clear
+/// of the vertical scrollbar gutter (shared by Tracks / Liked / Search /
+/// Playlist Detail rows).
+fn paint_row_hover_glass(painter: &egui::Painter, rect: Rect, corner: u8) {
+    let mut rect = rect;
+    rect.max.x -= SCROLLBAR_GUTTER;
+    painter.add(Shape::rect_filled(
+        rect,
+        egui::CornerRadius::same(corner),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+    ));
+}
+
+fn paint_active_row_glass(painter: &egui::Painter, rect: Rect) {    let mut rect = rect.expand2(egui::vec2(6.0, 4.0));
     rect.max.x -= 14.0;
     let corner = egui::CornerRadius::same(8);
     painter.add(Shape::rect_filled(
@@ -13637,15 +14062,7 @@ fn paint_active_row_glass(painter: &egui::Painter, rect: Rect) {
         corner,
         Color32::from_rgba_unmultiplied(30, 215, 96, 24),
     ));
-    let sheen_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 2.0, rect.top() + 1.0),
-        Pos2::new(rect.right() - 2.0, rect.top() + rect.height() * 0.45),
-    );
-    painter.add(Shape::rect_filled(
-        sheen_rect,
-        egui::CornerRadius::same(7),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-    ));
+    paint_rounded_top_sheen(painter, rect, 7, 14);
     painter.add(Shape::rect_stroke(
         rect,
         corner,
@@ -13684,11 +14101,7 @@ fn track_row(
     if is_current {
         paint_active_row_glass(ui.painter(), row_rect);
     } else if selected || row_response.hovered() {
-        ui.painter().add(Shape::rect_filled(
-            row_rect,
-            egui::CornerRadius::same(8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-        ));
+        paint_row_hover_glass(ui.painter(), row_rect, 8);
     }
 
     // Title text block rect (set below) so a plain click on the
@@ -13965,11 +14378,7 @@ fn online_result_row(
     // translucent hover/active fill; the active state is carried by the
     // green title text. Same treatment as the Playlist Detail tracklist.
     if selected || hovered {
-        ui.painter().add(Shape::rect_filled(
-            full_rect,
-            egui::CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-        ));
+        paint_row_hover_glass(ui.painter(), full_rect, 6);
     }
     // Selection / context-menu interactions over the full row (behind the
     // action buttons: they're separate interact regions on top).
@@ -14297,21 +14706,7 @@ fn sidebar_playlist_card(
                 corner,
                 Color32::from_rgba_unmultiplied(255, 255, 255, fill_alpha),
             ));
-            let mut mesh = egui::epaint::Mesh::default();
-            let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
-                pos: Pos2::new(x, y),
-                uv: egui::epaint::WHITE_UV,
-                color,
-            };
-            let y_mid = row_rect.top() + row_rect.height() * 0.5;
-            mesh.vertices.extend([
-                v(row_rect.left(), row_rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-                v(row_rect.right(), row_rect.top(), Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-                v(row_rect.left(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
-                v(row_rect.right(), y_mid, Color32::from_rgba_unmultiplied(255, 255, 255, 0)),
-            ]);
-            mesh.indices.extend([0, 1, 2, 1, 3, 2]);
-            ui.painter().with_clip_rect(row_rect).add(Shape::mesh(mesh));
+            paint_rounded_top_sheen(ui.painter(), row_rect, 15, 18);
             ui.painter().add(Shape::rect_stroke(
                 row_rect,
                 corner,
@@ -14521,13 +14916,14 @@ fn playlist_grid_card(
         ui.scroll_to_rect(rect, Some(egui::Align::TOP));
     }
     let card_hovered = rect_contains_pointer(ui, rect);
-    ui.painter().add(Shape::rect_filled(
-        rect,
-        egui::CornerRadius::same(8),
-        if card_hovered { CARD_HOVER } else { CARD_BG },
-    ));
+    // Apple Liquid Glass card base: translucent dark glass, clipped top
+    // vertical specular Mesh sheen, 1.0px translucent white glass rim
+    // (radius 12), plus clean outer padding (Margin::same(16) equivalent —
+    // header metrics above already reserve the padding).
+    paint_liquid_glass_card(ui.painter(), rect, 12, None, card_hovered);
     let badge = Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), Vec2::splat(64.0));
-    album_badge(ui.painter(), badge, &playlist.name);
+    // Rounded playlist cover badge (CornerRadius::same(10)).
+    album_badge_rounded(ui.painter(), badge, &playlist.name, 10);
     // Reserved top-right corner for the × delete button (never overlapped).
     let del_btn_center = Pos2::new(rect.right() - 26.0, rect.top() + 26.0);
     // Inline rename: the editor replaces the title + subtitle inside this
@@ -14656,15 +15052,21 @@ fn playlist_grid_card(
         .interact(rename_rect, Id::new("pl-rename").with(&playlist.name), Sense::click())
         .on_hover_text("Rename playlist");
     let rename_bg = if rename_resp.hovered() {
-        Color32::from_rgb(51, 51, 51)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
     } else {
-        Color32::from_rgb(36, 36, 36)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
     };
     ui.painter().add(Shape::rect_filled(
         rename_rect,
         egui::CornerRadius::same(12),
         rename_bg,
     ));
+    ui.painter().rect_stroke(
+        rename_rect,
+        egui::CornerRadius::same(12),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+        egui::StrokeKind::Inside,
+    );
     // Text galley centered exactly like Play/Add Track: horizontally
     // around center().x (galley left = center.x - size.x * 0.5) and
     // vertically on center().y (galley top = center.y - size.y * 0.5).
@@ -14811,15 +15213,21 @@ fn playlist_grid_card(
         )
         .on_hover_text("Add a track from your library");
     let add_bg = if add_resp.hovered() {
-        Color32::from_rgb(44, 44, 44)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
     } else {
-        Color32::from_rgb(30, 30, 30)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
     };
     ui.painter().add(Shape::rect_filled(
         add_rect,
         egui::CornerRadius::same((add_size.y / 2.0) as u8),
         add_bg,
     ));
+    ui.painter().rect_stroke(
+        add_rect,
+        egui::CornerRadius::same((add_size.y / 2.0) as u8),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+        egui::StrokeKind::Inside,
+    );
     // Icon + label drawn as one group centered horizontally around the
     // pill's center().x and vertically on center().y.
     let group_w = plus_size + icon_text_gap + add_galley.size().x;
@@ -14876,12 +15284,15 @@ fn playlist_grid_card(
             )
             .on_hover_text(format!("Play {}", track.title));
         if row_resp.hovered() {
+            // Rounded hover pill (radius 6), clear of the scrollbar gutter.
+            let mut hover_rect = track_rect;
+            hover_rect.max.x -= SCROLLBAR_GUTTER;
             ui.painter().add(Shape::rect_filled(
-                track_rect,
-                egui::CornerRadius::same(4),
-                Color32::from_rgb(44, 44, 44),
+                hover_rect,
+                egui::CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
             ));
-            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+            ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
         }
         // Now-playing highlight, gated on THIS card being the active
         // playlist: without the playlist gate, online tracks (which all
@@ -14910,16 +15321,38 @@ fn playlist_grid_card(
         let selected = selected_indices.contains(&row_idx);
         // Active/selected background + green border go on the background
         // layer BEFORE the text: painting them after the labels covered
-        // "Title — Artist" and the duration with the opaque fill.
-        if selected {
+        // "Title — Artist" and the duration with the opaque fill. The
+        // currently playing track gets the emerald Liquid Glass highlight
+        // (same as the Playlist Detail rows); plain selection keeps a
+        // subtle white pill with a green rim.
+        if is_current {
+            let mut glass_rect = track_rect;
+            glass_rect.max.x -= SCROLLBAR_GUTTER;
+            let corner = egui::CornerRadius::same(8);
+            let p = ui.painter();
+            p.add(Shape::rect_filled(
+                glass_rect,
+                corner,
+                Color32::from_rgba_unmultiplied(30, 215, 96, 24),
+            ));
+            paint_rounded_top_sheen(p, glass_rect, 7, 14);
+            p.add(Shape::rect_stroke(
+                glass_rect,
+                corner,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(30, 215, 96, 85)),
+                egui::StrokeKind::Inside,
+            ));
+        } else if selected {
+            let mut sel_rect = track_rect;
+            sel_rect.max.x -= SCROLLBAR_GUTTER;
             ui.painter().add(Shape::rect_filled(
-                track_rect,
-                egui::CornerRadius::same(4),
-                Color32::from_rgb(42, 42, 42),
+                sel_rect,
+                egui::CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
             ));
             ui.painter().add(Shape::rect_stroke(
-                track_rect,
-                egui::CornerRadius::same(4),
+                sel_rect,
+                egui::CornerRadius::same(6),
                 egui::Stroke::new(1.0_f32, ACCENT),
                 egui::StrokeKind::Inside,
             ));
@@ -15051,6 +15484,9 @@ enum PlaylistDetailHeroAction {
     CancelRename,
     AddTrack,
     Delete,
+    /// "⬇ Download Playlist": open the folder picker and start the
+    /// cancellable 3-worker batch download into it.
+    DownloadPlaylist,
 }
 
 /// Row-level action from the Playlist Detail tracklist.
@@ -15155,6 +15591,67 @@ fn playlist_initials(name: &str) -> String {
 /// Paint a smooth Apple "Liquid Glass" card surface: frosted dark glass base,
 /// optional accent tint, continuous vertical specular `Mesh` sheen, crisp 1px
 /// glass rim, and a thin inner top-edge catchlight.
+/// Rounded-top specular sheen: a triangle-fan `Mesh` whose top perimeter
+/// traces the EXACT circular corner arcs of a rounded rect (`r = radius`
+/// clamped to half the rect's width/height), from `(min.x, mid_y)` up the
+/// left edge, around the top-left arc, across the top edge, around the
+/// top-right arc, and down to `(max.x, mid_y)` (`mid_y = top + 52%`).
+/// Each vertex's alpha fades smoothly from `sheen_alpha` at the top edge
+/// to 0 at `mid_y`. Because every vertex lies strictly inside the rounded
+/// outline, zero shading can ever poke outside any rounded pill, button,
+/// or card.
+fn paint_rounded_top_sheen(painter: &egui::Painter, rect: Rect, radius: u8, sheen_alpha: u8) {
+    let r = (radius as f32)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+    if r < 1.0 || rect.height() < 2.0 || sheen_alpha == 0 {
+        return;
+    }
+    let top_y = rect.top();
+    let mid_y = rect.top() + rect.height() * 0.52;
+    let alpha_at = |y: f32| -> u8 {
+        let t = ((y - top_y) / (mid_y - top_y).max(1.0)).clamp(0.0, 1.0);
+        ((sheen_alpha as f32) * (1.0 - t)) as u8
+    };
+    let v = |x: f32, y: f32| egui::epaint::Vertex {
+        pos: Pos2::new(x, y),
+        uv: egui::epaint::WHITE_UV,
+        color: Color32::from_rgba_unmultiplied(255, 255, 255, alpha_at(y)),
+    };
+    let mut mesh = egui::epaint::Mesh::default();
+    // Fan center: bottom-center of the sheen band.
+    mesh.vertices.push(v(rect.center().x, mid_y));
+    let push = |mesh: &mut egui::epaint::Mesh, x: f32, y: f32| {
+        mesh.vertices.push(v(x, y));
+        (mesh.vertices.len() - 1) as u32
+    };
+    let mut perimeter: Vec<u32> = Vec::new();
+    // Left edge: mid_y up to the top-left arc start.
+    perimeter.push(push(&mut mesh, rect.left(), mid_y.max(top_y + r)));
+    // Top-left arc: center (left + r, top + r), sweeping 180° -> 270°.
+    let tl = Pos2::new(rect.left() + r, top_y + r);
+    let steps = 8;
+    for i in 1..=steps {
+        let theta = std::f32::consts::PI
+            + std::f32::consts::FRAC_PI_2 * (i as f32 / steps as f32);
+        perimeter.push(push(&mut mesh, tl.x + r * theta.cos(), tl.y + r * theta.sin()));
+    }
+    // Top-right arc: center (right - r, top + r), sweeping 270° -> 360°.
+    let tr = Pos2::new(rect.right() - r, top_y + r);
+    for i in 1..=steps {
+        let theta = -std::f32::consts::FRAC_PI_2
+            + std::f32::consts::FRAC_PI_2 * (i as f32 / steps as f32);
+        perimeter.push(push(&mut mesh, tr.x + r * theta.cos(), tr.y + r * theta.sin()));
+    }
+    // Right edge: down to mid_y.
+    perimeter.push(push(&mut mesh, rect.right(), mid_y.max(top_y + r)));
+    // Triangle fan from the center.
+    for w in perimeter.windows(2) {
+        mesh.indices.extend([0, w[0], w[1]]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 fn paint_liquid_glass_card(
     painter: &egui::Painter,
     rect: Rect,
@@ -15177,16 +15674,9 @@ fn paint_liquid_glass_card(
         ));
     }
 
-    // Smooth rounded upper-half specular sheen strictly inside the card's corner radius.
-    let sheen_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 2.0, rect.top() + 1.0),
-        Pos2::new(rect.right() - 2.0, rect.top() + rect.height() * 0.42),
-    );
-    painter.add(Shape::rect_filled(
-        sheen_rect,
-        egui::CornerRadius::same(radius.saturating_sub(1)),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-    ));
+    // Rounded-top specular sheen: triangle fan tracing the exact corner
+    // arcs, so zero shading pokes outside the rounded outline.
+    paint_rounded_top_sheen(painter, rect, radius.saturating_sub(1), 14);
 
     // Crisp 1.0px outer glass rim + thin inner top-edge catchlight.
     let rim_alpha = if highlighted { 80u8 } else { 42u8 };
@@ -15564,6 +16054,31 @@ fn playlist_detail_hero(
     if trash_resp.clicked() {
         action = PlaylistDetailHeroAction::Delete;
     }
+
+    // "⬇ Download Playlist": subtle emerald Liquid Glass pill on its own
+    // row below the action trio. Clicking opens the native folder picker
+    // and starts the cancellable 3-worker batch download.
+    ui.add_space(8.0);
+    let (dl_rect, dl_resp) = ui.allocate_exact_size(Vec2::new(150.0, 30.0), Sense::click());
+    let dl_hover = dl_resp.hovered() || ui.rect_contains_pointer(dl_rect);
+    paint_liquid_glass_card(
+        ui.painter(),
+        dl_rect,
+        15,
+        Some(Color32::from_rgb(30, 215, 96)),
+        dl_hover,
+    );
+    ui.painter().text(
+        dl_rect.center(),
+        Align2::CENTER_CENTER,
+        "⬇ Download Playlist",
+        FontId::proportional(11.5),
+        if dl_hover { ACCENT } else { TEXT },
+    );
+    if dl_resp.clicked() {
+        action = PlaylistDetailHeroAction::DownloadPlaylist;
+    }
+
     action
 }
 
@@ -15646,11 +16161,7 @@ fn playlist_detail_track_row(
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
         );
     } else if hovered {
-        ui.painter().add(Shape::rect_filled(
-            row_rect,
-            egui::CornerRadius::same(6),
-            Color32::from_rgb(36, 36, 36),
-        ));
+        paint_row_hover_glass(ui.painter(), row_rect, 6);
     }
     if dragging {
         ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);

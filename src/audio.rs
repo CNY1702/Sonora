@@ -13,11 +13,11 @@ use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use rodio::cpal;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 
-/// Bytes handed to rodio before playback may begin: 32 KB is ~2 seconds of
-/// M4A audio — enough for symphonia's format probe (container header plus a
-/// first packet) to succeed, so playback starts on the very first network
-/// packets while the background pump keeps streaming the rest.
-pub const STREAM_INITIAL_BYTES: usize = 8 * 1024;
+/// Bytes handed to rodio before playback may begin: 128 KB is the startup
+/// burst — enough for symphonia's format probe (container header plus a
+/// first packet) and several seconds of audio, so playback starts with zero
+/// perceived delay while the parallel Range workers keep filling the buffer.
+pub const STREAM_INITIAL_BYTES: usize = 128 * 1024;
 
 /// How many bytes the format probe may consume before we conclude the
 /// stream is not progressively decodable (e.g. a non-streamable MP4 whose
@@ -45,6 +45,15 @@ struct StreamBufferState {
     max_len: Option<usize>,
     /// Bytes dropped from the front due to the live cap.
     trimmed: usize,
+    /// Highest absolute stream offset written so far. Parallel Range
+    /// workers may finish out of order; `push_at` extends the front of the
+    /// buffer only when a chunk lands exactly at this offset, otherwise the
+    /// chunk is parked in `pending` until the gap is filled.
+    written_to: usize,
+    /// Out-of-order chunks from parallel workers: absolute offset -> bytes.
+    /// Drained by `push_at` as the frontier advances. (Live-cap streams use
+    /// sequential single-pump fetches only, so pending never grows there.)
+    pending: std::collections::HashMap<usize, Vec<u8>>,
 }
 
 /// A growable, thread-shared byte buffer for progressive playback: the
@@ -115,6 +124,43 @@ impl StreamBuffer {
         self.state.lock().unwrap().max_len = Some(bytes);
     }
 
+    /// Parallel-worker side: append a chunk that starts at absolute stream
+    /// offset `offset`. Extends the buffer immediately when the chunk is
+    /// the next contiguous block; otherwise parks it until the gap fills.
+    /// Sequential `push` (offset == end of data) is the common fast path.
+    pub fn push_at(&self, offset: usize, chunk: Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        let frontier = state.written_to;
+        if offset < frontier {
+            // Already covered (overlapping retry): drop.
+            return;
+        }
+        if offset == frontier {
+            state.data.extend_from_slice(&chunk);
+            state.written_to = frontier + chunk.len();
+            // Drain any chunks parked out of order behind this one.
+            let mut next = state.written_to;
+            while let Some(next_chunk) = state.pending.remove(&next) {
+                state.data.extend_from_slice(&next_chunk);
+                next += next_chunk.len();
+            }
+            state.written_to = next;
+            if let Some(cap) = state.max_len {
+                if state.data.len() > cap {
+                    let drop = state.data.len() - cap;
+                    state.data.drain(..drop);
+                    state.trimmed += drop;
+                    state.written_to = state.data.len() + state.trimmed;
+                }
+            }
+        } else {
+            // Gap ahead: park for later (bounded — a stream only has a
+            // handful of in-flight chunks).
+            state.pending.insert(offset, chunk);
+        }
+        self.data_available.notify_all();
+    }
+
     /// Downloader side: mark the buffer complete. Shrinks the backing
     /// `Vec` so excess capacity returns to the allocator immediately —
     /// a completed multi-MB stream would otherwise hold up to ~1MB of
@@ -122,6 +168,16 @@ impl StreamBuffer {
     pub fn finish(&self) {
         let mut state = self.state.lock().unwrap();
         state.finished = true;
+        // Flush any out-of-order parked chunks (defensive; the frontier
+        // normally drains them all before the stream ends).
+        let mut keys: Vec<usize> = state.pending.keys().copied().collect();
+        keys.sort_unstable();
+        for k in keys {
+            if let Some(chunk) = state.pending.remove(&k) {
+                state.data.extend_from_slice(&chunk);
+            }
+        }
+        state.written_to = state.trimmed + state.data.len();
         state.data.shrink_to_fit();
         self.data_available.notify_all();
     }
