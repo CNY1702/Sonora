@@ -176,10 +176,6 @@ impl Library {
         self.tracks.iter().find(|t| t.stable_key() == key)
     }
 
-    /// Append scanned tracks.
-    pub fn extend_tracks(&mut self, mut new_tracks: Vec<Track>) {
-        self.tracks.append(&mut new_tracks);
-    }
 
     /// Remove a single track from the library. Its key intentionally stays
     /// in playlists so re-adding the file restores membership — playback

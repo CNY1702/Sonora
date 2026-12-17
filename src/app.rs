@@ -20,7 +20,7 @@ use crate::sources::{placeholder_sources, Source};
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0, 0, 0); // #000000
 /// Cap on cached thumbnail TextureHandles; oldest entries are evicted so
 /// egui frees unused texture memory.
-const MAX_THUMBNAIL_TEXTURES: usize = 64;
+const MAX_THUMBNAIL_TEXTURES: usize = 120;
 const MAIN_BG: Color32 = Color32::from_rgb(18, 18, 18); // #121212
 const CARD_BG: Color32 = Color32::from_rgb(24, 24, 24); // #181818
 const CARD_HOVER: Color32 = Color32::from_rgb(40, 40, 40); // #282828
@@ -58,6 +58,10 @@ pub enum Page {
     Radio,
     /// Synthetic page shown while the top search box has text.
     Search,
+    /// Full artist profile page (`self.artist_profile_name` holds the name).
+    ArtistProfile,
+    /// Followed Artists grid page (from `state.json`'s `followed_artists`).
+    FollowedArtists,
 }
 
 /// Windows sleep-prevention: hold a thread execution-state lock while music
@@ -145,6 +149,8 @@ fn interleave_groups(groups: Vec<Vec<crate::youtube::OnlineTrack>>) -> Vec<crate
 pub enum NavState {
     Page(Page),
     Search(String),
+    /// Artist profile view keyed by the clean artist name.
+    Artist(String),
 }
 
 /// One entry in the unified playback queue: either a local library track
@@ -284,6 +290,9 @@ pub struct PlayerApp {
     pl_dl_done: usize,
     /// Label of the track currently being downloaded (latest claim).
     pl_dl_current_label: String,
+    /// Most recent batch-download failure reason (shown in the finished
+    /// toast when any entry failed).
+    pl_dl_last_error: Option<String>,
     /// Target folder (also drives the "refresh local tracks" rescan on
     /// completion).
     pl_dl_folder: Option<std::path::PathBuf>,
@@ -720,6 +729,84 @@ pub struct PlayerApp {
     saved_window_size: (Option<f32>, Option<f32>),
     saved_window_pos: (Option<f32>, Option<f32>),
     saved_window_maximized: bool,
+    // --- Artist profiles & follows (v3.2.0) ---
+    /// Artist name shown on the full Artist Profile page (clean, no
+    /// " - Topic" suffix).
+    artist_profile_name: String,
+    /// Followed artists (clean names) persisted to state.json. `Vec` keeps
+    /// follow order for the Followed Artists page.
+    followed_artists: Vec<String>,
+    /// Artist profile cache keyed by lowercase clean name — session memory
+    /// AND persisted to %APPDATA%\Sonora\artist_cache.json, so revisiting
+    /// an artist opens instantaneously with zero CPU spike.
+    artist_cache:
+        std::collections::HashMap<String, crate::youtube::CachedArtistProfile>,
+    /// Artists with a fetch currently running on a background thread.
+    artist_fetching: std::collections::HashSet<String>,
+    /// Artists whose lazy Albums fetch is currently running.
+    artist_albums_fetching: std::collections::HashSet<String>,
+    /// Completed lazy Albums fetches: (artist cache key, releases or error).
+    artist_albums_rx:
+        std::sync::mpsc::Receiver<(String, Result<Vec<crate::youtube::AlbumRelease>, String>)>,
+    artist_albums_tx:
+        std::sync::mpsc::Sender<(String, Result<Vec<crate::youtube::AlbumRelease>, String>)>,
+    /// True once a disk-cache load has been attempted this session.
+    artist_cache_loaded: bool,
+    /// Completed artist profile fetches: (clean name, data or error).
+    artist_rx:
+        std::sync::mpsc::Receiver<(String, Result<crate::youtube::ArtistProfileData, String>)>,
+    artist_tx:
+        std::sync::mpsc::Sender<(String, Result<crate::youtube::ArtistProfileData, String>)>,
+    /// Artist profile tabs: 0 Popular, 1 Albums, 2 In Your Library.
+    artist_profile_tab: usize,
+    /// Open inline Album Detail view inside the Albums tab: the release
+    /// (title / browseId / year / cover) the card click selected.
+    album_detail: Option<crate::youtube::AlbumRelease>,
+    /// Album detail tracklist: fetched from InnerTube /browse on open.
+    album_detail_tracks: Vec<crate::youtube::OnlineTrack>,
+    /// True when the album tracklist fetch FAILED (or returned nothing
+    /// after the InnerTube + yt-dlp attempts): shows the failure message
+    /// instead of a stuck spinner.
+    album_detail_failed: bool,
+    /// "Save as Playlist" feedback on the Album Detail view: (instant of
+    /// the save, success) — drives the brief "✓ Saved" confirmation state.
+    album_save_feedback: Option<std::time::Instant>,
+    /// Followed Artists card currently hovered (drives the page's ambient
+    /// color priority).
+    followed_hover_artist: Option<String>,
+    /// Album pending "Save as Playlist" from a grid card: the release is
+    /// remembered while its tracklist is fetched on a background thread;
+    /// the completion handler creates the playlist on arrival.
+    album_card_save_pending: Option<crate::youtube::AlbumRelease>,
+    /// Per-album "✓ Saved" flash timestamps keyed by browseId.
+    album_card_saved_at: std::collections::HashMap<String, std::time::Instant>,
+    /// Album browseIds with a card-triggered fetch in flight (spinner
+    /// state on the card's `+` button until the save completes).
+    album_card_fetching: std::collections::HashSet<String>,
+    /// Incoming album-detail tracklists: (browseId, tracks or error).
+    album_detail_rx:
+        std::sync::mpsc::Receiver<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
+    album_detail_tx:
+        std::sync::mpsc::Sender<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
+    /// Popular tab pagination (15 songs per page).
+    artist_popular_page: usize,
+    /// Popular page size.
+    popular_page_size: usize,
+    /// Cached Popular-tab list (rebuilt only when the artist or the
+    /// artist-cache content changes — not every frame).
+    artist_popular_cache: (String, u64, Vec<ProfileTrack>),
+    /// Monotonic stamp bumped whenever artist-cache content changes, so
+    /// the per-frame Popular list can be reused instead of rebuilt.
+    artist_cache_epoch: u64,
+    /// Wide-banner texture cache (separate from the square thumbnail cache:
+    /// banners need their full aspect ratio preserved, not a center-crop
+    /// square). Keyed by URL; incoming loads arrive on banner_rx.
+    banner_cache: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// Artist name whose banner texture currently occupies banner_cache
+    /// (only the active artist's hero banner is kept in RAM).
+    banner_owner_artist: Option<String>,
+    banner_rx: std::sync::mpsc::Receiver<(String, Vec<u8>, u32, u32)>,
+    banner_tx: std::sync::mpsc::Sender<(String, Vec<u8>, u32, u32)>,
 }
 
 impl Default for PlayerApp {
@@ -753,6 +840,10 @@ impl Default for PlayerApp {
         let (trending_tx, trending_rx) = std::sync::mpsc::channel();
         let (radio_icy_tx, radio_icy_rx) = std::sync::mpsc::channel();
         let (radio_url_fill_tx, radio_url_fill_rx) = std::sync::mpsc::channel();
+        let (artist_tx, artist_rx) = std::sync::mpsc::channel();
+        let (album_detail_tx, album_detail_rx) = std::sync::mpsc::channel();
+        let (banner_tx, banner_rx) = std::sync::mpsc::channel();
+        let (artist_albums_tx, artist_albums_rx) = std::sync::mpsc::channel();
         let monitor_pending: std::sync::Arc<std::sync::atomic::AtomicBool> =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Saved window geometry: seeded here so every playback-state save
@@ -799,6 +890,7 @@ impl Default for PlayerApp {
             pl_dl_total: 0,
             pl_dl_done: 0,
             pl_dl_current_label: String::new(),
+            pl_dl_last_error: None,
             pl_dl_folder: None,
             pl_dl_failed: 0,
             pl_dl_refresh_folder: None,
@@ -956,6 +1048,35 @@ impl Default for PlayerApp {
             saved_window_size: (saved_window_width, saved_window_height),
             saved_window_pos: (saved_window_x, saved_window_y),
             saved_window_maximized: saved_window_maximized,
+            artist_profile_name: String::new(),
+            followed_artists: Vec::new(),
+            artist_cache: std::collections::HashMap::new(),
+            artist_fetching: std::collections::HashSet::new(),
+            artist_albums_fetching: std::collections::HashSet::new(),
+            artist_albums_rx,
+            artist_albums_tx,
+            artist_cache_loaded: false,
+            artist_rx,
+            artist_tx,
+            artist_profile_tab: 0,
+            album_detail: None,
+            album_detail_tracks: Vec::new(),
+            album_detail_failed: false,
+            album_save_feedback: None,
+            followed_hover_artist: None,
+            album_card_save_pending: None,
+            album_card_saved_at: std::collections::HashMap::new(),
+            album_card_fetching: std::collections::HashSet::new(),
+            album_detail_rx,
+            album_detail_tx,
+            artist_popular_page: 0,
+            popular_page_size: 15,
+            artist_popular_cache: (String::new(), 0, Vec::new()),
+            artist_cache_epoch: 0,
+            banner_cache: std::collections::HashMap::new(),
+            banner_owner_artist: None,
+            banner_rx,
+            banner_tx,
         };
         // Minimized-playback monitor: spawned here where the wake-up
         // channel lives (the thread only starts reacting once the egui
@@ -1276,6 +1397,7 @@ impl PlayerApp {
             last_radio_station_id: self.radio_active_station.as_ref().map(|s| s.id.clone()),
             last_radio_playing: self.radio_should_play,
             lyrics,
+            followed_artists: self.followed_artists.clone(),
         }
     }
 
@@ -1320,6 +1442,512 @@ impl PlayerApp {
     /// Write the current state to disk (called after every relevant change).
     fn save_state(&self) {
         crate::persist::save_state(&self.build_state());
+    }
+
+    // ------------------------------------------------------------------
+    // Artist profiles & follows (v3.2.0)
+    // ------------------------------------------------------------------
+
+    /// True when `name` (already clean) is followed.
+    fn is_following(&self, name: &str) -> bool {
+        self.followed_artists.iter().any(|a| a == name)
+    }
+
+    /// Toggle the follow state for an artist (persists immediately, order
+    /// preserved: newest follow appended).
+    fn toggle_follow_artist(&mut self, name: &str) {
+        let clean = clean_profile_artist(name);
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .followed_artists
+            .iter()
+            .position(|a| a == &clean)
+        {
+            self.followed_artists.remove(pos);
+        } else {
+            self.followed_artists.push(clean.clone());
+        }
+        self.save_state();
+    }
+
+    /// Number of library tracks (playlists + liked + local library) whose
+    /// clean artist matches `name`.
+    fn library_artist_count(&self, name: &str) -> usize {
+        let target = name.to_lowercase();
+        let mut count = 0usize;
+        let matches = |artist: &str| {
+            clean_profile_artist(artist).to_lowercase() == target
+        };
+        for track in self.library.tracks.iter() {
+            if matches(&track.artist) {
+                count += 1;
+            }
+        }
+        for key in &self.online_liked {
+            if let Some(t) = self.online_tracks.get(&format!("yt:{key}")) {
+                if matches(&t.channel) {
+                    count += 1;
+                }
+            }
+        }
+        for pl in &self.library.playlists {
+            for (_k, t) in pl.resolve_full(&self.library, &self.online_tracks) {
+                if matches(&t.artist) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// All library tracks matching `name` as (stable key, Track) pairs:
+    /// local library tracks, liked online tracks, and every playlist's
+    /// resolved rows (deduplicated by key).
+    fn library_tracks_for_artist(&self, name: &str) -> Vec<(String, Track)> {
+        let target = name.to_lowercase();
+        let matches = |artist: &str| {
+            !artist.is_empty()
+                && artist != "Unknown Artist"
+                && artist != "Unknown artist"
+                && clean_profile_artist(artist).to_lowercase() == target
+        };
+        let mut out: Vec<(String, Track)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for track in self.library.tracks.iter() {
+            if matches(&track.artist) {
+                let key = track.stable_key();
+                if seen.insert(key.clone()) {
+                    out.push((key, track.clone()));
+                }
+            }
+        }
+        for key in &self.online_liked {
+            if let Some(t) = self.online_tracks.get(&format!("yt:{key}")) {
+                if matches(&t.channel) {
+                    let k = format!("yt:{}", t.id);
+                    if seen.insert(k.clone()) {
+                        out.push((k, track_from_online(t)));
+                    }
+                }
+            }
+        }
+        for pl in &self.library.playlists {
+            for (k, t) in pl.resolve_full(&self.library, &self.online_tracks) {
+                if matches(&t.artist) && seen.insert(k.clone()) {
+                    out.push((k, t));
+                }
+            }
+        }
+        out
+    }
+
+    /// Make sure a background fetch is running (or cached) for `name`.
+    /// Library tracks render instantly regardless; this only feeds the
+    /// online discography / avatar / subscriber header. The disk cache
+    /// (artist_cache.json) is consulted first: a hit serves the profile
+    /// with zero yt-dlp work. Only the FAST fetch (avatar + Popular
+    /// tracks) runs here; Albums are fetched lazily on tab click via
+    /// `ensure_artist_albums`.
+    fn ensure_artist_fetch(&mut self, name: &str) {
+        let clean = clean_profile_artist(name);
+        if clean.is_empty() {
+            return;
+        }
+        let key = clean.to_lowercase();
+        // One-time disk hydration per session.
+        if !self.artist_cache_loaded {
+            self.artist_cache_loaded = true;
+            if self.artist_cache.is_empty() {
+                if let Some(disk) = crate::youtube::load_artist_cache() {
+                    self.artist_cache = disk;
+                }
+            }
+        }
+        if let Some(entry) = self.artist_cache.get(&key) {
+            let fresh = entry.fetched_at
+                + crate::youtube::ARTIST_CACHE_TTL_SECS
+                > std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+            if fresh {
+                return;
+            }
+        }
+        if self.artist_cache.contains_key(&key) || self.artist_fetching.contains(&key) {
+            return;
+        }
+        let Some((cmd, _)) = self.ytdlp.clone() else {
+            // No yt-dlp: cache a data-less profile so we don't retry every
+            // frame; the page still shows library tracks.
+            self.artist_cache.insert(
+                key,
+                crate::youtube::CachedArtistProfile {
+                    data: Default::default(),
+                    albums_loaded: false,
+                    fetched_at: 0,
+                    album_tracks: std::collections::HashMap::new(),
+                },
+            );
+            return;
+        };
+        self.artist_fetching.insert(key.clone());
+        let tx = self.artist_tx.clone();
+        std::thread::spawn(move || {
+            let data = crate::youtube::fetch_artist_profile(&cmd, &clean);
+            let _ = tx.send((key, Ok(data)));
+        });
+    }
+
+    /// Lazy Albums fetch: ONLY runs when the user opens the Albums /
+    /// Releases tab (and only once per artist; the result is folded into
+    /// the cached profile and persisted). Non-blocking, one background
+    /// thread.
+    fn ensure_artist_albums(&mut self, name: &str) {
+        let clean = clean_profile_artist(name);
+        if clean.is_empty() {
+            return;
+        }
+        let key = clean.to_lowercase();
+        // Cached + albums already loaded: nothing to do.
+        if let Some(entry) = self.artist_cache.get(&key) {
+            if entry.albums_loaded || !entry.data.album_releases.is_empty() {
+                return;
+            }
+        }
+        if self.artist_albums_fetching.contains(&key) {
+            return;
+        }
+        let Some((cmd, _)) = self.ytdlp.clone() else {
+            return;
+        };
+        self.artist_albums_fetching.insert(key.clone());
+        let tx = self.artist_albums_tx.clone();
+        std::thread::spawn(move || {
+            let releases = crate::youtube::fetch_artist_albums(&cmd, &clean);
+            let _ = tx.send((key, Ok(releases)));
+        });
+    }
+
+    /// Drain lazy Albums fetch results into the cached profile (and disk).
+    fn poll_artist_albums(&mut self) {
+        let mut changed = false;
+        while let Ok((key, result)) = self.artist_albums_rx.try_recv() {
+            self.artist_albums_fetching.remove(&key);
+            if let Ok(releases) = result {
+                let entry = self
+                    .artist_cache
+                    .entry(key)
+                    .or_insert_with(|| crate::youtube::CachedArtistProfile {
+                        data: Default::default(),
+                        albums_loaded: false,
+                        fetched_at: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                        album_tracks: std::collections::HashMap::new(),
+                    });
+                entry.data.album_releases = releases;
+                entry.albums_loaded = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_artist_cache();
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Write the artist cache to disk (best-effort, throttled to when
+    /// content actually changed).
+    fn persist_artist_cache(&self) {
+        crate::youtube::save_artist_cache(&self.artist_cache);
+    }
+
+
+    /// Clear the inline Album Detail state entirely: the Albums tab always
+    /// re-opens on the main albums grid when the artist changes, another
+    /// profile tab is selected, or history steps back/forward.
+    fn clear_album_detail(&mut self) {
+        self.album_detail = None;
+        self.album_detail_tracks.clear();
+        self.album_detail_failed = false;
+        self.album_save_feedback = None;
+    }
+
+    /// Create a new playlist from the currently loaded album detail
+    /// tracks (named after the album; "(2)", "(3)"... on collisions),
+    /// persist to state.json, and flash the confirmation state.
+    fn save_album_as_playlist(&mut self) {
+        let Some(release) = self.album_detail.clone() else {
+            return;
+        };
+        let tracks = self.album_detail_tracks.clone();
+        self.save_release_as_playlist(&release, tracks);
+        self.album_save_feedback = Some(std::time::Instant::now());
+    }
+
+    /// Create a new playlist from an album release + its tracklist
+    /// (named after the album; "(2)", "(3)"... on collisions), persist to
+    /// state.json, and toast the result. Shared by the Album Detail button
+    /// and the album cards' corner `+`.
+    fn save_release_as_playlist(
+        &mut self,
+        release: &crate::youtube::AlbumRelease,
+        tracks: Vec<crate::youtube::OnlineTrack>,
+    ) {
+        if tracks.is_empty() {
+            self.toast = Some((
+                format!(
+                    "Could not save '{}' — album tracks are still loading",
+                    release.title
+                ),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        // Unique playlist name: "<Album>", "<Album> (2)", ...
+        let mut name = release.title.clone();
+        let mut suffix = 2usize;
+        while self.library.playlists.iter().any(|p| p.name == name) {
+            name = format!("{} ({})", release.title, suffix);
+            suffix += 1;
+        }
+        for t in &tracks {
+            self.online_tracks
+                .entry(format!("yt:{}", t.id))
+                .or_insert_with(|| t.clone());
+        }
+        self.library.playlists.push(crate::library::Playlist {
+            name: name.clone(),
+            color: self.next_playlist_color(),
+            track_keys: tracks.iter().map(|t| format!("yt:{}", t.id)).collect(),
+        });
+        self.save_state();
+        self.toast = Some((
+            format!(
+                "Saved album '{}' as playlist \"{}\"",
+                release.title, name
+            ),
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// Open the inline Album Detail view for a release card: the card's
+    /// release is stored, the tracklist fetched from InnerTube /browse
+    /// (background, yt-dlp fallback) and rendered as Liquid Glass rows.
+    fn open_album_detail(&mut self, release: crate::youtube::AlbumRelease) {
+        let browse_id = release.playlist_id.clone();
+        self.album_detail = Some(release);
+        self.album_detail_tracks.clear();
+        self.album_detail_failed = false;
+        self.album_save_feedback = None;
+        // Disk cache hit: instant open, zero network.
+        let artist_key = self.artist_profile_name.to_lowercase();
+        let cached_tracks = self
+            .artist_cache
+            .get(&artist_key)
+            .and_then(|e| e.album_tracks.get(&browse_id))
+            .cloned();
+        if let Some(tracks) = cached_tracks {
+            self.album_detail_tracks = tracks;
+            return;
+        }
+        // InnerTube primary (fast, HTTPS).
+        let tx = self.album_detail_tx.clone();
+        let id_inner = browse_id.clone();
+        std::thread::spawn(move || {
+            let result = crate::youtube::innertube_album_tracks(&id_inner);
+            let _ = tx.send((id_inner, result));
+        });
+    }
+
+    /// Drain album-detail tracklist fetches (deduped against the open
+    /// album; a response for a CLOSED album is dropped).
+    fn poll_album_detail(&mut self) {
+        let mut changed = false;
+        while let Ok((browse_id, result)) = self.album_detail_rx.try_recv() {
+            let open_id = self
+                .album_detail
+                .as_ref()
+                .map(|r| r.playlist_id.clone())
+                .unwrap_or_default();
+            if open_id != browse_id {
+                // A card-triggered fetch for a closed album still completes:
+                // finish the pending save, clear the spinner, drop the rest.
+                let pending_match = self
+                    .album_card_save_pending
+                    .as_ref()
+                    .map(|r| r.playlist_id == browse_id)
+                    .unwrap_or(false);
+                if pending_match {
+                    if let Some(release) = self.album_card_save_pending.take() {
+                        self.album_card_fetching.remove(&release.playlist_id);
+                        if let Ok(tracks) = &result {
+                            if !tracks.is_empty() {
+                                self.save_release_as_playlist(&release, tracks.clone());
+                                self.album_card_saved_at.insert(
+                                    release.playlist_id.clone(),
+                                    std::time::Instant::now(),
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            match result {
+                Ok(tracks) if tracks.is_empty() => {
+                    // InnerTube parsed fine but the album shelf was empty
+                    // (a normal outcome, not a network failure): mark done
+                    // with the clean empty state — yt-dlp fallback is
+                    // reserved for real errors only.
+                    self.album_detail_failed = true;
+                    changed = true;
+                }
+                Ok(tracks) => {
+                    // Register in the online registry so play/queue works.
+                    for t in &tracks {
+                        self.online_tracks
+                            .entry(format!("yt:{}", t.id))
+                            .or_insert_with(|| t.clone());
+                    }
+                    // A grid-card "Save as Playlist" was waiting on THIS
+                    // album's fetch: create the playlist and flash "✓".
+                    let pending_match = self
+                        .album_card_save_pending
+                        .as_ref()
+                        .map(|r| r.playlist_id == browse_id)
+                        .unwrap_or(false);
+                    if pending_match {
+                        if let Some(release) = self.album_card_save_pending.take() {
+                            self.save_release_as_playlist(&release, tracks.clone());
+                            self.album_card_fetching.remove(&release.playlist_id);
+                            self.album_card_saved_at.insert(
+                                release.playlist_id.clone(),
+                                std::time::Instant::now(),
+                            );
+                        }
+                    }
+                    // Persist the tracklist into the artist cache so
+                    // reopening this album is instant.
+                    let artist_key = self.artist_profile_name.to_lowercase();
+                    let entry = self
+                        .artist_cache
+                        .entry(artist_key)
+                        .or_insert_with(|| crate::youtube::CachedArtistProfile {
+                            data: Default::default(),
+                            albums_loaded: false,
+                            fetched_at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                            album_tracks: std::collections::HashMap::new(),
+                        });
+                    entry.album_tracks.insert(browse_id.clone(), tracks.clone());
+                    self.persist_artist_cache();
+                    self.album_detail_tracks = tracks;
+                    changed = true;
+                }
+                Err(_) => {
+                    // Real InnerTube failure (HTTP/network): silent yt-dlp
+                    // flat fallback once; if that errors too, surface the
+                    // failure state.
+                    if let Some((cmd, _)) = self.ytdlp.clone() {
+                        let tx = self.album_detail_tx.clone();
+                        std::thread::spawn(move || {
+                            let tracks =
+                                crate::youtube::fetch_playlist_tracks(&cmd, &browse_id);
+                            let _ = tx.send((browse_id, Ok(tracks)));
+                        });
+                    } else {
+                        self.album_detail_failed = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Open an album/release card: fetch its playlist tracks on a
+
+    /// Drain completed artist profile fetches into the session cache.
+    fn poll_artist_fetches(&mut self) {
+        let mut changed = false;
+        while let Ok((key, result)) = self.artist_rx.try_recv() {
+            self.artist_fetching.remove(&key);
+            let data = result.ok().filter(|d| !d.top_tracks.is_empty());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            // Preserve albums_loaded when a refresh overwrites an existing
+            // entry (the refresh only carries Popular tracks + avatar).
+            let albums_loaded = self
+                .artist_cache
+                .get(&key)
+                .map(|e| e.albums_loaded)
+                .unwrap_or(false);
+            self.artist_cache.insert(
+                key,
+                crate::youtube::CachedArtistProfile {
+                    data: data.unwrap_or_default(),
+                    albums_loaded,
+                    fetched_at: now,
+                    album_tracks: std::collections::HashMap::new(),
+                },
+            );
+            self.artist_cache_epoch = self.artist_cache_epoch.wrapping_add(1);
+            changed = true;
+        }
+        if changed {
+            self.persist_artist_cache();
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Cached profile for the current artist profile page (keyed by
+    /// lowercase clean name); None while loading / unavailable.
+    fn artist_profile_data(&self) -> Option<&crate::youtube::ArtistProfileData> {
+        let key = self.artist_profile_name.to_lowercase();
+        self.artist_cache.get(&key).map(|e| &e.data)
+    }
+
+    /// The artist name to seed the Search-page "Top Artist" card from:
+    /// the first result's channel when it looks like a real match for the
+    /// query (clean name, not a placeholder).
+    fn top_artist_for_search(&self) -> Option<String> {
+        let query = self.search_text.trim().to_lowercase();
+        if query.is_empty() {
+            return None;
+        }
+        let first = self.online_results.first()?;
+        let artist = clean_profile_artist(&first.channel);
+        if artist.is_empty() || artist == "Unknown artist" {
+            return None;
+        }
+        // Trust the top hit's artist when the query approximates it OR the
+        // query is very short (YouTube Music already matched the artist).
+        let artist_lower = artist.to_lowercase();
+        if artist_lower.contains(&query)
+            || query.contains(&artist_lower)
+            || query.len() <= 24
+        {
+            Some(artist)
+        } else {
+            None
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1762,6 +2390,14 @@ impl PlayerApp {
         self.player.muted = saved.muted;
         self.ui_scale = saved.ui_scale.clamp(0.80, 1.50);
         self.pre_mute_volume = self.player.volume;
+        // Followed artists: clean names (defensive strip of any legacy
+        // " - Topic" suffix), order preserved.
+        self.followed_artists = saved
+            .followed_artists
+            .iter()
+            .map(|name| name.strip_suffix(" - Topic").unwrap_or(name).trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect();
         // Restore the saved output device BEFORE the playback session so the
         // saved track (and any stream dispatch) lands on the user's chosen
         // device. When the saved device no longer exists (unplugged
@@ -2180,6 +2816,36 @@ impl PlayerApp {
         self.nav_index = self.nav_history.len() - 1;
     }
 
+    /// Explicit user navigation to an artist profile with the given (raw)
+    /// artist name; the name is cleaned of the " - Topic" suffix before it
+    /// becomes the view's identity, and the background fetch is armed.
+    fn navigate_to_artist(&mut self, artist: String) {
+        if self.nav_restoring {
+            return;
+        }
+        // Leaving a search clears its query (same rule as navigate_to).
+        if self.page == Page::Search {
+            self.search_text.clear();
+            self.last_dispatched_query.clear();
+        }
+        self.page = Page::ArtistProfile;
+        self.artist_profile_name = clean_profile_artist(&artist);
+        self.artist_profile_tab = 0;
+        self.artist_popular_page = 0;
+        self.clear_album_detail();
+        let state = NavState::Artist(self.artist_profile_name.clone());
+        if self.nav_history.last() == Some(&state) && self.nav_index == self.nav_history.len() - 1
+        {
+            return;
+        }
+        self.nav_history.truncate(self.nav_index + 1);
+        self.nav_history.push(state);
+        self.nav_index = self.nav_history.len() - 1;
+        // Library tracks render immediately; the online discography loads
+        // in the background.
+        self.ensure_artist_fetch(&self.artist_profile_name.clone());
+    }
+
     /// Step back in history; returns true when the view changed.
     fn nav_back(&mut self) -> bool {
         if self.nav_index == 0 {
@@ -2231,6 +2897,23 @@ impl PlayerApp {
                     // navigation: keep the forward stack intact.
                     self.suppress_next_nav_push = true;
                 }
+            }
+            NavState::Artist(name) => {
+                // Leaving a search clears its query.
+                if self.page == Page::Search {
+                    self.search_text.clear();
+                    self.last_dispatched_query.clear();
+                }
+                self.page = Page::ArtistProfile;
+                if self.artist_profile_name != name {
+                    self.artist_profile_name = name.clone();
+                    self.artist_profile_tab = 0;
+                    self.artist_popular_page = 0;
+                }
+                // Back/Forward into an artist always lands on the main
+                // albums grid — never inside a stale album detail view.
+                self.clear_album_detail();
+                self.ensure_artist_fetch(&name);
             }
         }
         self.nav_restoring = false;
@@ -3386,8 +4069,9 @@ impl PlayerApp {
                 match outcome {
                     crate::youtube::PlaylistDownloadOutcome::Done
                     | crate::youtube::PlaylistDownloadOutcome::Skipped => {}
-                    crate::youtube::PlaylistDownloadOutcome::Failed(_) => {
+                    crate::youtube::PlaylistDownloadOutcome::Failed(reason) => {
                         self.pl_dl_failed += 1;
+                        self.pl_dl_last_error = Some(reason);
                     }
                 }
                 if self.pl_dl_done >= self.pl_dl_total {
@@ -3404,7 +4088,12 @@ impl PlayerApp {
                     if total == 1 { "" } else { "s" }
                 )
             } else {
-                format!("Playlist downloaded — {failed} of {total} failed")
+                match &self.pl_dl_last_error {
+                    Some(reason) => format!(
+                        "Playlist downloaded — {failed} of {total} failed ({reason})"
+                    ),
+                    None => format!("Playlist downloaded — {failed} of {total} failed"),
+                }
             });
         }
         if let Some(msg) = toast_msg {
@@ -3471,9 +4160,10 @@ impl PlayerApp {
     }
 
     /// True when an online track is already a member of at least one
-    /// playlist — matched primarily by its "yt:<video_id>" key, with a
-    /// normalized title+artist fallback so locally-downloaded copies also
-    /// count. Drives the green `+` badge on search-result rows.
+    /// playlist — matched by its "yt:<video_id>" key OR a normalized
+    /// (title, artist) pair, so tracks added from Search, Radio, or
+    /// playlists all match even when their id/URL format differs. Drives
+    /// the highlighted `+` badge on search-result rows.
     fn track_in_any_playlist(&self, video_id: &str, title: &str) -> bool {
         let yt_key = format!("yt:{video_id}");
         let clean_title = crate::lyrics::clean_search_title_public(title).to_lowercase();
@@ -3484,14 +4174,126 @@ impl PlayerApp {
             if !clean_title.is_empty() {
                 for key in &pl.track_keys {
                     if let Some(t) = self.library.track_by_key(key) {
-                        // Title fallback (artists differ across YouTube
-                        // uploads; title equality is the useful signal).
+                        // (title, artist) fallback: both must match
+                        // (normalized) so covers/tributes with the same
+                        // title by another artist don't false-positive.
                         let pl_title = crate::lyrics::clean_search_title_public(&t.title)
                             .to_lowercase();
-                        if pl_title == clean_title {
+                        if pl_title != clean_title {
+                            continue;
+                        }
+                        if let Some(video_artist) = self
+                            .online_tracks
+                            .get(&yt_key)
+                            .map(|ot| clean_profile_artist(&ot.channel).to_lowercase())
+                            .filter(|a| !a.is_empty())
+                        {
+                            let pl_artist = clean_profile_artist(&t.artist).to_lowercase();
+                            if pl_artist == video_artist
+                                || pl_artist.contains(&video_artist)
+                                || video_artist.contains(&pl_artist)
+                            {
+                                return true;
+                            }
+                        } else {
+                            // No known artist for the video: title-only.
                             return true;
                         }
+                    } else if key.starts_with("yt:") {
+                        // Online-only playlist row: compare against the
+                        // registry metadata.
+                        if let Some(ot) = self.online_tracks.get(key) {
+                            let pl_title = crate::lyrics::clean_search_title_public(&ot.title)
+                                .to_lowercase();
+                            if pl_title == clean_title {
+                                return true;
+                            }
+                        }
                     }
+                }
+            }
+        }
+        false
+    }
+
+    /// Known duration for an online track when InnerTube omitted it:
+    /// video-id match against the online registry, then a normalized
+    /// (title, artist) sweep over the registry and library. Returns 0 when
+    /// nothing matches.
+    fn known_duration_for(&self, video_id: &str, title: &str, artist: &str) -> u32 {
+        if let Some(ot) = self.online_tracks.get(&format!("yt:{video_id}")) {
+            if ot.duration_secs > 0 {
+                return ot.duration_secs;
+            }
+        }
+        let clean_title = crate::lyrics::clean_search_title_public(title).to_lowercase();
+        let clean_artist = clean_profile_artist(artist).to_lowercase();
+        if clean_title.is_empty() {
+            return 0;
+        }
+        for ot in self.online_tracks.values() {
+            if ot.duration_secs == 0 {
+                continue;
+            }
+            let t = crate::lyrics::clean_search_title_public(&ot.title).to_lowercase();
+            let a = clean_profile_artist(&ot.channel).to_lowercase();
+            if t == clean_title
+                && !a.is_empty()
+                && (a == clean_artist || a.contains(&clean_artist) || clean_artist.contains(&a))
+            {
+                return ot.duration_secs;
+            }
+        }
+        for t in self.library.tracks.iter() {
+            if t.duration_secs == 0 {
+                continue;
+            }
+            let lt = crate::lyrics::clean_search_title_public(&t.title).to_lowercase();
+            let la = clean_profile_artist(&t.artist).to_lowercase();
+            if lt == clean_title
+                && !la.is_empty()
+                && (la == clean_artist || la.contains(&clean_artist) || clean_artist.contains(&la))
+            {
+                return t.duration_secs;
+            }
+        }
+        0
+    }
+
+    /// Normalized (title, artist) membership check used by the artist
+    /// profile rows: matches any playlist row with the same cleaned title
+    /// and artist (either direction containment on the artist).
+    fn playlist_contains_title_artist(&self, title: &str, artist: &str) -> bool {
+        let clean_title = crate::lyrics::clean_search_title_public(title).to_lowercase();
+        let clean_artist = clean_profile_artist(artist).to_lowercase();
+        if clean_title.is_empty() {
+            return false;
+        }
+        for pl in &self.library.playlists {
+            for key in &pl.track_keys {
+                let (pl_title, pl_artist) = if let Some(t) = self.library.track_by_key(key) {
+                    (
+                        crate::lyrics::clean_search_title_public(&t.title).to_lowercase(),
+                        clean_profile_artist(&t.artist).to_lowercase(),
+                    )
+                } else if let Some(ot) = self.online_tracks.get(key) {
+                    (
+                        crate::lyrics::clean_search_title_public(&ot.title).to_lowercase(),
+                        clean_profile_artist(&ot.channel).to_lowercase(),
+                    )
+                } else {
+                    continue;
+                };
+                if pl_title != clean_title {
+                    continue;
+                }
+                if clean_artist.is_empty()
+                    || pl_artist.is_empty()
+                    || pl_artist == clean_artist
+                    || pl_artist.contains(&clean_artist)
+                    || clean_artist.contains(&pl_artist)
+                {
+                    return true;
                 }
             }
         }
@@ -3516,8 +4318,8 @@ impl PlayerApp {
                         std::time::Instant::now(),
                     ));
                 }
-                crate::youtube::DownloadOutcome::Failed(err) => {
-                    self.online_error = Some(format!("Save failed: {err}"));
+                crate::youtube::DownloadOutcome::Failed => {
+                    self.online_error = Some("Save failed (see log)".to_owned());
                 }
             }
             if let Some(ctx) = &self.egui_ctx {
@@ -3787,6 +4589,64 @@ impl PlayerApp {
     /// accent cache; local tracks have no cover art so they fall through).
     /// Falls back to a deep charcoal-emerald when nothing plays or the
     /// accent hasn't been computed yet.
+    /// Strict dynamic-background priority for the ambient gradient:
+    /// 1. Album Detail open -> the album cover's dominant color.
+    /// 2. Artist Profile open -> the artist avatar/banner dominant color.
+    /// 3. Followed Artists page -> the hovered / first followed artist's
+    ///    dominant color.
+    /// 4. Fallback: the currently playing song's accent (and only there).
+    /// The currently playing song NEVER overwrites an artist/album theme.
+    fn page_ambient_accent(&self) -> Option<Color32> {
+        // 1. Album Detail view: album cover accent.
+        if self.page == Page::ArtistProfile && self.album_detail.is_some() {
+            if let Some(release) = &self.album_detail {
+                if let Some(url) = &release.thumbnail_url {
+                    if let Some(Some(c)) = self.thumbnail_accent_color.get(url) {
+                        return Some(*c);
+                    }
+                }
+            }
+        }
+        // 2. Artist Profile: artist avatar/banner accent.
+        if self.page == Page::ArtistProfile && self.album_detail.is_none() {
+            if let Some(data) = self.artist_profile_data() {
+                for url in [data.avatar_url.as_deref(), data.banner_url.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(Some(c)) = self.thumbnail_accent_color.get(url) {
+                        return Some(*c);
+                    }
+                }
+            }
+            return None; // artist page, art not loaded yet: stay neutral.
+        }
+        // 3. Followed Artists page: hovered / first followed artist.
+        if self.page == Page::FollowedArtists && !self.followed_artists.is_empty() {
+            let mut names: Vec<&String> = self.followed_artists.iter().collect();
+            // Hovered artist first (tracked during the grid draw).
+            if let Some(h) = &self.followed_hover_artist {
+                if let Some(pos) = names.iter().position(|n| *n == h) {
+                    names.swap(0, pos);
+                }
+            }
+            for name in names {
+                let key = name.to_lowercase();
+                if let Some(Some(c)) = self
+                    .artist_cache
+                    .get(&key)
+                    .and_then(|e| e.data.avatar_url.as_deref())
+                    .and_then(|url| self.thumbnail_accent_color.get(url))
+                {
+                    return Some(*c);
+                }
+            }
+            return None;
+        }
+        // 4. Outside artist/album views: the playing song's color.
+        self.now_playing_accent()
+    }
+
     fn now_playing_accent(&self) -> Option<Color32> {
         let url = if let Some(online) = &self.online_now_playing {
             Some(
@@ -5274,6 +6134,72 @@ impl PlayerApp {
     /// thread (HTTP GET + decode + 96x96 center-crop RGBA). Returns the
     /// cached texture when ready; `None` means "show the monogram badge".
     /// `ctx` wakes the UI when the image lands.
+    /// Wide-banner texture: loads the URL at its NATIVE aspect (center
+    /// crop to 16:5 banner shape, no square squash) into a dedicated
+    /// cache. Returns None while loading / on failure.
+    fn banner_texture(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        artist: &str,
+    ) -> Option<egui::TextureHandle> {
+        // Single-banner policy: when a DIFFERENT artist's hero requests a
+        // banner (or the profile view is left and re-entered), drop the
+        // previous artist's large texture. Small avatars/thumbnails stay
+        // cached as usual.
+        if self.banner_owner_artist.as_deref() != Some(artist) {
+            self.banner_cache.clear();
+            self.banner_owner_artist = Some(artist.to_owned());
+        }
+        if let Some(cached) = self.banner_cache.get(url) {
+            return cached.clone();
+        }
+        self.banner_cache.insert(url.to_owned(), None);
+        let tx = self.banner_tx.clone();
+        let ctx2 = ctx.clone();
+        let url2 = url.to_owned();
+        std::thread::spawn(move || {
+            let (rgba, w, h) = load_banner_bytes(&url2);
+            let _ = tx.send((url2, rgba, w, h));
+            ctx2.request_repaint();
+        });
+        None
+    }
+
+    /// Drain loaded banner textures into the banner cache.
+    fn poll_banners(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        while let Ok((url, rgba, w, h)) = self.banner_rx.try_recv() {
+            if rgba.is_empty() {
+                continue;
+            }
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            // Raw CPU pixels are consumed by the upload — drop immediately
+            // (only the GPU texture handle is retained).
+            drop(rgba);
+            let handle = ctx.load_texture(
+                format!("banner:{url}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            // LRU cap: a handful of banners covers a browsing session
+            // (640x200x4 = ~512KB each); oldest evicted first.
+            self.banner_cache.insert(url, Some(handle));
+            while self.banner_cache.len() > MAX_BANNER_TEXTURES {
+                if let Some(oldest) = self.banner_cache.keys().next().cloned() {
+                    self.banner_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+
     fn thumbnail_texture(
         &mut self,
         ctx: &egui::Context,
@@ -5303,12 +6229,53 @@ impl PlayerApp {
         &mut self,
         track: &crate::youtube::OnlineTrack,
     ) -> Option<egui::TextureHandle> {
-        let ctx = self.egui_ctx.clone()?;
-        let url = track
+        // Track-id aliased lookup: once a texture exists for a video id it
+        // is always returned (even if the track's URL string drifts), so
+        // Shuffle/Mix queue rebuilds and repaints never blink.
+        self.thumbnail_for_track_id(track)
+    }
+
+    /// Stable alias registry: track id ("yt:<id>" or plain video id) ->
+    /// canonical thumbnail URL that produced its loaded texture. Playlist /
+    /// queue / shuffle recomputation passes the SAME track object with the
+    /// same URL, but OnlineTrack clones from different sources can carry
+    /// slightly different URLs (auto-heal refreshes them) — aliasing by
+    /// track id means an already-loaded texture is always found, so
+    /// thumbnails never blink back to monogram placeholders during queue
+    /// updates, and re-requests are never issued for loaded tracks.
+    fn thumbnail_for_track_id(&mut self, track: &crate::youtube::OnlineTrack) -> Option<egui::TextureHandle> {
+        // 1) Alias hit: a texture already registered for this video id is
+        //    returned DIRECTLY — no URL re-derivation, no cache lookup that
+        //    could miss, no re-request. This is what kills the Shuffle/Mix
+        //    blink: queue reshuffles re-pass the same tracks every frame
+        //    and always land on the same loaded TextureHandle.
+        let alias_key = format!("tid:{}", track.id);
+        if let Some(Some(tex)) = self.thumbnail_cache.get(&alias_key) {
+            return Some(tex.clone());
+        }
+        // 2) Canonical URL: the track's own URL, else the ytimg convention.
+        let canonical = track
             .thumbnail_url
             .clone()
             .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id));
-        self.thumbnail_texture(&ctx, &url, &track.title)
+        let texture = self.thumbnail_texture_for_url(&canonical, &track.title);
+        if let Some(tex) = &texture {
+            // First successful load: register the alias so every future
+            // frame (and any URL drift on cloned track metadata) resolves
+            // through step 1 and can never flash the monogram again.
+            if !self.thumbnail_cache.contains_key(&alias_key) {
+                self.thumbnail_cache_insert(alias_key, Some(tex.clone()));
+            }
+        }
+        texture
+    }
+
+    /// URL-keyed thumbnail load WITHOUT changing the canonical URL: same
+    /// cache/store path as `thumbnail_for`, just an explicit-url entry
+    /// point used by the track-id alias path above.
+    fn thumbnail_texture_for_url(&mut self, url: &str, fallback_seed: &str) -> Option<egui::TextureHandle> {
+        let ctx = self.egui_ctx.clone()?;
+        self.thumbnail_texture(&ctx, url, fallback_seed)
     }
 
     /// Insert into `thumbnail_cache`, evicting the oldest entry when the
@@ -5336,16 +6303,16 @@ impl PlayerApp {
                 // Load failed: keep the None marker (monogram fallback).
                 continue;
             }
-            // Vibrant accent via true HSV filtering: keep only colorful,
-            // mid-brightness pixels (saturation >= 0.25, 0.20 <= value <=
-            // 0.92) so white backgrounds and dark shadows can't wash the
-            // result into muddy grey/olive. Dominant hue bucket averaged,
-            // then S clamped to 0.55-0.75 and V to 0.65-0.80 so pinks,
-            // blues, and yellows stay true to the cover art.
-            let mut buckets: std::collections::HashMap<u8, (u64, u64, u64, u64)> =
-                std::collections::HashMap::new();
-            for y in (0..h as usize).step_by(8) {
-                for x in (0..w as usize).step_by(8) {
+            // Vibrant dominant-color extraction: skip near-black, near-
+            // white, and low-saturation pixels outright, weight each hue
+            // bucket by saturation x brightness (so vivid pixels dominate
+            // grey ones), and take the brightest vivid hue — clamped into
+            // the dark-theme vibrancy band so blue stays blue and red
+            // stays red instead of collapsing to olive-brown.
+            let mut buckets: std::collections::HashMap<u8, (u64, u64, u64, f32)> =
+                std::collections::HashMap::new(); // hue -> (r,g,b, weight)
+            for y in (0..h as usize).step_by(6) {
+                for x in (0..w as usize).step_by(6) {
                     let idx = (y * w as usize + x) * 4;
                     if idx + 2 >= rgba.len() {
                         continue;
@@ -5358,7 +6325,8 @@ impl PlayerApp {
                     let delta = max - min;
                     let value = max;
                     let sat = if max <= 0.0 { 0.0 } else { delta / max };
-                    if sat < 0.25 || value < 0.20 || value > 0.92 {
+                    // Skip the wash-outs: near-black, near-white, greys.
+                    if sat < 0.18 || value < 0.15 || value > 0.94 {
                         continue;
                     }
                     let hue_deg = if delta <= 0.0 {
@@ -5371,22 +6339,27 @@ impl PlayerApp {
                         60.0 * (rf - gf) / delta + 240.0
                     };
                     let hue = (hue_deg / 15.0) as u8;
-                    let e = buckets.entry(hue).or_insert((0, 0, 0, 0));
+                    // Weight: saturation x brightness^0.8 — vivid bright
+                    // pixels dominate muted/dark ones.
+                    let weight = sat * value.powf(0.8);
+                    let e = buckets.entry(hue).or_insert((0, 0, 0, 0.0));
                     e.0 += pr as u64;
                     e.1 += pg as u64;
                     e.2 += pb as u64;
-                    e.3 += 1;
+                    e.3 += weight;
                 }
             }
             if !buckets.is_empty() {
+                // Highest saturation-weighted hue wins (not the most
+                // frequent grey).
                 let accent = buckets
                     .values()
-                    .max_by_key(|e| e.3)
-                    .map(|(r, g, b, cnt)| {
+                    .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(r, g, b, _weight)| {
                         let (rf, gf, bf) = (
-                            (*r / cnt) as f32 / 255.0,
-                            (*g / cnt) as f32 / 255.0,
-                            (*b / cnt) as f32 / 255.0,
+                            (*r as f32 / 255.0),
+                            (*g as f32 / 255.0),
+                            (*b as f32 / 255.0),
                         );
                         let max = rf.max(gf).max(bf);
                         let min = rf.min(gf).min(bf);
@@ -5401,7 +6374,8 @@ impl PlayerApp {
                             60.0 * (rf - gf) / delta + 240.0
                         };
                         let sat = if max <= 0.0 { 0.0 } else { delta / max };
-                        let sat = sat.clamp(0.55, 0.75);
+                        // Dark Liquid Glass vibrancy band: rich but not neon.
+                        let sat = sat.clamp(0.60, 0.82);
                         let value = value_clamp(max);
                         hsv_to_rgb(hue_deg, sat, value)
                     });
@@ -6469,12 +7443,66 @@ impl PlayerApp {
 // Custom-drawn widgets
 // ---------------------------------------------------------------------------
 
+/// Download and decode a BANNER image URL at its NATURAL aspect ratio:
+/// NO cropping at all — the full frame is downscaled proportionally to at
+/// most 1600px wide (the hero displays ~1300px wide, so this stays crisp
+/// without holding huge 2000px+ RGBA buffers in RAM). `([], 0, 0)` on
+/// failure.
+fn load_banner_bytes(url: &str) -> (Vec<u8>, u32, u32) {
+    const MAX_W: u32 = 1280;
+    let empty = (Vec::new(), 0u32, 0u32);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
+        .user_agent("rustify-player/0.1.0")
+        .build()
+        .into();
+    let Ok(mut response) = agent.get(url).call() else {
+        return empty;
+    };
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    if response.body_mut().as_reader().read_to_end(&mut bytes).is_err() {
+        return empty;
+    }
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return empty;
+    };
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return empty;
+    }
+    // Proportional downscale to MAX_W wide (no crop, aspect preserved).
+    let (sw, sh) = if w > MAX_W {
+        let sh = ((h as f64) * (MAX_W as f64 / w as f64)).round() as u32;
+        (MAX_W, sh.max(1))
+    } else {
+        (w, h)
+    };
+    let scaled = if (sw, sh) != (w, h) {
+        img.resize_exact(sw, sh, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = scaled.into_rgba8().into_raw();
+    (rgba, sw, sh)
+}
+
 /// Download and decode an image URL into a 128x128 center-cropped RGBA
 /// buffer `(rgba, width, height)`; `([], 0, 0)` on any failure (network,
 /// decode). The 128x128 square stays crisp at 40px rows and 160px hero
 /// cards while costing ~93% less RAM/VRAM than a 480px source texture.
 fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
+    // 128px output covers list rows; the pre-crop source is capped at
+    // 256px so decode buffers stay small (64KB blobs on disk, no 500px+
+    // RGBA held in RAM).
     const TARGET: u32 = 128;
+    const SOURCE_MAX: u32 = 256;
     let empty = (Vec::new(), 0u32, 0u32);
 
     // Disk cache: processed 128x128 RGBA blobs stored under
@@ -6519,6 +7547,14 @@ fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
     if w == 0 || h == 0 {
         return empty;
     }
+    // Downscale oversized sources BEFORE cropping: decode buffers never
+    // exceed what the UI displays (256px cap per spec).
+    let img = if w > SOURCE_MAX || h > SOURCE_MAX {
+        img.resize(SOURCE_MAX, SOURCE_MAX, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let (w, h) = (img.width(), img.height());
     let side = w.min(h);
     let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
     let scaled = cropped.resize_exact(
@@ -6568,6 +7604,8 @@ fn thumbnail_disk_path(url: &str) -> std::path::PathBuf {
 /// downscaled here so cover art never occupies more than
 /// 128x128x4 = 64 KB of GPU/RAM.
 const THUMBNAIL_MAX_SIDE: u32 = 128;
+/// Upper bound on cached wide-banner textures (~512KB each).
+const MAX_BANNER_TEXTURES: usize = 8;
 
 /// Draw a track's artwork: the loaded thumbnail texture (rounded corners)
 /// when available, else the colored monogram badge fallback.
@@ -7755,7 +8793,11 @@ impl eframe::App for PlayerApp {
             }
         }
         // Drain yt-dlp background results.
+        self.poll_banners(ctx);
         self.poll_yt_search();
+        self.poll_artist_fetches();
+        self.poll_artist_albums();
+        self.poll_album_detail();
         self.poll_yt_stream();
         self.poll_yt_downloads();
         self.poll_recommendations();
@@ -8024,7 +9066,9 @@ impl PlayerApp {
         } else {
             match (&detail_name, detail_tint) {
                 (Some(_), Some(tint)) => Some(tint),
-                _ => self.now_playing_accent(),
+                // Artist Profile / Album Detail / Followed Artists carry
+                // their own page theme; now-playing only away from them.
+                _ => self.page_ambient_accent(),
             }
         };
         // ALWAYS frame-less: the page background (ambient gradient on
@@ -8132,6 +9176,8 @@ impl PlayerApp {
                             Page::Liked => self.liked_page(ui),
                             Page::Radio => self.radio_page(ui),
                             Page::Search => self.search_page(ui),
+                            Page::ArtistProfile => self.artist_profile_page(ui),
+                            Page::FollowedArtists => self.followed_artists_page(ui),
                         }
                         ui.add_space(16.0);
 
@@ -8205,6 +9251,11 @@ impl PlayerApp {
                 // kept above "Your Library" per the Spotify layout.
                 if sidebar_item(ui, "♥", "Liked Songs", self.page == Page::Liked) {
                     self.navigate_to(Page::Liked);
+                }
+                // Followed Artists directly below Liked Songs (v3.2.0):
+                // a grid of frosted cards for every followed artist.
+                if sidebar_item(ui, "★", "Followed Artists", self.page == Page::FollowedArtists) {
+                    self.navigate_to(Page::FollowedArtists);
                 }
                 // Radio directly below Liked Songs (SYOK-style live radio).
                 // Lyrics state is left untouched — the panel is gated off
@@ -10237,6 +11288,7 @@ ui.add_space(8.0);
                             FontId::proportional(13.5),
                             if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
                         );
+                        let artist_link_hovered = false;
                         // Vertically center the combined two-line text block
                         // (title + 3px gap + artist) against the artwork's
                         // center — and the heart/+ icons, which share the
@@ -10252,8 +11304,47 @@ ui.add_space(8.0);
                         ui.painter().galley(
                             Pos2::new(text_x, block_top + title_galley.size().y + TEXT_GAP),
                             artist_galley.clone(),
-                            if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
+                            if artist_link_hovered { ACCENT } else if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
                         );
+                        // Clickable artist name in the Now Playing bar: a
+                        // hover hitbox over the galley tints it emerald and
+                        // adds the link underline; clicking opens the
+                        // artist profile.
+                        if !online_buffering {
+                            let artist_link_rect = Rect::from_min_size(
+                                Pos2::new(text_x, block_top + title_galley.size().y + TEXT_GAP),
+                                artist_galley.size(),
+                            );
+                            let artist_resp = ui.interact(
+                                artist_link_rect,
+                                Id::new("np-artist-link"),
+                                Sense::click(),
+                            );
+                            // (hover state read directly below; no store)
+                            if artist_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(
+                                            artist_link_rect.left(),
+                                            artist_link_rect.bottom() - 1.0,
+                                        ),
+                                        Pos2::new(
+                                            artist_link_rect.left()
+                                                + artist_galley.size().x.min(160.0),
+                                            artist_link_rect.bottom() - 1.0,
+                                        ),
+                                    ],
+                                    Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+                                );
+                            }
+                            if artist_resp.clicked() {
+                                let name = clean_profile_artist(&track.artist);
+                                if !name.is_empty() {
+                                    self.navigate_to_artist(name);
+                                }
+                            }
+                        }
                         // Heart toggle & "+" add-to-playlist: hidden during live radio.
                         if !self.player.is_live_stream {
                         let heart_rect =
@@ -10822,6 +11913,15 @@ ui.add_space(8.0);
 
 /// Map an online (YouTube) track onto the `Track` shape the bottom bar and
 /// pages already render. Source id 0 (demo) keeps it out of per-folder stats.
+/// Strip a trailing " - Topic" once and trim: the canonical clean artist
+/// identity used for profile views, follows, and cache keys.
+fn clean_profile_artist(name: &str) -> String {
+    name.strip_suffix(" - Topic")
+        .unwrap_or(name)
+        .trim()
+        .to_owned()
+}
+
 fn track_from_online(online: &crate::youtube::OnlineTrack) -> Track {
     Track {
         // Negative-id space: never collides with stable local/demo ids.
@@ -10836,6 +11936,247 @@ fn track_from_online(online: &crate::youtube::OnlineTrack) -> Track {
 }
 
 /// Truncate a string to roughly `max_chars` with an ellipsis.
+/// One row of an artist profile's Popular list: a fetched YouTube Music
+/// track (Popular is online-only — the user's own tracks render in the
+/// "In Your Library" tab as `Track` rows).
+enum ProfileTrack {
+    Online(crate::youtube::ArtistTrack),
+}
+
+/// Click intent on a Popular-tab row.
+#[derive(PartialEq)]
+enum ArtistRowAction {
+    None,
+    Play,
+    ToggleLike,
+    AddToPlaylist,
+    /// Right-click: raise the shared app context menu for this row.
+    ContextMenu,
+}
+
+/// Pill button matching the Liquid Glass style: frosted translucent fill,
+/// 1px rim, emerald fill when `accent`, pointing-hand on hover. Returns
+/// true on click.
+fn glass_pill_button(ui: &mut Ui, label: &str, accent: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), TEXT)
+                .size()
+                .x
+                + 30.0,
+            34.0,
+        ),
+        Sense::click(),
+    );
+    let fill = if accent {
+        Color32::from_rgba_unmultiplied(29, 185, 84, if resp.hovered() { 66 } else { 40 })
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 28 } else { 16 })
+    };
+    ui.painter().add(Shape::rect_filled(
+        rect,
+        egui::CornerRadius::same(17),
+        fill,
+    ));
+    ui.painter().add(Shape::rect_stroke(
+        rect,
+        egui::CornerRadius::same(17),
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                if resp.hovered() { 56 } else { 36 },
+            ),
+        ),
+        egui::StrokeKind::Inside,
+    ));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        TEXT,
+    );
+    if resp.hovered() {
+        ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// Circular artist avatar: clipped image texture when loaded, else a
+/// gradient monogram badge (deterministic accent from the name).
+/// Strict cover-fit UV rectangle for drawing a texture into a target
+/// rect WITHOUT distortion: crops the longer axis evenly (centered
+/// horizontally, vertically biased by `top_bias` — 0.5 = centered,
+/// 0.15..0.25 favors the top of the image so faces stay framed).
+/// `tex_size` is the texture's real pixel size; `target` the draw rect.
+fn cover_crop_uvs(tex_size: [usize; 2], target: Vec2, top_bias: f32) -> Rect {
+    if tex_size[0] == 0 || tex_size[1] == 0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let tex_ratio = tex_size[0] as f32 / tex_size[1] as f32;
+    let target_ratio = target.x / target.y;
+    if tex_ratio > target_ratio {
+        // Texture is WIDER: crop left/right evenly (u0..u1).
+        let visible = target_ratio / tex_ratio; // 0..1 fraction of width
+        let u0 = (1.0 - visible) / 2.0;
+        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(1.0 - u0, 1.0))
+    } else {
+        // Texture is TALLER (or equal): crop top/bottom, biased toward
+        // the top so heads/faces are not cut off.
+        let visible = (tex_ratio / target_ratio).min(1.0); // fraction of height
+        let v0 = ((1.0 - visible) * top_bias).clamp(0.0, 1.0 - visible);
+        Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + visible))
+    }
+}
+
+fn draw_circular_avatar(
+    painter: &egui::Painter,
+    rect: Rect,
+    name: &str,
+    texture: Option<&egui::TextureHandle>,
+) {
+    match texture {
+        Some(tex) => {
+            // True CENTER cover math from the texture's natural aspect:
+            // the square window is centered on BOTH axes (never biased to
+            // the left edge, so group members aren't sliced off). For wide
+            // group photos (ratio > 1.3:1) the window zooms OUT slightly
+            // beyond the square (up to +12%) so the central subjects fit.
+            let uv = {
+                let size = tex.size();
+                let (w_px, h_px) = (size[0].max(1) as f32, size[1].max(1) as f32);
+                let ratio = w_px / h_px;
+                // Base square side in source pixels.
+                let side = w_px.min(h_px);
+                // Gentle zoom-out for wide group photos.
+                let zoom = if ratio > 1.3 {
+                    1.0 + ((ratio - 1.3) / 1.3).clamp(0.0, 0.12)
+                } else {
+                    1.0
+                };
+                let side_px = (side * zoom).min(w_px).min(h_px);
+                // Centered window.
+                let x0 = (w_px - side_px) / 2.0;
+                let y0 = (h_px - side_px) / 2.0;
+                // Normalize to 0..1 with a 4% inset (letterbox cleanup).
+                let inset = 0.04;
+                let x0n = (x0 / w_px).clamp(0.0, 1.0);
+                let y0n = (y0 / h_px).clamp(0.0, 1.0);
+                let x1n = ((x0 + side_px) / w_px).clamp(0.0, 1.0);
+                let y1n = ((y0 + side_px) / h_px).clamp(0.0, 1.0);
+                let dw = (x1n - x0n) * (1.0 - inset * 2.0);
+                let dh = (y1n - y0n) * (1.0 - inset * 2.0);
+                let cx = (x0n + x1n) / 2.0;
+                let cy = (y0n + y1n) / 2.0;
+                Rect::from_min_max(
+                    Pos2::new(cx - dw / 2.0, cy - dh / 2.0),
+                    Pos2::new(cx + dw / 2.0, cy + dh / 2.0),
+                )
+            };
+            // TRUE circular render: a UV-mapped triangle-fan mesh, so the
+            // image itself is cut to the circle (a rectangular clip leaves
+            // square corners poking outside the ring).
+            let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
+            let c = rect.center();
+            let radius = rect.width().max(rect.height()) / 2.0;
+            const SEGMENTS: usize = 40;
+            let uv_at = |x: f32, y: f32| {
+                // Map a point inside the rect back into the UV window.
+                let u = (x - rect.left()) / rect.width().max(1.0);
+                let v = (y - rect.top()) / rect.height().max(1.0);
+                Pos2::new(
+                    uv.min.x + u * (uv.max.x - uv.min.x),
+                    uv.min.y + v * (uv.max.y - uv.min.y),
+                )
+            };
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: c,
+                uv: uv_at(c.x, c.y),
+                color: Color32::WHITE,
+            });
+            for i in 0..=SEGMENTS {
+                let a = (i as f32) / SEGMENTS as f32 * std::f32::consts::TAU;
+                let px = c.x + a.cos() * radius;
+                let py = c.y + a.sin() * radius;
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(px, py),
+                    uv: uv_at(px, py),
+                    color: Color32::WHITE,
+                });
+                if i > 0 {
+                    mesh.indices.extend([base, base + i as u32, base + i as u32 + 1]);
+                }
+            }
+            painter.add(Shape::mesh(mesh));
+            // Subtle Liquid Glass ring border.
+            painter.add(Shape::rect_stroke(
+                rect,
+                egui::CornerRadius::same((rect.width() / 2.0) as u8),
+                Stroke::new(
+                    1.2_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 60),
+                ),
+                egui::StrokeKind::Inside,
+            ));
+            painter.add(Shape::rect_stroke(
+                rect,
+                egui::CornerRadius::same((rect.width() / 2.0) as u8),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+                ),
+                egui::StrokeKind::Outside,
+            ));
+        }
+        None => {
+            let initial = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            let idx = name
+                .chars()
+                .map(|c| c as usize)
+                .sum::<usize>()
+                % BADGE_PALETTE.len();
+            let (top, bottom) = BADGE_PALETTE[idx];
+            let mut mesh = egui::epaint::Mesh::default();
+            let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+                pos: Pos2::new(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color,
+            };
+            let c = egui::Pos2::new(rect.center().x, rect.center().y);
+            // 8-segment fan approximating a circle.
+            const SEGMENTS: usize = 24;
+            for i in 0..SEGMENTS {
+                let a0 = (i as f32) / SEGMENTS as f32 * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32) / SEGMENTS as f32 * std::f32::consts::TAU;
+                let p0 = Pos2::new(c.x + a0.cos() * rect.width() / 2.0, c.y + a0.sin() * rect.height() / 2.0);
+                let p1 = Pos2::new(c.x + a1.cos() * rect.width() / 2.0, c.y + a1.sin() * rect.height() / 2.0);
+                let base = mesh.vertices.len() as u32;
+                mesh.vertices.push(v(c.x, c.y, top));
+                mesh.vertices.push(v(p0.x, p0.y, bottom));
+                mesh.vertices.push(v(p1.x, p1.y, bottom));
+                mesh.indices.extend([base, base + 1, base + 2]);
+            }
+            painter.add(Shape::mesh(mesh));
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                initial,
+                FontId::proportional(rect.height() * 0.4),
+                TEXT,
+            );
+        }
+    }
+}
+
 fn truncate(s: &str, max_chars: f32) -> String {
     let max = max_chars.max(4.0) as usize;
     if s.chars().count() <= max {
@@ -11004,6 +12345,13 @@ impl PlayerApp {
                             Some(ContextMenuTarget::LocalTracks);
                         self.raise_context_menu();
                     }
+                    x if x == u32::MAX - 4 => {
+                        // Artist-name link click: open the artist profile.
+                        let name = clean_profile_artist(&track.artist);
+                        if !name.is_empty() {
+                            self.navigate_to_artist(name);
+                        }
+                    }
                     id => self.play_track(id),
                 }
             }
@@ -11077,6 +12425,14 @@ impl PlayerApp {
                     if let Some(t) = self.library.track(id) {
                         self.add_menu_track = Some((t.stable_key(), t.title.clone()));
                         self.just_opened_add_modal = true;
+                    }
+                }
+                RowAction::GoToArtist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        let name = clean_profile_artist(&t.artist);
+                        if !name.is_empty() {
+                            self.navigate_to_artist(name);
+                        }
                     }
                 }
                 RowAction::None => {}
@@ -11276,7 +12632,13 @@ impl PlayerApp {
                                             Some(ContextMenuTarget::Playlist(name.to_owned()));
                                         self.raise_context_menu();
                                     }
-                                    PlaylistDetailRowAction::None => {}
+                                    PlaylistDetailRowAction::GoToArtist => {
+                let name = clean_profile_artist(&track.artist);
+                if !name.is_empty() {
+                    self.navigate_to_artist(name);
+                }
+            }
+            PlaylistDetailRowAction::None => {}
                                 }
                             }
                             if self.playlist_drag_from.is_some() {
@@ -11745,6 +13107,12 @@ impl PlayerApp {
             ui.add_space(10.0);
         }
 
+        // Liquid Glass "Top Artist" card above the song list (v3.2.0):
+        // only when a clear artist matches and online results are in.
+        if !self.online_results.is_empty() {
+            self.draw_search_top_artist_card(ui);
+        }
+
         // Matching tracks.
         ui.label(RichText::new("Tracks").strong().color(TEXT));
         ui.add_space(6.0);
@@ -11821,6 +13189,14 @@ impl PlayerApp {
                         self.just_opened_add_modal = true;
                     }
                 }
+                RowAction::GoToArtist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        let name = clean_profile_artist(&t.artist);
+                        if !name.is_empty() {
+                            self.navigate_to_artist(name);
+                        }
+                    }
+                }
                 RowAction::None => {}
             }
             ui.add_space(1.0);
@@ -11828,6 +13204,1945 @@ impl PlayerApp {
 
         // --- Online Results (yt-dlp / YouTube) ---
         self.draw_online_results(ui);
+    }
+
+    // ------------------------------------------------------------------
+    // Artist Profile page (v3.2.0)
+    // ------------------------------------------------------------------
+
+    /// Combined Popular list: online profile rows first (most viewed),
+    /// then matching library tracks, deduplicated by normalized title.
+    fn artist_popular_tracks(&self) -> Vec<ProfileTrack> {
+        // Popular = the artist's ONLINE songs only (InnerTube Songs shelf /
+        // full-songs browse). The user's own library/playlist tracks belong
+        // exclusively in the "In Your Library" tab.
+        let mut out: Vec<ProfileTrack> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(data) = self.artist_profile_data() {
+            for row in &data.top_tracks {
+                let norm = row.track.title.to_lowercase();
+                if seen.insert(norm) {
+                    out.push(ProfileTrack::Online(row.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn artist_profile_page(&mut self, ui: &mut Ui) {
+        let name = self.artist_profile_name.clone();
+        let loading = self.artist_fetching.contains(&name.to_lowercase());
+        let in_library = self.library_artist_count(&name);
+        let following = self.is_following(&name);
+        // --- Hero banner: YouTube Music full-bleed layout ---
+        // 100% content width, 360px tall, cover-fit banner anchored to the
+        // top, one smooth 3-stop scrim, and the name / subtitle / action
+        // pills overlaid bottom-left. No circular avatar, no side strips,
+        // no horizontal fades.
+        // 440px hero (or ~52% of the viewport on smaller windows) so the
+        // cover-cropped photo keeps faces in frame.
+        let banner_h = (ui.available_height() * 0.52).clamp(380.0, 440.0);
+        let (banner_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), banner_h), Sense::hover());
+        let banner_data = self.artist_profile_data().cloned();
+        let avatar_url = banner_data.as_ref().and_then(|d| d.avatar_url.clone());
+        let banner_url = banner_data.as_ref().and_then(|d| d.banner_url.clone());
+        let banner_tex = banner_url.clone().and_then(|url| {
+            let ctx = self.egui_ctx.clone()?;
+            self.banner_texture(&ctx, &url, &name)
+        });
+
+        if let Some(tex) = &banner_tex {
+            // Strict cover UV math anchored to the TOP (v0 = 0.0 when
+            // cropping vertically; u0..u1 centered horizontally). At 360px
+            // tall the full heads and shoulders fit without over-zooming.
+            let uv = cover_crop_uvs(tex.size(), banner_rect.size(), 0.0);
+            ui.painter().with_clip_rect(banner_rect).image(
+                tex.id(),
+                banner_rect,
+                uv,
+                Color32::WHITE,
+            );
+        } else if let Some(avatar_tex) = avatar_url.as_ref().and_then(|url| {
+            let ctx = self.egui_ctx.clone()?;
+            self.thumbnail_texture(&ctx, url, &name)
+        }) {
+            // No wide banner yet: the square artist portrait covers the
+            // hero as a dimmed full-bleed backdrop (still top-anchored).
+            let uv = cover_crop_uvs(avatar_tex.size(), banner_rect.size(), 0.0);
+            ui.painter().with_clip_rect(banner_rect).image(
+                avatar_tex.id(),
+                banner_rect,
+                uv,
+                Color32::from_rgba_unmultiplied(110, 110, 110, 110),
+            );
+        }
+
+        // ONE smooth vertical scrim mesh: almost clear at the top, easing
+        // into a dark base that blends into the page background.
+        {
+            let mut scrim = egui::epaint::Mesh::default();
+            let v = |x: f32, y: f32, color: Color32| egui::epaint::Vertex {
+                pos: Pos2::new(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color,
+            };
+            let r = banner_rect;
+            let y45 = r.top() + r.height() * 0.45;
+            scrim.vertices.extend([
+                v(r.left(), r.top(), Color32::from_rgba_unmultiplied(0, 0, 0, 15)),
+                v(r.right(), r.top(), Color32::from_rgba_unmultiplied(0, 0, 0, 15)),
+                v(r.left(), y45, Color32::from_rgba_unmultiplied(0, 0, 0, 40)),
+                v(r.right(), y45, Color32::from_rgba_unmultiplied(0, 0, 0, 40)),
+                v(r.left(), r.bottom(), Color32::from_rgba_unmultiplied(10, 12, 14, 235)),
+                v(r.right(), r.bottom(), Color32::from_rgba_unmultiplied(10, 12, 14, 235)),
+            ]);
+            scrim.indices.extend([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4]);
+            ui.painter()
+                .with_clip_rect(banner_rect)
+                .add(Shape::mesh(scrim));
+        }
+
+        // Bottom-left overlay: artist name, subtitle, action pills — all
+        // padded ~28px from the left and ~24px from the bottom.
+        let overlay_left = banner_rect.left() + 28.0;
+        let overlay_bottom = banner_rect.bottom() - 24.0;
+        let subs_label = banner_data
+            .as_ref()
+            .map(|d| d.subscribers.clone())
+            .filter(|s| !s.is_empty());
+        let subtitle = match (subs_label, in_library) {
+            (Some(subs), n) if n > 0 => format!("{subs} subscribers \u{2022} {n} in library"),
+            (Some(subs), _) => format!("{subs} subscribers"),
+            (None, n) if n > 0 => format!("{n} tracks in library"),
+            (None, _) => {
+                if loading {
+                    "Loading discography...".to_owned()
+                } else {
+                    "Artist".to_owned()
+                }
+            }
+        };
+        // 14px vertical padding between the subtitle line and the pills
+        // row (the overlay is painter-positioned, so the space is created
+        // by lifting the text block; the pills and bottom padding are
+        // untouched).
+        ui.painter().text(
+            Pos2::new(overlay_left, overlay_bottom - 110.0),
+            Align2::LEFT_CENTER,
+            truncate(&name, 42.0),
+            FontId::proportional(38.0),
+            TEXT,
+        );
+        ui.painter().text(
+            Pos2::new(overlay_left, overlay_bottom - 70.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            FontId::proportional(13.5),
+            TEXT_MUTED,
+        );
+        if loading {
+            ui.painter().text(
+                Pos2::new(banner_rect.right() - 18.0, banner_rect.top() + 18.0),
+                Align2::RIGHT_CENTER,
+                "⟳  Loading online tracks...",
+                FontId::proportional(12.0),
+                TEXT_FAINT,
+            );
+        }
+        // Action pills sitting right on top of the bottom fade: Shuffle /
+        // Play / Following — drawn with the painter over the banner rect
+        // (no egui layout inside the overlay zone).
+        {
+            let pill_h = 36.0_f32;
+            let pill_y = overlay_bottom - 6.0;
+            let mut cursor_x = overlay_left;
+            // Shuffle (frosted).
+            let shuffle_rect = Rect::from_min_size(
+                Pos2::new(cursor_x, pill_y - pill_h),
+                Vec2::new(120.0, pill_h),
+            );
+            let sresp = ui.interact(
+                shuffle_rect,
+                Id::new("hero-shuffle"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().add(Shape::rect_filled(
+                shuffle_rect,
+                egui::CornerRadius::same(18),
+                Color32::from_rgba_unmultiplied(255, 255, 255, if sresp.hovered() { 32 } else { 20 }),
+            ));
+            ui.painter().add(Shape::rect_stroke(
+                shuffle_rect,
+                egui::CornerRadius::same(18),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                egui::StrokeKind::Inside,
+            ));
+            ui.painter().text(
+                shuffle_rect.center(),
+                Align2::CENTER_CENTER,
+                "🔀 Shuffle",
+                FontId::proportional(13.5),
+                TEXT,
+            );
+            cursor_x += 132.0;
+            // Play (emerald signature).
+            let play_rect = Rect::from_min_size(
+                Pos2::new(cursor_x, pill_y - pill_h),
+                Vec2::new(104.0, pill_h),
+            );
+            let presp = ui.interact(
+                play_rect,
+                Id::new("hero-play"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().add(Shape::rect_filled(
+                play_rect,
+                egui::CornerRadius::same(18),
+                Color32::from_rgba_unmultiplied(29, 185, 84, if presp.hovered() { 200 } else { 165 }),
+            ));
+            ui.painter().text(
+                play_rect.center(),
+                Align2::CENTER_CENTER,
+                "▶ Play",
+                FontId::proportional(13.5),
+                TEXT,
+            );
+            cursor_x += 116.0;
+            // Following (persisted toggle).
+            let follow_label = if following { "✓ Following" } else { "+ Follow" };
+            let fw = if following { 130.0 } else { 118.0 };
+            let follow_rect = Rect::from_min_size(
+                Pos2::new(cursor_x, pill_y - pill_h),
+                Vec2::new(fw, pill_h),
+            );
+            let fresp = ui.interact(
+                follow_rect,
+                Id::new("hero-follow"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+            let follow_fill = if following {
+                Color32::from_rgba_unmultiplied(29, 185, 84, 44)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, if fresp.hovered() { 30 } else { 18 })
+            };
+            ui.painter().add(Shape::rect_filled(
+                follow_rect,
+                egui::CornerRadius::same(18),
+                follow_fill,
+            ));
+            ui.painter().add(Shape::rect_stroke(
+                follow_rect,
+                egui::CornerRadius::same(18),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if following { 64 } else { 42 }),
+                ),
+                egui::StrokeKind::Inside,
+            ));
+            ui.painter().text(
+                follow_rect.center(),
+                Align2::CENTER_CENTER,
+                follow_label,
+                FontId::proportional(13.5),
+                if following { ACCENT } else { TEXT },
+            );
+            // Click handling for all three pills.
+            if sresp.clicked() {
+                self.play_artist_shuffle();
+            }
+            if presp.clicked() {
+                self.play_artist_top();
+            }
+            if fresp.clicked() {
+                self.toggle_follow_artist(&name);
+            }
+        }
+
+        // --- Liquid Glass underline tabs ---
+        let tab = self.artist_profile_tab;
+        ui.horizontal(|ui| {
+            for (idx, label) in ["Popular", "Albums / Releases", "In Your Library"]
+                .iter()
+                .enumerate()
+            {
+                let selected = tab == idx;
+                let label_w = ui
+                    .painter()
+                    .layout_no_wrap((*label).to_owned(), FontId::proportional(15.0), TEXT)
+                    .size()
+                    .x;
+                let (trect, tresp) = ui.allocate_exact_size(
+                    egui::vec2(label_w + 18.0, 34.0),
+                    Sense::click(),
+                );
+                ui.painter().text(
+                    trect.center(),
+                    Align2::CENTER_CENTER,
+                    *label,
+                    FontId::proportional(15.0),
+                    if selected { TEXT } else { TEXT_MUTED },
+                );
+                if selected {
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(trect.left() + 6.0, trect.bottom() - 2.0),
+                            Pos2::new(trect.right() - 6.0, trect.bottom() - 2.0),
+                        ],
+                        Stroke::new(2.5_f32, ACCENT),
+                    );
+                } else if tresp.hovered() {
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(trect.left() + 6.0, trect.bottom() - 2.0),
+                            Pos2::new(trect.right() - 6.0, trect.bottom() - 2.0),
+                        ],
+                        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
+                    );
+                }
+                if tresp.hovered() {
+                    ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                }
+                if tresp.clicked() {
+                    // Leaving the Albums tab closes any open album detail
+                    // (Popular / In Your Library are full-page views).
+                    if idx != 1 && self.album_detail.is_some() {
+                        self.clear_album_detail();
+                    }
+                    self.artist_profile_tab = idx;
+                }
+                ui.add_space(6.0);
+            }
+        });
+        ui.add_space(10.0);
+
+        match tab {
+            1 => self.artist_albums_tab(ui),
+            2 => self.artist_library_tab(ui),
+            _ => self.artist_popular_tab(ui),
+        }
+    }
+
+    /// Popular tab: numbered glass rows, online top tracks + library.
+    fn artist_popular_tab(&mut self, ui: &mut Ui) {
+        // Rebuild the Popular list only when the artist or cache content
+        // changed — NOT every frame.
+        let cache_sig = (
+            self.artist_profile_name.clone(),
+            self.artist_cache_epoch,
+        );
+        if self.artist_popular_cache.0 != cache_sig.0
+            || self.artist_popular_cache.1 != cache_sig.1
+        {
+            let built = self.artist_popular_tracks();
+            self.artist_popular_cache = (cache_sig.0, cache_sig.1, built);
+        }
+        let tracks = std::mem::take(&mut self.artist_popular_cache.2);
+        if tracks.is_empty() {
+            self.artist_popular_cache.2 = tracks;
+            let loading = self
+                .artist_fetching
+                .contains(&self.artist_profile_name.to_lowercase());
+            self.artist_popular_page = 0;
+            ui.label(
+                RichText::new(if loading {
+                    "Loading discography..."
+                } else {
+                    "No tracks found for this artist."
+                })
+                .color(TEXT_FAINT),
+            );
+            return;
+        }
+        // Pagination: 15 songs per page, Liquid Glass Prev/Next pills
+        // matching the Search Online Results pagination bar.
+        let page_size = self.popular_page_size.max(1);
+        let total_pages = tracks.len().div_ceil(page_size);
+        let page = self.artist_popular_page.min(total_pages.saturating_sub(1));
+        let page_slice: &[ProfileTrack] =
+            &tracks[page * page_size..(page * page_size + page_size).min(tracks.len())];
+        for (i, track) in page_slice.iter().enumerate() {
+            let global_index = page * page_size + i;
+            let action = self.artist_track_row(ui, global_index + 1, track);
+            match action {
+                ArtistRowAction::Play => {
+                    self.play_profile_track(track);
+                }
+                ArtistRowAction::ToggleLike => match track {
+                    ProfileTrack::Online(row) => {
+                        let online = &row.track;
+                        if self.online_liked.contains(&online.id) {
+                            self.online_liked.remove(&online.id);
+                        } else {
+                            self.online_tracks
+                                .insert(format!("yt:{}", online.id), online.clone());
+                            self.online_liked.insert(online.id.clone());
+                        }
+                        self.save_state();
+                    }
+                },
+                ArtistRowAction::AddToPlaylist => match track {
+                    ProfileTrack::Online(row) => {
+                        let key = format!("yt:{}", row.track.id);
+                        self.online_tracks.insert(key.clone(), row.track.clone());
+                        self.add_menu_track = Some((key, row.track.title.clone()));
+                        self.just_opened_add_modal = true;
+                    }
+                },
+                ArtistRowAction::ContextMenu => {
+                    // Freeze the EXACT right-clicked row into the shared
+                    // menu state, then raise it (same menu as Search /
+                    // Liked Songs / Tracks pages).
+                    match track {
+                        ProfileTrack::Online(row) => {
+                            let online = row.track.clone();
+                            self.online_tracks
+                                .entry(format!("yt:{}", online.id))
+                                .or_insert_with(|| online.clone());
+                            self.capture_context_menu_track(
+                                None,
+                                Some(&online),
+                            );
+                            self.open_track_context_menu =
+                                Some(ContextMenuTarget::SearchOnline);
+                        }
+
+                    }
+                    self.raise_context_menu();
+                }
+                ArtistRowAction::None => {}
+            }
+            ui.add_space(1.0);
+        }
+
+        // Pagination bar: [◀ Prev ] Page X / N [ Next ▶] (hidden on a single page).
+        if total_pages > 1 {
+            ui.add_space(8.0);
+            let page_button = |ui: &mut Ui, label: &str, enabled: bool| -> bool {
+                let text_size = ui
+                    .painter()
+                    .layout_no_wrap(
+                        label.to_owned(),
+                        FontId::proportional(12.5),
+                        Color32::TRANSPARENT,
+                    )
+                    .size();
+                let (rect, resp) = ui.allocate_exact_size(
+                    text_size + egui::vec2(24.0, 8.0),
+                    Sense::click(),
+                );
+                let corner = egui::CornerRadius::same(14);
+                if enabled {
+                    let fill = if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(30, 215, 96, 60)
+                    } else {
+                        Color32::from_rgba_unmultiplied(30, 215, 96, 40)
+                    };
+                    ui.painter().add(Shape::rect_filled(rect, corner, fill));
+                    paint_rounded_top_sheen(ui.painter(), rect, 14, 24);
+                    ui.painter().rect_stroke(
+                        rect,
+                        corner,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(90, 240, 145, 105)),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    ui.painter().add(Shape::rect_filled(
+                        rect,
+                        corner,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                    ));
+                    ui.painter().rect_stroke(
+                        rect,
+                        corner,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(12.5),
+                    if enabled { ACCENT } else { TEXT_FAINT },
+                );
+                resp.clicked() && enabled
+            };
+            ui.horizontal(|ui| {
+                if page_button(ui, "◀ Prev", page > 0) {
+                    self.artist_popular_page = page - 1;
+                }
+                ui.label(
+                    RichText::new(format!("Page {} / {}", page + 1, total_pages))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+                if page_button(ui, "Next ▶", page + 1 < total_pages) {
+                    self.artist_popular_page = page + 1;
+                }
+            });
+        }
+        // Return the list to the cache slot for the next frame.
+        self.artist_popular_cache.2 = tracks;
+    }
+
+    /// One numbered Popular-row (Search-page style): song thumbnail with
+    /// stable caching, title, "Song • views / Local", duration, heart like,
+    /// `+` add-to-playlist, and the full right-click context menu.
+    fn artist_track_row(
+        &mut self,
+        ui: &mut Ui,
+        number: usize,
+        track: &ProfileTrack,
+    ) -> ArtistRowAction {
+        const ROW_H: f32 = 56.0;
+        let mut action = ArtistRowAction::None;
+        let full_w = ui.available_width();
+        let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, ROW_H), Sense::hover());
+        let hovered = resp.hovered() || ui.rect_contains_pointer(row_rect);
+        // Materialize the track once: online rows keep their ArtistTrack
+        // metadata; library rows synthesize an OnlineTrack-shaped struct so
+        // the thumbnail/heart/+ plumbing is shared.
+        let online = match track {
+            ProfileTrack::Online(row) => row.track.clone(),
+        };
+        let (title, artist_label, views_label, duration, is_current, thumb, liked, in_playlist) = {
+            let is_current = self
+                .online_now_playing
+                .as_ref()
+                .map(|t| t.id == online.id)
+                .unwrap_or(false);
+            // Views text removed: rows read "<Artist> • Song" (no counts).
+            let views_label = "Song".to_owned();
+            let thumb = self.thumbnail_for(&online);
+            // Duration fallback: InnerTube shelf rows can omit the
+            // duration — recover it from the registry/library by id
+            // or normalized (title, artist).
+            let dur = if online.duration_secs > 0 {
+                online.duration_secs
+            } else {
+                self.known_duration_for(&online.id, &online.title, &online.channel)
+            };
+            (
+                online.title.clone(),
+                clean_profile_artist(&online.channel),
+                views_label,
+                crate::youtube::format_online_duration(dur),
+                is_current,
+                thumb,
+                self.online_liked.contains(&online.id),
+                self.track_in_any_playlist(&online.id, &online.title),
+            )
+        };
+        if is_current {
+            paint_active_row_glass(ui.painter(), row_rect);
+        } else if hovered {
+            paint_row_hover_glass(ui.painter(), row_rect, 6);
+        }
+        let cy = row_rect.center().y;
+        ui.painter().text(
+            Pos2::new(row_rect.left() + 14.0, cy),
+            Align2::LEFT_CENTER,
+            format!("{number}"),
+            FontId::monospace(12.5),
+            if is_current { ACCENT } else { TEXT_FAINT },
+        );
+        let art_rect = Rect::from_center_size(Pos2::new(row_rect.left() + 54.0, cy), Vec2::splat(40.0));
+        draw_track_art(
+            ui.painter(),
+            art_rect,
+            &title,
+            thumb.as_ref(),
+        );
+        let text_left = art_rect.right() + 12.0;
+        let row_secondary = resp.secondary_clicked()
+            || (ui.rect_contains_pointer(row_rect)
+                && ui.input(|i| i.pointer.secondary_clicked()));
+        ui.painter().text(
+            Pos2::new(text_left, cy - 9.0),
+            Align2::LEFT_CENTER,
+            truncate(&title, (full_w - 240.0 - text_left) / 7.0),
+            FontId::proportional(14.0),
+            if is_current { ACCENT } else { TEXT },
+        );
+        ui.painter().text(
+            Pos2::new(text_left, cy + 9.0),
+            Align2::LEFT_CENTER,
+            format!("{} • {}", truncate(&artist_label, 28.0), views_label),
+            FontId::proportional(11.5),
+            TEXT_MUTED,
+        );
+        // Actions: heart | + | duration (right-anchored, always drawn).
+        let heart_center = Pos2::new(row_rect.right() - 96.0, cy);
+        let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(30.0));
+        let heart_resp = ui.interact(
+            heart_rect,
+            Id::new("artist-row-like").with(number).with(&title),
+            Sense::click(),
+        );
+        let heart_color = if liked {
+            ACCENT
+        } else if heart_resp.hovered() {
+            TEXT
+        } else {
+            TEXT_FAINT
+        };
+        ui.painter().text(
+            heart_center,
+            Align2::CENTER_CENTER,
+            if liked { "♥" } else { "♡" },
+            FontId::proportional(17.0),
+            heart_color,
+        );
+        if heart_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+        }
+        if heart_resp.clicked() {
+            action = ArtistRowAction::ToggleLike;
+        }
+        let plus_center = Pos2::new(row_rect.right() - 60.0, cy);
+        let plus_rect = Rect::from_center_size(plus_center, Vec2::splat(30.0));
+        let plus_resp = ui.interact(
+            plus_rect,
+            Id::new("artist-row-add").with(number).with(&title),
+            Sense::click(),
+        );
+        // Already in a playlist: emerald checkmark (consistent with Search
+        // rows) — still clickable to manage playlist membership.
+        let plus_color = if in_playlist {
+            ACCENT
+        } else if plus_resp.hovered() {
+            TEXT
+        } else {
+            TEXT_FAINT
+        };
+        if in_playlist {
+            ui.painter().text(
+                plus_center,
+                Align2::CENTER_CENTER,
+                "✓",
+                FontId::proportional(15.0),
+                plus_color,
+            );
+        } else {
+            let arm = 5.5;
+            ui.painter().add(Shape::rect_filled(
+                Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+                egui::CornerRadius::same(1),
+                plus_color,
+            ));
+            ui.painter().add(Shape::rect_filled(
+                Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+                egui::CornerRadius::same(1),
+                plus_color,
+            ));
+        }
+        if plus_resp.hovered() {
+            ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+        }
+        if plus_resp.clicked() {
+            action = ArtistRowAction::AddToPlaylist;
+        }
+        // Duration: blank slot when unknown (0) — never a fake "0:00".
+        if !duration.is_empty() && duration != "0:00" {
+            ui.painter().text(
+                Pos2::new(row_rect.right() - 20.0, cy),
+                Align2::RIGHT_CENTER,
+                duration,
+                FontId::proportional(12.0),
+                TEXT_MUTED,
+            );
+        }
+        // Right-click anywhere on the row raises the SHARED app context
+        // menu for this exact row (Play, Add to Queue, Like, Add to
+        // Playlist, Go to Artist, Copy...), matching the rest of the app.
+        if row_secondary {
+            action = ArtistRowAction::ContextMenu;
+        }
+        // Plain row click plays anywhere in the row's empty space — exactly
+        // like the rest of the app. The row surface is Sense::hover (the
+        // heart / `+` / checkmark nest their own Sense::click regions on
+        // top), so the play intent needs an explicit interact whose click
+        // is EXCLUDED when the pointer position lands inside one of the
+        // nested button rects (heart, `+`/checkmark) — position-based, so
+        // the buttons always consume their own clicks first.
+        if action == ArtistRowAction::None {
+            let row_click = ui.interact(
+                row_rect,
+                Id::new("artist-row-play").with(number).with(&title),
+                Sense::click(),
+            );
+            let click_pos = row_click.interact_pointer_pos();
+            let over_button = click_pos
+                .map(|p| heart_rect.contains(p) || plus_rect.contains(p))
+                .unwrap_or(false);
+            if row_click.clicked() && !over_button {
+                action = ArtistRowAction::Play;
+            }
+        }
+        action
+    }
+
+    /// Albums / Releases tab: glass cards per detected album, or a clean
+    /// empty state when only singles are available.
+    fn artist_albums_tab(&mut self, ui: &mut Ui) {
+        // Inline Album Detail view when a card was clicked.
+        if let Some(release) = self.album_detail.clone() {
+            self.album_detail_view(ui, release);
+            return;
+        }
+        // Lazy load: the Albums yt-dlp sweep is slow (one process per
+        // album page) — it only starts when the user actually opens this
+        // tab, runs once on a background thread, then persists in the
+        // artist cache.
+        let name = self.artist_profile_name.clone();
+        self.ensure_artist_albums(&name);
+        let releases = self
+            .artist_profile_data()
+            .map(|d| d.album_releases.clone())
+            .unwrap_or_default();
+        if releases.is_empty() {
+            let loading = self
+                .artist_albums_fetching
+                .contains(&name.to_lowercase());
+            ui.label(
+                RichText::new(if loading {
+                    "Loading releases..."
+                } else {
+                    "No albums found — this artist's releases are singles so far."
+                })
+                .color(TEXT_FAINT),
+            );
+            return;
+        }
+        let card_w = ((ui.available_width() - 24.0) / 3.0).clamp(200.0, 340.0);
+        for chunk in releases.chunks(3) {
+            ui.horizontal(|ui| {
+                for release in chunk {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(card_w, 96.0),
+                        Sense::click(),
+                    );
+                    paint_liquid_glass_card(ui.painter(), rect, 14, Some(ACCENT), resp.hovered());
+                    // Cover art with the stable texture lookup (monogram
+                    // while loading), cropped with a 4% UV inset.
+                    let cover_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 12.0, rect.center().y - 36.0),
+                        Vec2::splat(72.0),
+                    );
+                    let cover_tex = release
+                        .thumbnail_url
+                        .as_deref()
+                        .and_then(|url| {
+                            let ctx = self.egui_ctx.clone()?;
+                            self.thumbnail_texture(&ctx, url, &release.title)
+                        });
+                    match &cover_tex {
+                        Some(tex) => {
+                            const UV_INSET: f32 = 0.04;
+                            let uv = Rect::from_min_max(
+                                Pos2::new(UV_INSET, UV_INSET),
+                                Pos2::new(1.0 - UV_INSET, 1.0 - UV_INSET),
+                            );
+                            ui.painter().image(tex.id(), cover_rect, uv, Color32::WHITE);
+                            ui.painter().add(Shape::rect_stroke(
+                                cover_rect,
+                                egui::CornerRadius::same(6),
+                                Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                                ),
+                                egui::StrokeKind::Inside,
+                            ));
+                        }
+                        None => {
+                            draw_track_art(ui.painter(), cover_rect, &release.title, None);
+                        }
+                    }
+                    let text_left = cover_rect.right() + 12.0;
+                    ui.painter().text(
+                        Pos2::new(text_left, rect.center().y - 12.0),
+                        Align2::LEFT_CENTER,
+                        truncate(&release.title, (rect.right() - 16.0 - text_left) / 7.0),
+                        FontId::proportional(14.5),
+                        TEXT,
+                    );
+                    let mut subtitle = String::from("Album");
+                    if let Some(year) = &release.year {
+                        subtitle.push_str(&format!(" • {year}"));
+                    }
+                    if let Some(n) = release.track_count {
+                        subtitle.push_str(&format!(" • {n} tracks"));
+                    }
+                    ui.painter().text(
+                        Pos2::new(text_left, rect.center().y + 14.0),
+                        Align2::LEFT_CENTER,
+                        subtitle,
+                        FontId::proportional(11.5),
+                        TEXT_MUTED,
+                    );
+                    if resp.hovered() {
+                        ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+                    }
+                    // "+ Save as playlist" pinned to the card's bottom-right
+                    // corner: consumes its own click (never opens the album
+                    // detail), fetches the album's tracks if not cached,
+                    // creates the playlist, and flashes a brief "\u2713".
+                    let plus_rect = Rect::from_min_size(
+                        Pos2::new(rect.right() - 38.0, rect.bottom() - 38.0),
+                        Vec2::splat(30.0),
+                    );
+                    let plus_resp = ui
+                        .interact(
+                            plus_rect,
+                            Id::new("album-card-add").with(&release.playlist_id),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Save album as playlist");
+                    let saved_recently = self
+                        .album_card_saved_at
+                        .get(&release.playlist_id)
+                        .map(|t| t.elapsed().as_secs_f32() < 2.5)
+                        .unwrap_or(false);
+                    let fetching = self
+                        .album_card_fetching
+                        .contains(&release.playlist_id);
+                    let plus_color = if saved_recently || fetching {
+                        ACCENT
+                    } else if plus_resp.hovered() {
+                        TEXT
+                    } else {
+                        TEXT_MUTED
+                    };
+                    if saved_recently || plus_resp.hovered() || fetching {
+                        ui.painter().add(Shape::circle_filled(
+                            plus_rect.center(),
+                            15.0,
+                            if saved_recently {
+                                Color32::from_rgba_unmultiplied(29, 185, 84, 42)
+                            } else if fetching {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+                            },
+                        ));
+                    }
+                    // Glyph: ✓ (saved) / ⟳ spinner (fetching) / + (~18px).
+                    ui.painter().text(
+                        plus_rect.center(),
+                        Align2::CENTER_CENTER,
+                        if saved_recently {
+                            "✓"
+                        } else if fetching {
+                            "⟳"
+                        } else {
+                            "+"
+                        },
+                        FontId::proportional(18.0),
+                        plus_color,
+                    );
+                    if plus_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let clicked_card = resp.clicked();
+                    let clicked_plus = plus_resp.clicked();
+                    // The card opens the detail view ONLY when the corner
+                    // button did not consume this frame's click.
+                    if clicked_plus {
+                        let release = release.clone();
+                        let cached = self
+                            .artist_cache
+                            .get(&self.artist_profile_name.to_lowercase())
+                            .and_then(|e| e.album_tracks.get(&release.playlist_id))
+                            .cloned();
+                        let pl_id = release.playlist_id.clone();
+                        if let Some(tracks) = cached {
+                            self.save_release_as_playlist(&release, tracks);
+                            self.album_card_saved_at.insert(pl_id, std::time::Instant::now());
+                        } else {
+                            // Fetch on a background thread; the completion
+                            // handler (poll_album_detail) sees the pending
+                            // marker and saves on arrival. The card's `+`
+                            // shows a spinner until it lands.
+                            self.album_card_save_pending = Some(release);
+                            self.album_card_fetching.insert(pl_id.clone());
+                            let tx = self.album_detail_tx.clone();
+                            std::thread::spawn(move || {
+                                let result = crate::youtube::innertube_album_tracks(&pl_id);
+                                let _ = tx.send((pl_id, result));
+                            });
+                        }
+                    } else if clicked_card {
+                        let release = release.clone();
+                        self.open_album_detail(release);
+                    }
+                    ui.add_space(12.0);
+                }
+            });
+        }
+    }
+
+    /// Inline Album Detail view: `< Back to Albums`, cover + title + year
+    /// header, Play All / Shuffle buttons, numbered Liquid Glass tracklist
+    /// (heart, `+` highlight, full-row play, now-playing highlight,
+    /// right-click menu — same as the Popular rows).
+    fn album_detail_view(&mut self, ui: &mut Ui, release: crate::youtube::AlbumRelease) {
+        // < Back to Albums.
+        if glass_pill_button(ui, "< Back to Albums", false) {
+            self.album_detail = None;
+            self.album_detail_tracks.clear();
+            return;
+        }
+        ui.add_space(12.0);
+        // Header: cover + title + year + track count.
+        ui.horizontal(|ui| {
+            let cover_rect = Rect::from_min_size(ui.cursor().left_top(), Vec2::splat(110.0));
+            ui.allocate_rect(cover_rect, Sense::hover());
+            let cover_tex = release.thumbnail_url.as_deref().and_then(|url| {
+                let ctx = self.egui_ctx.clone()?;
+                self.thumbnail_texture(&ctx, url, &release.title)
+            });
+            match &cover_tex {
+                Some(tex) => {
+                    const UV_INSET: f32 = 0.04;
+                    let uv = Rect::from_min_max(
+                        Pos2::new(UV_INSET, UV_INSET),
+                        Pos2::new(1.0 - UV_INSET, 1.0 - UV_INSET),
+                    );
+                    ui.painter().image(tex.id(), cover_rect, uv, Color32::WHITE);
+                    ui.painter().add(Shape::rect_stroke(
+                        cover_rect,
+                        egui::CornerRadius::same(10),
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                        ),
+                        egui::StrokeKind::Inside,
+                    ));
+                }
+                None => {
+                    draw_track_art(ui.painter(), cover_rect, &release.title, None);
+                }
+            }
+            ui.add_space(16.0);
+            let loading = self.album_detail_tracks.is_empty();
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(truncate(&release.title, 40.0))
+                        .size(26.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                let mut sub = self.artist_profile_name.clone();
+                if let Some(year) = &release.year {
+                    sub.push_str(&format!(" • {year}"));
+                }
+                if let Some(n) = release.track_count {
+                    sub.push_str(&format!(" • {n} tracks"));
+                }
+                if loading {
+                    sub.push_str(" • Loading tracks...");
+                }
+                ui.label(RichText::new(sub).size(13.5).color(TEXT_MUTED));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if glass_pill_button(ui, "▶ Play All", true) {
+                        let tracks = self.album_detail_tracks.clone();
+                        if !tracks.is_empty() {
+                            let keys: Vec<String> =
+                                tracks.iter().map(|t| format!("yt:{}", t.id)).collect();
+                            self.active_playlist_id = None;
+                            self.queue_playlist(&keys, 0);
+                            self.begin_queue_navigation();
+                            let first = tracks[0].clone();
+                            self.play_online_track(
+                                first.id.clone(),
+                                first.title.clone(),
+                                first.channel.clone(),
+                                first.duration_secs,
+                            );
+                            self.end_queue_navigation();
+                        }
+                    }
+                    ui.add_space(10.0);
+                    if glass_pill_button(ui, "🔀 Shuffle", false) {
+                        let tracks = self.album_detail_tracks.clone();
+                        if !tracks.is_empty() {
+                            let entries: Vec<(String, Track)> = tracks
+                                .iter()
+                                .map(|t| {
+                                    let key = format!("yt:{}", t.id);
+                                    self.online_tracks
+                                        .entry(key.clone())
+                                        .or_insert_with(|| t.clone());
+                                    (key, track_from_online(t))
+                                })
+                                .collect();
+                            self.active_playlist_id = None;
+                            self.shuffle = true;
+                            self.play_playlist_shuffled(&entries, None);
+                        }
+                    }
+                    ui.add_space(10.0);
+                    // Save as Playlist: creates "<Album Title>" (numbered
+                    // on collision) with every loaded track; flashes the
+                    // brief "✓ Saved" confirmation after persisting.
+                    let saved_recently = self
+                        .album_save_feedback
+                        .map(|t| t.elapsed().as_secs_f32() < 2.5)
+                        .unwrap_or(false);
+                    if saved_recently {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(96.0, 34.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().add(Shape::rect_filled(
+                            rect,
+                            egui::CornerRadius::same(17),
+                            Color32::from_rgba_unmultiplied(29, 185, 84, 40),
+                        ));
+                        ui.painter().add(Shape::rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(17),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(90, 240, 145, 90),
+                            ),
+                            egui::StrokeKind::Inside,
+                        ));
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "✓ Saved",
+                            FontId::proportional(12.5),
+                            ACCENT,
+                        );
+                    } else if glass_pill_button(ui, "+ Save as Playlist", false) {
+                        self.save_album_as_playlist();
+                    }
+                });
+            });
+        });
+        ui.add_space(16.0);
+        // Tracklist. A frame-local copy (a dozen OnlineTrack rows, a few
+        // KB) is required because row actions mutate `self` while drawing;
+        // significantly cheaper than any heavy struct clone.
+        let tracks = self.album_detail_tracks.clone();
+        for (i, track) in tracks.iter().enumerate() {
+            let prof = ProfileTrack::Online(crate::youtube::ArtistTrack {
+                track: track.clone(),
+                views: String::new(),
+                album: Some(release.title.clone()),
+            });
+            let action = self.artist_track_row(ui, i + 1, &prof);
+            match action {
+                ArtistRowAction::Play => {
+                    let keys: Vec<String> =
+                        tracks.iter().map(|t| format!("yt:{}", t.id)).collect();
+                    let idx = i;
+                    self.active_playlist_id = None;
+                    self.queue_playlist(&keys, idx);
+                    self.begin_queue_navigation();
+                    self.play_online_track(
+                        track.id.clone(),
+                        track.title.clone(),
+                        track.channel.clone(),
+                        track.duration_secs,
+                    );
+                    self.end_queue_navigation();
+                }
+                ArtistRowAction::ToggleLike => {
+                    if self.online_liked.contains(&track.id) {
+                        self.online_liked.remove(&track.id);
+                    } else {
+                        self.online_tracks
+                            .insert(format!("yt:{}", track.id), track.clone());
+                        self.online_liked.insert(track.id.clone());
+                    }
+                    self.save_state();
+                }
+                ArtistRowAction::AddToPlaylist => {
+                    let key = format!("yt:{}", track.id);
+                    self.online_tracks.insert(key.clone(), track.clone());
+                    self.add_menu_track = Some((key, track.title.clone()));
+                    self.just_opened_add_modal = true;
+                }
+                ArtistRowAction::ContextMenu => {
+                    self.online_tracks
+                        .entry(format!("yt:{}", track.id))
+                        .or_insert_with(|| track.clone());
+                    self.capture_context_menu_track(None, Some(track));
+                    self.open_track_context_menu = Some(ContextMenuTarget::SearchOnline);
+                    self.raise_context_menu();
+                }
+                ArtistRowAction::None => {}
+            }
+            ui.add_space(1.0);
+        }
+        if tracks.is_empty() {
+            ui.label(
+                RichText::new(if self.album_detail_failed {
+                    "Could not load album tracks."
+                } else {
+                    "Loading album tracks..."
+                })
+                .color(TEXT_FAINT),
+            );
+        }
+    }
+
+    /// In Your Library tab: every playlist / liked / local track matching
+    /// the artist, available before the background fetch finishes.
+    fn artist_library_tab(&mut self, ui: &mut Ui) {
+        let tracks = self.library_tracks_for_artist(&self.artist_profile_name);
+        if tracks.is_empty() {
+            ui.label(
+                RichText::new("No tracks from this artist in your library yet.")
+                    .color(TEXT_FAINT),
+            );
+            return;
+        }
+        ui.label(
+            RichText::new(format!("{} tracks in your library", tracks.len()))
+                .small()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+        let keys: Vec<String> = tracks.iter().map(|(k, _)| k.clone()).collect();
+        for (i, (key, track)) in tracks.iter().enumerate() {
+            const ROW_H: f32 = 52.0;
+            let full_w = ui.available_width();
+            let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, ROW_H), Sense::click());
+            let hovered = resp.hovered() || ui.rect_contains_pointer(row_rect);
+            // Active-row match: exact current_track_id for locals, else
+            // video-id (via the "yt:<id>" key) OR normalized (title, artist)
+            // against the playing online track — so the frosted emerald
+            // Liquid Glass highlight (paint_active_row_glass + emerald
+            // number/title) lights up whichever row is actually playing.
+            let playing_online = self.online_now_playing.as_ref();
+            let is_current = self.current_track_id == Some(track.id)
+                || (track.id == u32::MAX && playing_online.map(|o| {
+                    let row_id = key.trim_start_matches("yt:");
+                    if o.id == row_id {
+                        true
+                    } else {
+                        let a = clean_profile_artist(&o.channel).to_lowercase();
+                        let b = clean_profile_artist(&track.artist).to_lowercase();
+                        crate::lyrics::clean_search_title_public(&o.title).to_lowercase()
+                            == crate::lyrics::clean_search_title_public(&track.title)
+                                .to_lowercase()
+                            && !a.is_empty()
+                            && (a == b || a.contains(&b) || b.contains(&a))
+                    }
+                }).unwrap_or(false))
+;
+            if is_current {
+                paint_active_row_glass(ui.painter(), row_rect);
+            } else if hovered {
+                paint_row_hover_glass(ui.painter(), row_rect, 6);
+            }
+            let cy = row_rect.center().y;
+            ui.painter().text(
+                Pos2::new(row_rect.left() + 14.0, cy),
+                Align2::LEFT_CENTER,
+                format!("{}", i + 1),
+                FontId::monospace(12.5),
+                if is_current { ACCENT } else { TEXT_FAINT },
+            );
+            // Song thumbnail with the stable alias-cached lookup (online
+            // rows resolve their cover; pure local files show the monogram).
+            let lib_thumb = self
+                .online_tracks
+                .get(key)
+                .cloned()
+                .and_then(|online| self.thumbnail_for(&online));
+            let art_rect = Rect::from_center_size(
+                Pos2::new(row_rect.left() + 50.0, cy),
+                Vec2::splat(38.0),
+            );
+            draw_track_art(ui.painter(), art_rect, &track.title, lib_thumb.as_ref());
+            let lib_text_left = art_rect.right() + 12.0;
+            ui.painter().text(
+                Pos2::new(lib_text_left, cy - 9.0),
+                Align2::LEFT_CENTER,
+                truncate(&track.title, (full_w - 120.0) / 7.0),
+                FontId::proportional(14.0),
+                if is_current { ACCENT } else { TEXT },
+            );
+            let badge = if track.path.is_some() {
+                "Local"
+            } else {
+                "Online"
+            };
+            let lib_duration = track.duration_label();
+            if lib_duration != "0:00" {
+                ui.painter().text(
+                    Pos2::new(lib_text_left, cy + 9.0),
+                    Align2::LEFT_CENTER,
+                    format!("{} • {}", badge, lib_duration),
+                    FontId::proportional(11.5),
+                    TEXT_MUTED,
+                );
+            } else {
+                ui.painter().text(
+                    Pos2::new(lib_text_left, cy + 9.0),
+                    Align2::LEFT_CENTER,
+                    badge,
+                    FontId::proportional(11.5),
+                    TEXT_MUTED,
+                );
+            }
+            // Right-click raises the SHARED context menu for this row.
+            let row_secondary = resp.secondary_clicked()
+                || (ui.rect_contains_pointer(row_rect)
+                    && ui.input(|i| i.pointer.secondary_clicked()));
+            // Heart + `+` add-to-playlist on the right (visible on hover).
+            let liked = if track.id != u32::MAX {
+                self.favorites.contains(&track.id)
+            } else {
+                self.online_liked
+                    .contains(key.trim_start_matches("yt:"))
+            };
+            let heart_center = Pos2::new(row_rect.right() - 60.0, cy);
+            let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(30.0));
+            let heart_resp = ui.interact(
+                heart_rect,
+                Id::new("artist-lib-like").with(key),
+                Sense::click(),
+            );
+            ui.painter().text(
+                heart_center,
+                Align2::CENTER_CENTER,
+                if liked { "\u{2665}" } else { "\u{2661}" },
+                FontId::proportional(16.0),
+                if liked {
+                    ACCENT
+                } else if heart_resp.hovered() {
+                    TEXT
+                } else {
+                    TEXT_FAINT
+                },
+            );
+            if heart_resp.hovered() {
+                ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+            }
+            if heart_resp.clicked() {
+                if track.id != u32::MAX {
+                    self.toggle_like_track(Some(track.id), None, None);
+                } else if let Some(online) = self.online_tracks.get(key).cloned() {
+                    self.toggle_like_track(None, Some(online.id.clone()), Some(&online));
+                }
+            }
+            let plus_center = Pos2::new(row_rect.right() - 28.0, cy);
+            let plus_rect = Rect::from_center_size(plus_center, Vec2::splat(30.0));
+            let plus_resp = ui.interact(
+                plus_rect,
+                Id::new("artist-lib-add").with(key),
+                Sense::click(),
+            );
+            // In Your Library rows ARE library members; the `+` highlights
+            // emerald when the track is additionally saved into a playlist
+            // (matched by yt key or normalized title+artist).
+            let lib_in_playlist = key.starts_with("yt:")
+                || self.playlist_contains_title_artist(&track.title, &track.artist);
+            let plus_color = if lib_in_playlist {
+                ACCENT
+            } else if plus_resp.hovered() {
+                TEXT
+            } else {
+                TEXT_FAINT
+            };
+            if lib_in_playlist {
+                ui.painter().text(
+                    plus_center,
+                    Align2::CENTER_CENTER,
+                    "✓",
+                    FontId::proportional(15.0),
+                    plus_color,
+                );
+            } else {
+                let arm = 5.5;
+                ui.painter().add(Shape::rect_filled(
+                    Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+                    egui::CornerRadius::same(1),
+                    plus_color,
+                ));
+                ui.painter().add(Shape::rect_filled(
+                    Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+                    egui::CornerRadius::same(1),
+                    plus_color,
+                ));
+            }
+            if plus_resp.hovered() {
+                ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
+            }
+            if plus_resp.clicked() {
+                self.add_menu_track = Some((key.clone(), track.title.clone()));
+                self.just_opened_add_modal = true;
+            }
+            if row_secondary {
+                if track.id != u32::MAX {
+                    self.capture_context_menu_track(Some(track), None);
+                    self.open_track_context_menu = Some(ContextMenuTarget::LocalTracks);
+                } else if let Some(online) = self.online_tracks.get(key).cloned() {
+                    self.capture_context_menu_track(None, Some(&online));
+                    self.open_track_context_menu = Some(ContextMenuTarget::SearchOnline);
+                }
+                self.raise_context_menu();
+            }
+            if resp.clicked() {
+                self.active_playlist_id = None;
+                self.queue_playlist(&keys, i);
+                self.begin_queue_navigation();
+                if track.id != u32::MAX {
+                    self.play_track(track.id);
+                } else if let Some(online) = self.online_tracks.get(key).cloned() {
+                    self.play_online_track(
+                        online.id.clone(),
+                        online.title.clone(),
+                        online.channel.clone(),
+                        online.duration_secs,
+                    );
+                }
+                self.end_queue_navigation();
+            }
+            ui.add_space(1.0);
+        }
+    }
+
+    /// Collect every track of the artist (online profile rows + library)
+    /// as (queue key, Track) entries, registering online metadata.
+    fn artist_queue_entries(&mut self) -> Vec<(String, Track)> {
+        let popular = self.artist_popular_tracks();
+        let mut entries: Vec<(String, Track)> = Vec::new();
+        for t in &popular {
+            match t {
+                ProfileTrack::Online(row) => {
+                    let key = format!("yt:{}", row.track.id);
+                    self.online_tracks
+                        .entry(key.clone())
+                        .or_insert_with(|| row.track.clone());
+                    entries.push((key, track_from_online(&row.track)));
+                }
+
+            }
+        }
+        // Dedup by key.
+        let mut seen = std::collections::HashSet::new();
+        entries.retain(|(k, _)| seen.insert(k.clone()));
+        entries
+    }
+
+    /// Shuffle: queue + shuffle every track of the artist.
+    fn play_artist_shuffle(&mut self) {
+        let entries = self.artist_queue_entries();
+        if entries.is_empty() {
+            return;
+        }
+        self.active_playlist_id = None;
+        self.shuffle = true;
+        self.play_playlist_shuffled(&entries, None);
+    }
+
+    /// Play button: the artist's top track (queue installed behind it).
+    fn play_artist_top(&mut self) {
+        let entries = self.artist_queue_entries();
+        if entries.is_empty() {
+            return;
+        }
+        self.active_playlist_id = None;
+        let keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
+        self.queue_playlist(&keys, 0);
+        self.begin_queue_navigation();
+        let first = entries[0].clone();
+        if first.1.id != u32::MAX {
+            self.play_track(first.1.id);
+        } else if let Some(online) = self.online_tracks.get(&first.0).cloned() {
+            self.play_online_track(
+                online.id.clone(),
+                online.title.clone(),
+                online.channel.clone(),
+                online.duration_secs,
+            );
+        }
+        self.end_queue_navigation();
+    }
+
+    /// Play one profile row (registering online metadata as needed).
+    fn play_profile_track(&mut self, track: &ProfileTrack) {
+        match track {
+            ProfileTrack::Online(row) => {
+                let online = row.track.clone();
+                self.online_tracks
+                    .entry(format!("yt:{}", online.id))
+                    .or_insert_with(|| online.clone());
+                let keys: Vec<String> = self
+                    .artist_popular_tracks()
+                    .iter()
+                    .filter_map(|t| match t {
+                        ProfileTrack::Online(r) => Some(format!("yt:{}", r.track.id)),
+
+                    })
+                    .collect();
+                let idx = keys
+                    .iter()
+                    .position(|k| *k == format!("yt:{}", online.id))
+                    .unwrap_or(0);
+                self.active_playlist_id = None;
+                self.queue_playlist(&keys, idx);
+                self.begin_queue_navigation();
+                self.play_online_track(
+                    online.id.clone(),
+                    online.title.clone(),
+                    online.channel.clone(),
+                    online.duration_secs,
+                );
+                self.end_queue_navigation();
+            }
+
+        }
+    }
+
+
+    // ------------------------------------------------------------------
+    // Followed Artists page (v3.2.0)
+    // ------------------------------------------------------------------
+
+    /// Grid of frosted Liquid Glass artist cards for every followed artist.
+    fn followed_artists_page(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("Followed Artists")
+                .size(26.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(14.0);
+        let names = self.followed_artists.clone();
+        if names.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No followed artists yet — search for an artist and click Follow.",
+                )
+                .color(TEXT_FAINT),
+            );
+            return;
+        }
+        // Hover tracking feeds the page's ambient color priority (the
+        // hovered artist's accent tints the background).
+        let hovered_now = self.followed_hover_artist.take();
+        let _ = hovered_now;
+        let per_row = 6usize;
+        let card_w = ((ui.available_width() - 12.0 * (per_row as f32 - 1.0))
+            / per_row as f32)
+            .clamp(120.0, 190.0);
+        let mut chunk: Vec<String> = Vec::new();
+        for name in names {
+            chunk.push(name.clone());
+            if chunk.len() == per_row {
+                self.draw_followed_artist_row(ui, &chunk.clone(), card_w);
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            self.draw_followed_artist_row(ui, &chunk, card_w);
+        }
+    }
+
+    /// One row of followed-artist cards (up to 6 per row).
+    fn draw_followed_artist_row(&mut self, ui: &mut Ui, names: &[String], card_w: f32) {
+        let card_h = 158.0_f32;
+        ui.horizontal(|ui| {
+            for name in names {
+                self.draw_followed_artist_card(ui, name, card_w, card_h);
+                ui.add_space(12.0);
+            }
+        });
+    }
+
+    /// One followed-artist card: circular avatar (cached / monogram),
+    /// name, "<N> in library" subtitle, hover unfollow heart. Click opens
+    /// the artist profile.
+    fn draw_followed_artist_card(&mut self, ui: &mut Ui, name: &str, card_w: f32, card_h: f32) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+        let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+        if hovered {
+            self.followed_hover_artist = Some(name.to_owned());
+        }
+        let data = self
+            .artist_cache
+            .get(&name.to_lowercase())
+            .map(|e| e.data.clone());
+        // Lazy background fetch so avatars fill in as you browse.
+        self.ensure_artist_fetch(name);
+        // Hover lift + glow: the card shifts up 2px and gains a bright
+        // emerald accent rim (Apple Liquid Glass hover language).
+        let mut draw_rect = rect;
+        if hovered {
+            draw_rect.min.y -= 2.0;
+            draw_rect.max.y -= 2.0;
+        }
+        paint_liquid_glass_card(ui.painter(), draw_rect, 16, Some(ACCENT), hovered);
+        if hovered {
+            ui.painter().add(Shape::rect_stroke(
+                draw_rect,
+                egui::CornerRadius::same(16),
+                Stroke::new(1.2_f32, ACCENT.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            ));
+        }
+        // Circular avatar center-cropped (no letterbox bars) into the top.
+        let avatar_rect = Rect::from_center_size(
+            Pos2::new(draw_rect.center().x, draw_rect.top() + 52.0),
+            Vec2::splat(76.0),
+        );
+        let avatar_tex = data
+            .as_ref()
+            .and_then(|d| d.avatar_url.clone())
+            .and_then(|url| {
+                let ctx = self.egui_ctx.clone()?;
+                self.thumbnail_texture(&ctx, &url, name)
+            });
+        draw_circular_avatar(ui.painter(), avatar_rect, name, avatar_tex.as_ref());
+        // Bold name + subtle subtitle.
+        ui.painter().text(
+            Pos2::new(draw_rect.center().x, draw_rect.top() + 106.0),
+            Align2::CENTER_CENTER,
+            truncate(name, (card_w - 14.0) / 6.4),
+            FontId::proportional(14.0),
+            TEXT,
+        );
+        let count = self.library_artist_count(name);
+        ui.painter().text(
+            Pos2::new(draw_rect.center().x, draw_rect.top() + 128.0),
+            Align2::CENTER_CENTER,
+            format!("{count} in library"),
+            FontId::proportional(12.5),
+            TEXT,
+        );
+        // Unfollow control pinned to the top-right corner on hover (kept
+        // clear of the centered text): a heart with a diagonal slash so it
+        // reads as "remove follow" — never as a "Liked" heart.
+        if hovered {
+            let heart_center = Pos2::new(draw_rect.right() - 16.0, draw_rect.top() + 16.0);
+            let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(24.0));
+            let heart_resp = ui.interact(
+                heart_rect,
+                Id::new("unfollow").with(name),
+                Sense::click(),
+            )
+            .on_hover_text(format!("Unfollow {name}"));
+            let hot = heart_resp.hovered();
+            let heart_color = if hot {
+                Color32::from_rgb(235, 90, 120)
+            } else {
+                TEXT_MUTED
+            };
+            // Slashed heart: filled heart glyph + a diagonal slash bar
+            // across it (drawn in the card background color so the slash
+            // visibly "cuts" the heart).
+            ui.painter().text(
+                heart_center,
+                Align2::CENTER_CENTER,
+                "♥",
+                FontId::proportional(14.0),
+                heart_color,
+            );
+            let slash_len = 9.0_f32;
+            let slash = 3.0_f32; // 45-degree half-extent
+            let (x0, y0) = (heart_center.x - slash, heart_center.y + slash);
+            let (x1, y1) = (heart_center.x + slash, heart_center.y - slash);
+            // Background-colored underlay makes the slash cut through.
+            ui.painter().line_segment(
+                [Pos2::new(x0, y0), Pos2::new(x1, y1)],
+                Stroke::new(4.5_f32, Color32::from_rgb(24, 34, 28)),
+            );
+            ui.painter().line_segment(
+                [Pos2::new(x0, y0), Pos2::new(x1, y1)],
+                Stroke::new(1.8_f32, heart_color),
+            );
+            let _ = slash_len;
+            if hot {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if heart_resp.clicked() {
+                self.toggle_follow_artist(name);
+            }
+        }
+        if resp.clicked() {
+            let clicked_heart = resp
+                .interact_pointer_pos()
+                .map(|pos| {
+                    let heart_zone = Rect::from_center_size(
+                        Pos2::new(draw_rect.right() - 16.0, draw_rect.top() + 16.0),
+                        Vec2::splat(24.0),
+                    );
+                    heart_zone.contains(pos)
+                })
+                .unwrap_or(false);
+            if !clicked_heart {
+                self.navigate_to_artist(name.to_owned());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Search page: Liquid Glass "Top Artist" card (v3.2.0)
+    // ------------------------------------------------------------------
+
+    /// Frosted "Top Artist" card above the search song list: circular
+    /// avatar, name + subscriber / library subtitle, `>` chevron, Shuffle
+    /// and Mix pill actions, and the top 3 matching tracks nested inside.
+    fn draw_search_top_artist_card(&mut self, ui: &mut Ui) {
+        let Some(artist) = self.top_artist_for_search() else {
+            return;
+        };
+        // Pull a cached profile (avatar/subscribers) — kick a background
+        // fetch so it arrives shortly without blocking anything.
+        self.ensure_artist_fetch(&artist);
+        let data = self
+            .artist_cache
+            .get(&artist.to_lowercase())
+            .map(|e| e.data.clone());
+        let loading = self.artist_fetching.contains(&artist.to_lowercase());
+        let in_library = self.library_artist_count(&artist);
+
+        let pad = 16.0_f32;
+        let inner_w = ui.available_width();
+        // Snug header: 64px avatar + uniform 14px padding top & bottom —
+        // no dead space below the text stack.
+        let header_h = 64.0 + 28.0;
+        let top3: Vec<crate::youtube::OnlineTrack> = {
+            let matches: Vec<&crate::youtube::OnlineTrack> = self
+                .online_results
+                .iter()
+                .filter(|t| clean_profile_artist(&t.channel) == artist)
+                .take(3)
+                .collect();
+            if matches.len() == 3 {
+                matches.into_iter().cloned().collect()
+            } else {
+                self.online_results.iter().take(3).cloned().collect()
+            }
+        };
+        let row_h = 52.0_f32;
+        let card_h = header_h + pad * 2.0 + top3.len() as f32 * (row_h + 6.0) + 52.0;
+        let (card_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, card_h), Sense::hover());
+        paint_liquid_glass_card(ui.painter(), card_rect, 16, Some(ACCENT), false);
+
+        // --- Header row: avatar, text stack, chevron all centered on the
+        // header's exact horizontal midline ---
+        let mid_y = card_rect.top() + pad + header_h / 2.0;
+        let avatar_rect = Rect::from_center_size(
+            Pos2::new(card_rect.left() + pad + 32.0, mid_y),
+            Vec2::splat(64.0),
+        );
+        let avatar_tex = data
+            .as_ref()
+            .and_then(|d| d.avatar_url.clone())
+            .and_then(|url| {
+                let ctx = self.egui_ctx.clone()?;
+                self.thumbnail_texture(&ctx, &url, &artist)
+            });
+        draw_circular_avatar(ui.painter(), avatar_rect, &artist, avatar_tex.as_ref());
+        let text_x = avatar_rect.right() + 16.0;
+        // Header hover container wraps the ENTIRE row evenly: avatar, name
+        // text block, AND the `>` chevron inside one rounded rect, with the
+        // chevron vertically centered on the avatar.
+        let header_rect = Rect::from_min_max(
+            Pos2::new(card_rect.left() + pad, card_rect.top() + pad),
+            Pos2::new(card_rect.right() - pad, card_rect.top() + pad + header_h),
+        );
+        let header_resp = ui
+            .interact(header_rect, Id::new("top-artist-header"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if header_resp.hovered() {
+            ui.painter().add(Shape::rect_filled(
+                header_rect,
+                egui::CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+            ));
+        }
+        ui.painter().text(
+            Pos2::new(text_x, mid_y - 13.0),
+            Align2::LEFT_CENTER,
+            truncate(&artist, 34.0),
+            FontId::proportional(21.0),
+            TEXT,
+        );
+        let mut subtitle = String::new();
+        if let Some(d) = &data {
+            if !d.subscribers.is_empty() {
+                subtitle.push_str(&format!("{} subscribers", d.subscribers));
+            }
+        }
+        if in_library > 0 {
+            if !subtitle.is_empty() {
+                subtitle.push_str(" • ");
+            }
+            subtitle.push_str(&format!("{in_library} in library"));
+        }
+        if loading && subtitle.is_empty() {
+            subtitle.push_str("Loading artist info...");
+        }
+        if !subtitle.is_empty() {
+            ui.painter().text(
+                Pos2::new(text_x, mid_y + 13.0),
+                Align2::LEFT_CENTER,
+                subtitle,
+                FontId::proportional(12.5),
+                TEXT_MUTED,
+            );
+        }
+        // `>` chevron on the right: its own clickable interact region on
+        // top of the header row, so clicking the arrow itself navigates.
+        let chev_center = Pos2::new(card_rect.right() - pad - 22.0, mid_y);
+        let chev_rect = Rect::from_center_size(chev_center, Vec2::splat(36.0));
+        let chev_resp = ui
+            .interact(chev_rect, Id::new("top-artist-chevron"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let chev_hot = header_resp.hovered() || chev_resp.hovered();
+        ui.painter().text(
+            chev_center,
+            Align2::CENTER_CENTER,
+            ">",
+            FontId::proportional(22.0),
+            if chev_hot { ACCENT } else { TEXT_MUTED },
+        );
+        if chev_resp.clicked() {
+            self.navigate_to_artist(artist.clone());
+        }
+        if header_resp.clicked() {
+            self.navigate_to_artist(artist.clone());
+        }
+
+        // --- Action row: Shuffle / Mix ---
+        let action_y = card_rect.top() + pad + header_h + 6.0;
+        let mut cursor_x = card_rect.left() + pad;
+        let shuffle_rect =
+            Rect::from_min_size(Pos2::new(cursor_x, action_y), Vec2::new(112.0, 34.0));
+        let sresp = ui.interact(shuffle_rect, Id::new("top-artist-shuffle"), Sense::click());
+        ui.painter().add(Shape::rect_filled(
+            shuffle_rect,
+            egui::CornerRadius::same(17),
+            Color32::from_rgba_unmultiplied(255, 255, 255, if sresp.hovered() { 28 } else { 16 }),
+        ));
+        ui.painter().add(Shape::rect_stroke(
+            shuffle_rect,
+            egui::CornerRadius::same(17),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+            egui::StrokeKind::Inside,
+        ));
+        ui.painter().text(
+            shuffle_rect.center(),
+            Align2::CENTER_CENTER,
+            "🔀 Shuffle",
+            FontId::proportional(12.5),
+            TEXT,
+        );
+        if sresp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        cursor_x += 122.0;
+        let mix_rect = Rect::from_min_size(Pos2::new(cursor_x, action_y), Vec2::new(96.0, 34.0));
+        let mresp = ui.interact(mix_rect, Id::new("top-artist-mix"), Sense::click());
+        ui.painter().add(Shape::rect_filled(
+            mix_rect,
+            egui::CornerRadius::same(17),
+            Color32::from_rgba_unmultiplied(29, 185, 84, if mresp.hovered() { 60 } else { 34 }),
+        ));
+        ui.painter().text(
+            mix_rect.center(),
+            Align2::CENTER_CENTER,
+            "⚡ Mix",
+            FontId::proportional(12.5),
+            TEXT,
+        );
+        if mresp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        cursor_x += 106.0;
+        // Follow / Following pill, synced with `followed_artists` (persisted
+        // to state.json via toggle_follow_artist).
+        let following = self.is_following(&artist);
+        let follow_rect =
+            Rect::from_min_size(Pos2::new(cursor_x, action_y), Vec2::new(118.0, 34.0));
+        let fresp = ui.interact(follow_rect, Id::new("top-artist-follow"), Sense::click());
+        let f_fill = if following {
+            Color32::from_rgba_unmultiplied(29, 185, 84, if fresp.hovered() { 52 } else { 38 })
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, if fresp.hovered() { 28 } else { 16 })
+        };
+        ui.painter().add(Shape::rect_filled(follow_rect, egui::CornerRadius::same(17), f_fill));
+        ui.painter().add(Shape::rect_stroke(
+            follow_rect,
+            egui::CornerRadius::same(17),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, if following { 60 } else { 36 }),
+            ),
+            egui::StrokeKind::Inside,
+        ));
+        ui.painter().text(
+            follow_rect.center(),
+            Align2::CENTER_CENTER,
+            if following { "✓ Following" } else { "+ Follow" },
+            FontId::proportional(12.5),
+            if following { ACCENT } else { TEXT },
+        );
+        if fresp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if fresp.clicked() {
+            self.toggle_follow_artist(&artist);
+        }
+
+        // --- Top 3 tracks nested in the same card ---
+        let mut row_y = action_y + 42.0;
+        for (i, track) in top3.iter().enumerate() {
+            let row_rect = Rect::from_min_size(
+                Pos2::new(card_rect.left() + pad, row_y),
+                Vec2::new(inner_w - pad * 2.0, row_h),
+            );
+            row_y += row_h + 6.0;
+            let row_resp = ui
+                .interact(
+                    row_rect,
+                    Id::new("top-artist-track").with(&track.id),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if row_resp.hovered() {
+                ui.painter().add(Shape::rect_filled(
+                    row_rect,
+                    egui::CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                ));
+            }
+            let thumb = self.thumbnail_for(track);
+            let art_rect = Rect::from_center_size(
+                Pos2::new(row_rect.left() + 22.0, row_rect.center().y),
+                Vec2::splat(38.0),
+            );
+            draw_track_art(ui.painter(), art_rect, &track.title, thumb.as_ref());
+            let text_left = art_rect.right() + 12.0;
+            let liked = self.online_liked.contains(&track.id);
+            ui.painter().text(
+                Pos2::new(text_left, row_rect.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                truncate(&track.title, (row_rect.width() - 140.0) / 7.0),
+                FontId::proportional(14.0),
+                if liked { ACCENT } else { TEXT },
+            );
+            // Views text removed: the card reads "<Artist>" + "Song".
+            let _ = &data;
+            ui.painter().text(
+                Pos2::new(text_left, row_rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                "Song",
+                FontId::proportional(11.5),
+                TEXT_MUTED,
+            );
+            ui.painter().text(
+                Pos2::new(row_rect.right() - 18.0, row_rect.center().y),
+                Align2::RIGHT_CENTER,
+                crate::youtube::format_online_duration(track.duration_secs),
+                FontId::proportional(12.0),
+                TEXT_MUTED,
+            );
+            if row_resp.clicked() {
+                let online = track.clone();
+                self.online_tracks
+                    .entry(format!("yt:{}", online.id))
+                    .or_insert_with(|| online.clone());
+                let keys: Vec<String> = top3.iter().map(|t| format!("yt:{}", t.id)).collect();
+                self.active_playlist_id = None;
+                self.queue_playlist(&keys, i);
+                self.begin_queue_navigation();
+                self.play_online_track(
+                    online.id.clone(),
+                    online.title.clone(),
+                    online.channel.clone(),
+                    online.duration_secs,
+                );
+                self.end_queue_navigation();
+            }
+        }
+
+        // --- Button clicks (checked after drawing so the card paints first).
+        if sresp.clicked() {
+            // Shuffle the artist's tracks (profile rows when cached, else
+            // the matching search results).
+            let entries: Vec<(String, Track)> = if let Some(d) = &data {
+                d.top_tracks
+                    .iter()
+                    .map(|r| {
+                        let key = format!("yt:{}", r.track.id);
+                        self.online_tracks
+                            .entry(key.clone())
+                            .or_insert_with(|| r.track.clone());
+                        (key, track_from_online(&r.track))
+                    })
+                    .collect()
+            } else {
+                self.online_results
+                    .iter()
+                    .filter(|t| clean_profile_artist(&t.channel) == artist)
+                    .map(|t| {
+                        let key = format!("yt:{}", t.id);
+                        self.online_tracks
+                            .entry(key.clone())
+                            .or_insert_with(|| t.clone());
+                        (key, track_from_online(t))
+                    })
+                    .collect()
+            };
+            if !entries.is_empty() {
+                self.active_playlist_id = None;
+                self.shuffle = true;
+                self.play_playlist_shuffled(&entries, None);
+            }
+        }
+        if mresp.clicked() {
+            // Radio seeded by this artist: play the top matching track and
+            // extend the queue with YouTube Music radio from it.
+            let seed = self
+                .online_results
+                .iter()
+                .find(|t| clean_profile_artist(&t.channel) == artist)
+                .or_else(|| self.online_results.first())
+                .cloned();
+            if let Some(seed) = seed {
+                self.online_tracks
+                    .entry(format!("yt:{}", seed.id))
+                    .or_insert_with(|| seed.clone());
+                let keys: Vec<String> = vec![format!("yt:{}", seed.id)];
+                self.active_playlist_id = None;
+                self.queue_playlist(&keys, 0);
+                self.begin_queue_navigation();
+                self.play_online_track(
+                    seed.id.clone(),
+                    seed.title.clone(),
+                    seed.channel.clone(),
+                    seed.duration_secs,
+                );
+                self.end_queue_navigation();
+                let video_id = seed.id.clone();
+                let tx = self.yt_radio_tx.clone();
+                let ctx = self.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let tracks = crate::youtube::innertube_radio(&video_id).unwrap_or_default();
+                    let _ = tx.send((video_id, tracks));
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        }
+
+        ui.add_space(10.0);
     }
 
     /// "Online Results" section under the local matches: title, channel,
@@ -12059,6 +15374,12 @@ impl PlayerApp {
                             result.channel.clone(),
                             folder,
                         );
+                    }
+                }
+                OnlineRowAction::GoToArtist => {
+                    let name = clean_profile_artist(&result.channel);
+                    if !name.is_empty() {
+                        self.navigate_to_artist(name);
                     }
                 }
                 OnlineRowAction::None => {}
@@ -12794,6 +16115,14 @@ impl PlayerApp {
                     if let Some(t) = self.library.track(id) {
                         self.add_menu_track = Some((t.stable_key(), t.title.clone()));
                         self.just_opened_add_modal = true;
+                    }
+                }
+                RowAction::GoToArtist(id) => {
+                    if let Some(t) = self.library.track(id) {
+                        let name = clean_profile_artist(&t.artist);
+                        if !name.is_empty() {
+                            self.navigate_to_artist(name);
+                        }
                     }
                 }
                 RowAction::None => {}
@@ -13811,6 +17140,8 @@ enum SearchSection {
 enum RowAction {
     None,
     Play(u32),
+    /// Open the artist profile for this track's artist.
+    GoToArtist(u32),
     ToggleFavorite(u32),
     Remove(u32),
     /// Open the add-to-playlist menu for this track.
@@ -13871,6 +17202,9 @@ fn home_card(
 
     let mut result: Option<u32> = None;
     let is_fav = favorites.contains(&track.id);
+    // Artist-link click state for this row (see text column below).
+    let mut home_artist_hovered = false;
+    let mut home_artist_rect: Option<Rect> = None;
 
     // --- Left rect: # + badge + truncated title/artist, clickable. ---
     let mut child = ui.new_child(
@@ -13911,34 +17245,59 @@ fn home_card(
                         )
                         .truncate(),
                     );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&track.artist)
-                                .size(11.5)
-                                .color(TEXT_MUTED),
+                    // Artist as its own clickable link: hover emerald +
+                    // underline, click navigates to the artist profile
+                    // (evaluated BEFORE the row play click below).
+                    let artist_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(&track.artist)
+                                    .size(11.5)
+                                    .color(if home_artist_hovered { ACCENT } else { TEXT_MUTED }),
+                            )
+                            .sense(Sense::click())
+                            .truncate(),
                         )
-                        .truncate(),
-                    );
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    home_artist_hovered = artist_resp.hovered();
+                    home_artist_rect = Some(artist_resp.rect);
+                    if artist_resp.clicked() {
+                        result = Some(u32::MAX - 4); // go-to-artist sentinel
+                    }
+                    if artist_resp.hovered() {
+                        // Underline drawn with the label's own painter (the
+                        // outer `child` is mutably borrowed by the closure).
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(artist_resp.rect.left(), artist_resp.rect.bottom()),
+                                Pos2::new(artist_resp.rect.right(), artist_resp.rect.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+                        );
+                    }
                     ui.response().rect
                 },
             )
             .inner
     };
     // Play click strictly on left_rect — never reaches the ♥/+ /Delete
-    // column in right_rect. Right-click raises the shared track context
-    // menu (sentinel MAX-3); it must never play. The secondary check
-    // falls back to a raw pointer test so right-clicking directly on the
-    // white title/artist text (which lives inside this interact region)
-    // always opens the menu for THIS row.
+    // column in right_rect. The artist link's own click above already
+    // replaced `result`, and the row play check below EXCLUDES clicks that
+    // landed on the artist label. Right-click raises the shared track
+    // context menu (sentinel MAX-3); it must never play.
     let play_resp = child
         .interact(left_rect, Id::new("home-body").with(track.id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let click_on_artist = home_artist_rect
+        .zip(play_resp.interact_pointer_pos())
+        .map(|(r, p)| r.contains(p))
+        .unwrap_or(false);
     if play_resp.secondary_clicked()
         || (ui.rect_contains_pointer(left_rect)
             && ui.input(|i| i.pointer.secondary_clicked()))
     {
         result = Some(u32::MAX - 3); // context-menu sentinel
-    } else if play_resp.clicked() {
+    } else if play_resp.clicked() && !click_on_artist && result.is_none() {
         result = Some(track.id);
     }
 
@@ -14136,16 +17495,48 @@ fn track_row(
         FontId::proportional(14.0),
         if is_current { ACCENT } else { TEXT },
     );
+    let artist_label = clean_profile_artist(&track.artist);
+    let subtitle = if track.album.is_empty() {
+        artist_label.clone()
+    } else {
+        format!("{artist_label} - {}", track.album)
+    };
+    let subtitle_truncated = truncate(&subtitle, title_max_w / 5.6);
+    let artist_hover_rect = if subtitle_truncated.starts_with(&artist_label) && !artist_label.is_empty() {
+        let artist_w = ui
+            .painter()
+            .layout_no_wrap(artist_label.clone(), FontId::proportional(11.5), TEXT_MUTED)
+            .size()
+            .x;
+        Some(Rect::from_min_size(
+            Pos2::new(text_left - 3.0, center_y + 1.0),
+            egui::vec2(artist_w + 6.0, 16.0),
+        ))
+    } else {
+        None
+    };
+    let artist_hovered = artist_hover_rect
+        .as_ref()
+        .map(|r| ui.rect_contains_pointer(*r))
+        .unwrap_or(false);
     ui.painter().text(
         Pos2::new(text_left, center_y + 9.0),
         Align2::LEFT_CENTER,
-        truncate(
-            &format!("{} - {}", track.artist, track.album),
-            title_max_w / 5.6,
-        ),
+        subtitle_truncated,
         FontId::proportional(11.5),
-        TEXT_MUTED,
+        if artist_hovered { ACCENT } else { TEXT_MUTED },
     );
+    if artist_hovered {
+        if let Some(r) = &artist_hover_rect {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(r.left(), r.bottom() - 1.5),
+                    Pos2::new(r.left() + artist_label.chars().count() as f32 * 5.7, r.bottom() - 1.5),
+                ],
+                Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+            );
+        }
+    }
     title_text_rect = Rect::from_min_size(
         Pos2::new(text_left - 4.0, row_rect.min.y),
         egui::vec2(title_max_w + 8.0, ROW_H),
@@ -14319,6 +17710,12 @@ fn track_row(
             let pointer = row_response
                 .interact_pointer_pos()
                 .unwrap_or(Pos2::ZERO);
+            if let Some(r) = &artist_hover_rect {
+                if r.contains(pointer) && !artist_label.is_empty() {
+                    *row_click_handled = true;
+                    return RowAction::GoToArtist(track.id);
+                }
+            }
             if title_text_rect.contains(pointer) {
                 out = RowAction::Play(track.id);
             }
@@ -14333,6 +17730,8 @@ enum OnlineRowAction {
     None,
     Play,
     Save,
+    /// Open the artist profile for this track's channel.
+    GoToArtist,
     /// Toggle the like state of this online track.
     ToggleLike,
     /// Open the add-to-playlist menu for this online track.
@@ -14449,6 +17848,12 @@ fn online_result_row(
             .layout(Layout::left_to_right(egui::Align::Center)),
     );
     child.spacing_mut().item_spacing.x = 8.0;
+    let mut artist_hovered = false;
+    let mut artist_clicked = false;
+    // Screen rect of the artist link widget this frame (captured from the
+    // closure via the ArtistLinkRect helper cell) — used to exclude artist
+    // clicks from the row's play path.
+    let mut artist_hover_rect_cache: Option<Rect> = None;
     let inner_rect = {
         // 40x40 cover thumbnail allocated explicitly (advances the
         // cursor), then a 10px gap, then the text column — strictly right
@@ -14475,28 +17880,71 @@ fn online_result_row(
                         )
                         .wrap_mode(egui::TextWrapMode::Truncate),
                     );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "{} • {}",
-                                track.channel,
-                                crate::youtube::format_online_duration(track.duration_secs)
-                            ))
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Truncate),
-                    );
+                    // ONE horizontal line holds BOTH the artist link and
+                    // the duration: the top_down layout placed each add()
+                    // on its own vertical line, so a long artist + "• 3:34"
+                    // wrapped and overlapped the next row's title. The
+                    // artist label is its OWN interactive widget whose click
+                    // is evaluated BEFORE the row's play click below.
+                    ui.horizontal(|ui| {
+                        let artist_clean = clean_profile_artist(&track.channel);
+                        let artist_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&artist_clean)
+                                        .size(12.5)
+                                        .color(if artist_hovered { ACCENT } else { TEXT_MUTED }),
+                                )
+                                .sense(Sense::click())
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        artist_hovered = artist_resp.hovered();
+                        artist_hover_rect_cache = Some(artist_resp.rect);
+                        if artist_resp.clicked() {
+                            artist_clicked = true;
+                        }
+                        if artist_resp.hovered() {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(artist_resp.rect.left(), artist_resp.rect.bottom()),
+                                    Pos2::new(artist_resp.rect.right(), artist_resp.rect.bottom()),
+                                ],
+                                Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "  •  {}",
+                                    crate::youtube::format_online_duration(track.duration_secs)
+                                ))
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Truncate),
+                        );
+                    });
                     ui.response().rect
                 },
             )
             .inner
     };
+    // Row-body play click: only when the click did NOT land on the artist
+    // label (its Sense::click widget is nested inside inner_rect, so a raw
+    // pointer-position exclusion keeps the artist click authoritative).
     let body_resp = child
         .interact(inner_rect, Id::new("yt-row-body").with(&track.id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if body_resp.clicked() && !loading {
+    let artist_rect_current = artist_hover_rect_cache;
+    let click_on_artist = artist_rect_current
+        .map(|r| body_resp.interact_pointer_pos().map(|p| r.contains(p)).unwrap_or(false))
+        .unwrap_or(false);
+    if body_resp.clicked() && !loading && !click_on_artist {
         action = OnlineRowAction::Play;
+    }
+    if artist_clicked {
+        action = OnlineRowAction::GoToArtist;
     }
 
     // --- Right rect: ♥ | + | Play | Save (LTR order, 8px gaps). ---
@@ -14548,43 +17996,37 @@ fn online_result_row(
             Color32::from_rgb(58, 58, 58),
         ));
     }
-    // Already in a playlist: green tint fill + crisp green border and a
-    // green `+` (still clickable to open Add to playlist and manage it).
-    const SAVED_GREEN: Color32 = Color32::from_rgb(30, 215, 96);
+    // Consistent `+` state everywhere: emerald checkmark when the track is
+    // already in a playlist (matched by video id OR normalized
+    // title+artist), neutral brighten-on-hover otherwise — no glow ring.
     let plus_color = if in_any_playlist {
-        SAVED_GREEN
+        ACCENT
     } else if plus_resp.hovered() {
         TEXT
     } else {
         TEXT_MUTED
     };
     if in_any_playlist {
-        actions.painter().add(Shape::circle_filled(
+        actions.painter().text(
             plus_center,
-            14.0,
-            Color32::from_rgba_unmultiplied(30, 215, 96, 38),
+            Align2::CENTER_CENTER,
+            "✓",
+            FontId::proportional(16.0),
+            plus_color,
+        );
+    } else {
+        let arm = 6.0;
+        actions.painter().add(Shape::rect_filled(
+            Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
+            egui::CornerRadius::same(1),
+            plus_color,
         ));
-        actions.painter().add(Shape::circle_stroke(
-            plus_center,
-            14.0,
-            egui::Stroke::new(1.2_f32, if plus_resp.hovered() {
-                SAVED_GREEN
-            } else {
-                SAVED_GREEN.gamma_multiply(0.75)
-            }),
+        actions.painter().add(Shape::rect_filled(
+            Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
+            egui::CornerRadius::same(1),
+            plus_color,
         ));
     }
-    let arm = 6.0;
-    actions.painter().add(Shape::rect_filled(
-        Rect::from_center_size(plus_center, Vec2::new(arm * 2.0, 1.8)),
-        egui::CornerRadius::same(1),
-        plus_color,
-    ));
-    actions.painter().add(Shape::rect_filled(
-        Rect::from_center_size(plus_center, Vec2::new(1.8, arm * 2.0)),
-        egui::CornerRadius::same(1),
-        plus_color,
-    ));
     if plus_resp.clicked() {
         action = OnlineRowAction::AddToPlaylist;
     }
@@ -15497,6 +18939,8 @@ enum PlaylistDetailHeroAction {
 enum PlaylistDetailRowAction {
     None,
     Play,
+    /// Open the artist profile for this row's artist.
+    GoToArtist,
     ToggleLike,
     Remove,
     /// Right-click: select this row and raise the shared app context menu.
@@ -15747,12 +19191,12 @@ fn playlist_showcase_card(
     // Centered muted subtitle: Playlist • N tracks • M min.
     let total_secs: u32 = tracks.iter().map(|(_k, t)| t.duration_secs).sum();
     let mut subtitle = format!(
-        "Playlist \u{2022} {} track{}",
+        "Playlist • {} track{}",
         tracks.len(),
         if tracks.len() == 1 { "" } else { "s" }
     );
     if total_secs > 0 {
-        subtitle.push_str(&format!(" \u{2022} {} min", total_secs / 60));
+        subtitle.push_str(&format!(" • {} min", total_secs / 60));
     }
     ui.painter().text(
         Pos2::new(card_rect.center().x, title_y + 22.0),
@@ -15914,12 +19358,12 @@ fn playlist_detail_hero(
     // Muted subtitle (no creator name).
     let total_secs: u32 = tracks.iter().map(|(_k, t)| t.duration_secs).sum();
     let mut subtitle = format!(
-        "Playlist \u{2022} {} track{}",
+        "Playlist • {} track{}",
         tracks.len(),
         if tracks.len() == 1 { "" } else { "s" }
     );
     if total_secs > 0 {
-        subtitle.push_str(&format!(" \u{2022} {} min", total_secs / 60));
+        subtitle.push_str(&format!(" • {} min", total_secs / 60));
     }
     let (sub_rect, _) = ui.allocate_exact_size(Vec2::new(240.0, 20.0), Sense::hover());
     ui.painter().text(
@@ -16204,13 +19648,36 @@ fn playlist_detail_track_row(
             TEXT
         },
     );
+    // Artist name as a clickable link (emerald hover + underline).
+    let artist_clean = clean_profile_artist(&track.artist);
+    let artist_rect = Rect::from_min_size(
+        Pos2::new(text_left - 3.0, row_rect.center().y + 1.0),
+        egui::vec2(
+            (truncate(&artist_clean, text_max / 5.6).chars().count() as f32 * 5.7 + 6.0).max(24.0),
+            16.0,
+        ),
+    );
+    let artist_hovered = !artist_clean.is_empty() && ui.rect_contains_pointer(artist_rect);
     ui.painter().text(
         Pos2::new(text_left, row_rect.center().y + 9.0),
         Align2::LEFT_CENTER,
         truncate(&track.artist, text_max / 5.6),
         FontId::proportional(11.5),
-        TEXT_MUTED,
+        if artist_hovered { ACCENT } else { TEXT_MUTED },
     );
+    if artist_hovered {
+        ui.painter().line_segment(
+            [
+                Pos2::new(artist_rect.left(), artist_rect.bottom() - 1.5),
+                Pos2::new(
+                    (artist_rect.left() + artist_clean.chars().count() as f32 * 5.7)
+                        .min(artist_rect.right()),
+                    artist_rect.bottom() - 1.5,
+                ),
+            ],
+            Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+        );
+    }
 
     let right = row_rect.right();
     let cy = row_rect.center().y;
@@ -16281,7 +19748,12 @@ fn playlist_detail_track_row(
         // row (same menu as Home/Tracks). Must NOT also play.
         action = PlaylistDetailRowAction::ContextSelect;
     } else if row_resp.clicked() && row_resp.drag_delta().length() < 4.0 {
-        action = PlaylistDetailRowAction::Play;
+        let pointer = row_resp.interact_pointer_pos().unwrap_or(Pos2::ZERO);
+        if artist_hovered && artist_rect.contains(pointer) {
+            action = PlaylistDetailRowAction::GoToArtist;
+        } else {
+            action = PlaylistDetailRowAction::Play;
+        }
     }
     (action, row_rect, dragging, row_resp.drag_stopped())
 }
@@ -16954,6 +20426,7 @@ mod playlist_restore_tests {
             muted: false,
             ui_scale: 1.0,
             lyrics: Vec::<CachedLyrics>::new(),
+            ..Default::default()
         };
         app.apply_saved_state(&mut saved);
 

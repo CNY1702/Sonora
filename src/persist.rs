@@ -62,6 +62,11 @@ pub struct PersistedState {
     /// Offline lyrics cache from LRCLIB fetches.
     #[serde(default)]
     pub lyrics: Vec<CachedLyrics>,
+    /// Followed artist names (clean, " - Topic" stripped) persisted in
+    /// follow order. `#[serde(default)]` so older state.json files load
+    /// with an empty list — zero data loss.
+    #[serde(default)]
+    pub followed_artists: Vec<String>,
 }
 
 fn default_ui_scale() -> f32 {

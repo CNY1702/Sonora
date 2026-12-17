@@ -427,6 +427,64 @@ fn finish_search_ex(text: &str, query: &str, plain_youtube: bool) -> Vec<OnlineT
 
 /// Run one yt-dlp flat-playlist search command and collect stdout. Returns
 /// `None` when yt-dlp itself fails (its stderr's first line is the reason).
+/// `run_flat_search` with a hard wall-clock timeout: the child yt-dlp
+/// process is killed after `secs` seconds so a hung network fetch can
+/// never leave the Albums tab stuck on "Loading releases..." forever.
+fn run_flat_search_timeout(
+    cmd: &CommandTemplate,
+    args: &[&str],
+    secs: u64,
+) -> Result<String, String> {
+    use std::io::Read;
+    let mut command = cmd.command();
+    // Belt-and-braces: yt-dlp's own network timeout caps per-request
+    // stalls, our kill switch caps the whole run.
+    command.arg("--socket-timeout").arg("10");
+    for arg in args {
+        command.arg(arg);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW is applied by CommandTemplate::command already.
+    }
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    // Poll stdout to EOF (pipe would otherwise block on a full buffer).
+    let mut stdout_bytes: Vec<u8> = Vec::new();
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let _ = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let _ = stdout_pipe.read_to_end(&mut stdout_bytes);
+        });
+        loop {
+            if child.try_wait().is_ok_and(|st| st.is_some()) {
+                let _ = reader.join();
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = reader.join();
+                return Err(format!("yt-dlp timed out after {secs}s"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ok(())
+    });
+    let status = child.try_wait().ok().flatten();
+    let ok = status.map(|st| st.success()).unwrap_or(false);
+    if !ok {
+        // Killed on timeout already returned; non-zero exit without
+        // stderr plumbing: report generic failure (stderr read is best
+        // effort).
+        return Err("yt-dlp exited with an error".to_owned());
+    }
+    Ok(String::from_utf8_lossy(&stdout_bytes).to_string())
+}
+
 fn run_flat_search(cmd: &CommandTemplate, args: &[&str]) -> Result<String, String> {
     let mut command = cmd.command();
     for arg in common_ytdlp_args() {
@@ -463,17 +521,24 @@ const PARAMS_SONGS_ENCODED: &str = "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D";
 const PARAMS_SONGS_LITERAL: &str = "EgWKAQIIAWoKEAMQBBAJEAoQBQ==";
 
 fn innertube_post(url: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .timeout_global(Some(std::time::Duration::from_secs(8)))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .build()
-        .into();
+    // One shared keep-alive agent for ALL InnerTube calls: /search and
+    // /browse reuse the same pooled TLS connection instead of paying a
+    // fresh handshake per request.
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .max_idle_connections(8)
+            .timeout_global(Some(std::time::Duration::from_secs(8)))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .build()
+            .into()
+    });
     let mut response = agent
         .post(url)
         .header("Content-Type", "application/json")
@@ -646,7 +711,37 @@ fn parse_row_into_track(row: &serde_json::Value) -> Option<OnlineTrack> {
         .filter(|t| !t.trim().is_empty())
         .map(|t| clean_topic_artist(t))
         .unwrap_or_else(|| "Unknown artist".to_owned());
-    let duration_secs = runs.iter().rev().find_map(|t| parse_mmss(t)).unwrap_or(0);
+    // Duration: album/song rows often put it in a FIXED column rather than
+    // the flexible ones — check fixedColumns[0] first, then sweep EVERY run
+    // of every flexColumn for an MM:SS / H:MM:SS token.
+    let mut duration_secs = row
+        .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+        .and_then(|v| v.as_str())
+        .and_then(parse_mmss)
+        .unwrap_or(0);
+    if duration_secs == 0 {
+        duration_secs = row
+            .pointer("/flexColumns")
+            .and_then(|v| v.as_array())
+            .map(|cols| {
+                for col in cols {
+                    if let Some(runs) = col
+                        .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                        .and_then(|v| v.as_array())
+                    {
+                        for r in runs.iter().rev() {
+                            if let Some(text) = r.get("text").and_then(|t| t.as_str()) {
+                                if let Some(secs) = parse_mmss(text) {
+                                    return secs;
+                                }
+                            }
+                        }
+                    }
+                }
+                0
+            })
+            .unwrap_or(0);
+    }
     let thumbnail_url = row
         .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
         .and_then(|v| v.as_array())
@@ -704,7 +799,8 @@ fn parse_innertube_songs(value: &serde_json::Value) -> (Vec<OnlineTrack>, Option
 pub enum DownloadOutcome {
     /// Saved successfully.
     Saved,
-    Failed(String),
+    /// Failed (the reason is logged to stderr at the failure site).
+    Failed,
 }
 
 /// Resolve a video's real artist/title via `--dump-json --no-download`
@@ -838,7 +934,7 @@ pub fn download_playlist_batch(
                         &template.display().to_string(),
                     ) {
                         DownloadOutcome::Saved => PlaylistDownloadOutcome::Done,
-                        DownloadOutcome::Failed(e) => PlaylistDownloadOutcome::Failed(e),
+                        DownloadOutcome::Failed => PlaylistDownloadOutcome::Failed(String::from("yt-dlp download failed")),
                     }
                 }
             };
@@ -914,7 +1010,6 @@ pub fn download_audio(
         ));
     }
 
-    let mut last_err = String::from("unknown yt-dlp error");
     for args in &attempts {
         let mut command = cmd.command();
         for arg in args {
@@ -922,17 +1017,17 @@ pub fn download_audio(
         }
         let output = match command.output() {
             Ok(o) => o,
-            Err(e) => return DownloadOutcome::Failed(format!("cannot run yt-dlp: {e}")),
+            Err(_) => return DownloadOutcome::Failed,
         };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
-            last_err = clean_stream_error(first_line);
+            eprintln!("yt-dlp download attempt failed: {first_line}");
             continue; // gated or failed: try the next attempt
         }
         return DownloadOutcome::Saved;
     }
-    DownloadOutcome::Failed(last_err)
+    DownloadOutcome::Failed
 }
 
 /// Download one online track's audio to an EXACT user-chosen path (the
@@ -997,7 +1092,6 @@ fn download_audio_with_template(
         ));
     }
 
-    let mut last_err = String::from("unknown yt-dlp error");
     for args in &attempts {
         let mut command = cmd.command();
         for arg in args {
@@ -1005,17 +1099,17 @@ fn download_audio_with_template(
         }
         let output = match command.output() {
             Ok(o) => o,
-            Err(e) => return DownloadOutcome::Failed(format!("cannot run yt-dlp: {e}")),
+            Err(_) => return DownloadOutcome::Failed,
         };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
-            last_err = clean_stream_error(first_line);
+            eprintln!("yt-dlp download attempt failed: {first_line}");
             continue; // gated or failed: try the next attempt
         }
         return DownloadOutcome::Saved;
     }
-    DownloadOutcome::Failed(last_err)
+    DownloadOutcome::Failed
 }
 
 /// Strip characters Windows filenames reject, plus control glyphs.
@@ -1270,6 +1364,7 @@ pub struct OpenedStream {
 pub const LIVE_STREAM_BUFFER_CAP: usize = 32 * 1024 * 1024;
 
 /// Cached ffmpeg path: located at most once per session.
+#[cfg(not(windows))]
 static FFMPEG_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// Locate an `ffmpeg` executable: next to the app binary, in the working
@@ -1277,6 +1372,7 @@ static FFMPEG_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::
 /// for relative names on Windows, so probe candidates explicitly). The
 /// result is cached in a OnceLock so the `where ffmpeg` probe runs at
 /// most once per session, with CREATE_NO_WINDOW so no console flashes.
+#[cfg(not(windows))]
 fn locate_ffmpeg() -> Option<PathBuf> {
     FFMPEG_PATH
         .get_or_init(|| {
@@ -1517,6 +1613,7 @@ fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
 /// samples at 44100 Hz, converting endianness-neutral little-endian pairs.
 /// Killing/reaping the ffmpeg child happens on Drop (and on explicit
 /// `kill()`), so no orphan ffmpeg.exe survives a station switch or Stop.
+#[cfg(not(windows))]
 struct FfmpegPcmSource {
     reader: std::process::ChildStdout,
     child: Option<std::process::Child>,
@@ -1524,6 +1621,7 @@ struct FfmpegPcmSource {
     pending_byte: Option<u8>,
 }
 
+#[cfg(not(windows))]
 impl FfmpegPcmSource {
     fn kill(&mut self) {
         if let Some(child) = self.child.as_mut() {
@@ -1534,12 +1632,14 @@ impl FfmpegPcmSource {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for FfmpegPcmSource {
     fn drop(&mut self) {
         self.kill();
     }
 }
 
+#[cfg(not(windows))]
 impl Iterator for FfmpegPcmSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
@@ -1558,6 +1658,7 @@ impl Iterator for FfmpegPcmSource {
     }
 }
 
+#[cfg(not(windows))]
 impl rodio::Source for FfmpegPcmSource {
     fn current_span_len(&self) -> Option<usize> {
         // Unknown span boundaries for a pipe: let rodio poll naturally.
@@ -1574,6 +1675,7 @@ impl rodio::Source for FfmpegPcmSource {
     }
 }
 
+#[cfg(not(windows))]
 /// ffmpeg path: spawn the transcoder and wrap its stdout (s16le 44100 Hz
 /// stereo PCM) directly as a rodio source — Revma AAC, StreamTheWorld, and
 /// HLS streams all decode identically, no symphonia AAC stalls possible.
@@ -2833,7 +2935,7 @@ fn split_pages(tracks: Vec<OnlineTrack>, size: usize) -> Vec<Vec<OnlineTrack>> {
 /// Reassemble yt-dlp `--print` tab-separated lines into the JSON-object
 /// shape `parse_search_lines` expects, so both command modes share one
 /// parser. Missing fields become empty strings.
-fn convert_print_lines(text: &str) -> String {
+pub fn convert_print_lines(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
         let line = line.trim();
@@ -3495,6 +3597,1503 @@ pub fn format_online_duration(secs: u32) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Artist profile fetching (v3.2.0): a background-only discography lookup
+// combining an InnerTube Music search (tracks + artist header metadata)
+// with yt-dlp `--dump-json` rows for view counts. Never called from the
+// UI thread; results travel through the app's channel into a per-session
+// in-memory cache.
+// ---------------------------------------------------------------------------
+
+/// One track row of an artist profile: everything the Popular / Albums /
+/// Mix views need. Serialized into the on-disk artist cache.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArtistTrack {
+    pub track: OnlineTrack,
+    /// Compact human view count ("2.4B views"), empty when unknown.
+    pub views: String,
+    /// Album / release grouping when metadata carries one.
+    pub album: Option<String>,
+}
+
+/// One resolved artist profile.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ArtistProfileData {
+    /// Clean artist name (Topic suffix stripped).
+    pub artist: String,
+    /// Circular avatar / portrait URL (channel thumbnail), if any.
+    pub avatar_url: Option<String>,
+    /// Wide banner image URL, if any.
+    pub banner_url: Option<String>,
+    /// Compact subscriber label ("12.4M subscribers"), empty when unknown.
+    pub subscribers: String,
+    /// Top tracks (most-viewed first where view counts existed).
+    pub top_tracks: Vec<ArtistTrack>,
+    /// Distinct album / release names detected across the results.
+    pub albums: Vec<String>,
+    /// Album / release cards detected via a dedicated playlist search:
+    /// title, cover thumbnail URL, and (when parseable) the year.
+    pub album_releases: Vec<AlbumRelease>,
+}
+
+/// One album / EP / release card for the artist's Albums tab: sourced from
+/// a dedicated YouTube playlist search (`--flat-playlist` over
+/// `ypsearch`/playlist results), so it works even when every track row of
+/// the flat song search carries no album metadata.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlbumRelease {
+    /// Release title as shown on YouTube ("Album - Artist", "Artist - Topic"
+    /// style rows are cleaned by the caller).
+    pub title: String,
+    /// Playlist id — playable via `https://www.youtube.com/playlist?list=<id>`
+    /// or yt-dlp flat extraction.
+    pub playlist_id: String,
+    /// Cover thumbnail URL (largest available).
+    pub thumbnail_url: Option<String>,
+    /// Year / extra label parsed from the title when present ("2011").
+    pub year: Option<String>,
+    /// Track count when the row exposes it ("-1" / unknown otherwise).
+    pub track_count: Option<u32>,
+}
+
+/// Title markers that identify non-song uploads a music search can
+/// surface: lyric videos, dance covers/rehearsals, reactions, karaokes,
+/// instrumentals, live footage, interviews, promos. Case-insensitive.
+/// Title markers that identify non-song uploads a music search can
+/// surface: lyric videos, dance covers/rehearsals, reactions, karaokes,
+/// parodies, memes, sing-alongs, instrumentals, live footage, interviews,
+/// promos. Case-insensitive. ("remix" is excluded too: official album
+/// remixes keep appearing via the Albums shelf, and Popular should list
+/// the artist's canonical songs.)
+const ARTIST_TITLE_BLOCKLIST: [&str; 27] = [
+    "lyric video",
+    "lyrics",
+    "lyric",
+    "sing-along",
+    "sing along",
+    "sing along:",
+    "dance",
+    "rehearsal",
+    "in public",
+    "reaction",
+    "cover",
+    "karaoke",
+    "instrumental",
+    "behind the scenes",
+    "interview",
+    "trailer",
+    "teaser",
+    "fan made",
+    "parody",
+    "meme",
+    "peppa pig",
+    // Music videos (v3.2.0 Popular lists songs only): the InnerTube Songs
+    // shelf is the primary source, but yt-dlp fallback rows and leftover
+    // search merges can still carry them.
+    "official video",
+    "official hd video",
+    "official music video",
+    "music video",
+    "official visualiser",
+    "visualizer",
+];
+
+/// True when a track title carries a non-song marker (see blocklist). The
+/// marker can be bracketed ("(Sing-Along)", "[Dance Version]") or plain.
+pub fn is_non_song_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    if ARTIST_TITLE_BLOCKLIST.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // Bracketed MV markers: "(mv)", "[mv]", "(M/V)", "[M/V]".
+    if lower.contains("(mv)") || lower.contains("[mv]") || lower.contains("(m/v)") || lower.contains("[m/v]") {
+        return true;
+    }
+    // Meme comparison uploads: "<Song>" vs CATS / vs DOGS / "but it's...".
+    if lower.contains(" vs ") || lower.contains("but it's") {
+        return true;
+    }
+    // Bare "live" (music videos, live versions) — but not inside words
+    // like "alive"/"live in" song titles handled by the caller's explicit
+    // "live at" marker; a standalone "live" token is the giveaway.
+    lower.split_whitespace().any(|w| {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+        w == "live"
+    })
+}
+
+/// "947123456" -> "947.1M views"; 0/absent -> "". Compact SI-style suffix
+/// matching YouTube's own formatting.
+pub fn format_compact_views(n: u64) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    let (value, suffix) = if n >= 1_000_000_000 {
+        (n as f64 / 1_000_000_000.0, "B")
+    } else if n >= 1_000_000 {
+        (n as f64 / 1_000_000.0, "M")
+    } else if n >= 1_000 {
+        (n as f64 / 1_000.0, "K")
+    } else {
+        (n as f64, "")
+    };
+    let text = if value >= 100.0 || suffix.is_empty() {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    format!("{text}{suffix} views")
+}
+
+/// Fetch a playlist's tracks via yt-dlp flat extraction (background only).
+/// Returns playable OnlineTrack rows for an album/release card click.
+pub fn fetch_playlist_tracks(cmd: &CommandTemplate, playlist_id: &str) -> Vec<OnlineTrack> {
+    let url = format!("https://www.youtube.com/playlist?list={playlist_id}");
+    let Ok(text) = run_flat_search(
+        cmd,
+        &[
+            "--flat-playlist",
+            "--print",
+            "%(id)s	%(title)s	%(channel,uploader|Unknown Artist)s	%(duration)s",
+            &url,
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in convert_print_lines(&text).lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let id = value.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+        if id.len() != 11 {
+            continue;
+        }
+        let title = value
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown title")
+            .to_owned();
+        let raw_channel = value
+            .get("channel")
+            .or_else(|| value.get("uploader"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let channel = clean_topic_artist(&raw_channel);
+        let duration_secs = extract_duration(&value);
+        out.push(OnlineTrack {
+            id: id.to_owned(),
+            title,
+            channel,
+            raw_channel,
+            duration_secs,
+            thumbnail_url: None,
+        });
+    }
+    out
+}
+
+/// Parse a compact subscriber text like "12.4M" out of InnerTube's
+/// subscriberCountText ("12.4M subscribers"); empty when absent.
+fn parse_subscriber_label(text: &str) -> String {
+    let first = text.split_whitespace().next().unwrap_or("").to_owned();
+    first
+}
+
+/// Extract a channel avatar / banner URL: walks every `avatar` /
+/// `thumbnailRenderer` style object for the largest thumbnail entry.
+fn largest_thumbnail(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_object()?
+        .values()
+        .filter_map(|v| {
+            v.pointer("/thumbnails")
+                .or_else(|| v.pointer("/image/thumbnails"))
+                .and_then(|t| t.as_array())
+        })
+        .flatten()
+        .filter_map(|t| {
+            let url = t.get("url")?.as_str()?;
+            let width = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+            Some((width, url.to_owned()))
+        })
+        .max_by_key(|(w, _)| *w)
+        .map(|(_, url)| url)
+}
+
+/// Fetch a full artist profile for `artist_name`. BLOCKING (InnerTube HTTPS
+/// + one yt-dlp search for view counts); background thread ONLY. All
+/// failures degrade gracefully — a partial profile (e.g. tracks without a
+/// banner) is still returned.
+/// Fetch the artist's album / release cards via ONE fast flat search
+/// (`ytsearch8:<artist> full album`, `--flat-playlist --dump-json`):
+/// playlist/album entries carry their own id + title + thumbnail, so no
+/// per-album yt-dlp processes are spawned at all. Hard 12s timeout means
+/// the Albums tab always settles — either releases render or the clean
+/// "No albums found." empty state shows — never stuck loading.
+pub fn fetch_artist_albums(cmd: &CommandTemplate, artist_name: &str) -> Vec<AlbumRelease> {
+    let artist = clean_topic_artist(artist_name);
+    let mut out: Vec<AlbumRelease> = Vec::new();
+    let artist_lower = artist.to_lowercase();
+    let artist_norm = normalize_artist_match(&artist);
+    // JSON per line: playlist rows expose playlist ids + thumbnails.
+    let Ok(text) = run_flat_search_timeout(
+        cmd,
+        &[
+            "--flat-playlist",
+            "--dump-json",
+            "--no-warnings",
+            &format!("ytsearch8:\"{artist}\" full album"),
+        ],
+        12,
+    ) else {
+        return out;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        // Playlist rows: "_type":"playlist" with an id that is NOT a video
+        // id (album/browse ids are longer than 11 chars).
+        let id = value.get("id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let is_playlist = value.get("_type").and_then(|v| v.as_str()) == Some("playlist")
+            || (id.len() > 11 && value.get("playlist_count").is_some());
+        if !is_playlist || id.len() < 12 || id.len() == 11 {
+            continue;
+        }
+        let raw_title = value
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if raw_title.is_empty() {
+            continue;
+        }
+        // Must reference the artist (normalized containment on the title).
+        let title_lower = raw_title.to_lowercase();
+        let title_norm = normalize_artist_match(&raw_title);
+        if !artist_norm.is_empty()
+            && !title_norm.contains(&artist_norm)
+            && !title_lower.contains(&artist_lower)
+        {
+            continue;
+        }
+        let thumbnail_url = value
+            .pointer("/thumbnails/0/url")
+            .or_else(|| value.pointer("/thumbnail/url"))
+            .and_then(|u| u.as_str())
+            .map(str::to_owned);
+        let track_count = value
+            .get("playlist_count")
+            .and_then(|c| c.as_u64())
+            .map(|c| c as u32)
+            .filter(|n| *n > 1);
+        // Clean display title: drop "<Artist> - " duplication and a
+        // trailing "(1999)"-style year into the year field.
+        let mut title = clean_topic_artist(&raw_title);
+        let prefix = format!("{artist} - ");
+        if title.to_lowercase().starts_with(&prefix.to_lowercase()) {
+            title = title[prefix.len()..].trim().to_owned();
+        }
+        let title_year = title
+            .trim_end_matches(')')
+            .rsplit_once('(')
+            .and_then(|(rest, y)| {
+                let y = y.trim();
+                if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) {
+                    Some((rest.trim().to_owned(), y.to_owned()))
+                } else {
+                    None
+                }
+            });
+        let mut year: Option<String> = None;
+        if let Some((t, y)) = title_year {
+            title = t;
+            year = Some(y);
+        }
+        title = title.trim().to_owned();
+        if title.is_empty() || title.len() > 80 {
+            continue;
+        }
+        // Skip obvious compilation / tribute / karaoke sets.
+        let lower = title.to_lowercase();
+        let is_compilation = lower.contains("tribute")
+            || lower.contains("karaoke")
+            || lower.contains("compilation")
+            || lower.contains("babies go")
+            || lower.contains("lullaby")
+            || lower.contains("covers")
+            || lower.contains("various artists");
+        if is_compilation {
+            continue;
+        }
+        if !out.iter().any(|r| r.title.eq_ignore_ascii_case(&title)) {
+            out.push(AlbumRelease {
+                title,
+                playlist_id: id,
+                thumbnail_url,
+                year,
+                track_count,
+            });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// InnerTube artist browse (v3.2.0): the PRIMARY source for artist avatar,
+// banner, Popular songs, and album/release shelves. Direct HTTPS POSTs to
+// YouTube Music's public InnerTube endpoint (WEB_REMIX client) — no yt-dlp
+// processes, a few hundred ms per call. yt-dlp remains a silent fallback.
+// ---------------------------------------------------------------------------
+
+/// URL-encoded search-filter params for the YouTube Music "Artists" shelf.
+/// (The same base64 params family as the Songs filter; 4gMQ refers to the
+/// artist results type in the WEB_REMIX search params grammar. Tried first
+/// with the Artists filter, then without params.)
+const PARAMS_ARTISTS_ENCODED: &str = "EgWKAQIgAWoKEAMQBBAJEAoQBQ%3D%3D";
+const PARAMS_ARTISTS_LITERAL: &str = "EgWKAQIgAWoKEAMQBBAJEAoQBQ==";
+
+/// Search YouTube Music with the Artists filter; returns the best-matching
+/// artist `browseId` (the top artist card whose name matches the requested
+/// artist — never a random unrelated channel).
+/// Resolved artist identity from the Artists-filter search:
+/// (browseId, card avatar URL from the search page).
+fn innertube_artist_browse_id(query: &str) -> Result<(String, Option<String>), String> {
+    const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+    let attempts = [
+        Some(PARAMS_ARTISTS_ENCODED),
+        Some(PARAMS_ARTISTS_LITERAL),
+        None,
+    ];
+    let artist_norm = normalize_artist_match(query);
+    let mut last_err = String::from("no artists results");
+    for params in attempts {
+        let mut body = serde_json::json!({
+            "context": innertube_client_context(),
+            "query": query,
+        });
+        if let Some(p) = params {
+            body["params"] = serde_json::json!(p);
+        }
+        let value = match innertube_post(ENDPOINT, body) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        // Artist cards: musicCardShelfRenderer (top artist result) with a
+        // browseId navigation endpoint, plus musicResponsiveListItemRenderer
+        // rows in an artist shelf.
+        let mut candidates: Vec<(String, String, Option<String>)> =
+            Vec::new(); // (browseId, name, avatar url)
+        if let Some(card) = value
+            .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicCardShelfRenderer")
+        {
+            let id = card
+                .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let name = card
+                .pointer("/title/runs/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            // Card thumbnail: squareLayout primary thumbnail (the artist
+            // portrait on the top-artist card).
+            // Prefer the most-SQUARE entry of the card's thumbnail list
+            // (the artist portrait, not a wide crop).
+            let avatar = card
+                .pointer("/thumbnail/contentThumbnailRenderer/image/thumbnails")
+                .or_else(|| card.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
+                .and_then(|v| v.as_array())
+                .and_then(|list| {
+                    list.iter()
+                        .filter_map(|t| {
+                            let url = t.get("url").and_then(|u| u.as_str())?;
+                            let w = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+                            let h = t.get("height").and_then(|h| h.as_u64()).unwrap_or(0);
+                            // Square-ness score: smaller |w-h| wins.
+                            Some(((w as i64 - h as i64).abs(), url.to_owned()))
+                        })
+                        .min_by_key(|(diff, _)| *diff)
+                        .map(|(_, url)| url)
+                });
+            if !id.is_empty() {
+                candidates.push((id.to_owned(), name.to_owned(), avatar));
+            }
+        }
+        if let Some(contents) = value
+            .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+            .and_then(|v| v.as_array())
+        {
+            for section in contents {
+                let shelf_rows = section
+                    .pointer("/musicShelfRenderer/contents")
+                    .or_else(|| section.pointer("/musicCarouselShelfRenderer/contents"))
+                    .and_then(|v| v.as_array());
+                if let Some(rows) = shelf_rows {
+                    for row in rows {
+                        let id = row
+                            .pointer("/musicResponsiveListItemRenderer/navigationEndpoint/browseEndpoint/browseId")
+                            .or_else(|| {
+                                row.pointer("/musicTwoRowItemRenderer/navigationEndpoint/browseEndpoint/browseId")
+                            })
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let name = row
+                            .pointer("/musicResponsiveListItemRenderer/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                            .or_else(|| {
+                                row.pointer("/musicTwoRowItemRenderer/title/runs/0/text")
+                            })
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !id.is_empty() && id.starts_with("UC") {
+                            candidates.push((id.to_owned(), name.to_owned(), None));
+                        }
+                    }
+                }
+            }
+        }
+        // Identity gate: the candidate's name must closely match the
+        // requested artist (normalized alphanumerics containment).
+        for (id, name, avatar) in candidates {
+            let name_norm = normalize_artist_match(&clean_topic_artist(&name));
+            if !name_norm.is_empty()
+                && !artist_norm.is_empty()
+                && (name_norm == artist_norm
+                    || name_norm.contains(&artist_norm)
+                    || artist_norm.contains(&name_norm))
+            {
+                return Ok((id, avatar));
+            }
+        }
+        last_err = "no matching artist card".to_owned();
+    }
+    Err(last_err)
+}
+
+/// Fetch the artist's full YouTube Music page (`/browse` with the artist
+/// browseId) and parse EVERYTHING the profile needs:
+/// - header avatar (square thumbnails) + banner + subscriber count
+/// - the official Songs shelf -> Popular tracks (only real songs)
+/// - the Albums / Singles & EPs shelves -> release cards
+/// Returns the fully-populated ArtistProfileData.
+fn innertube_artist_browse(
+    browse_id: &str,
+    artist: &str,
+    search_avatar_url: Option<String>,
+) -> Result<ArtistProfileData, String> {
+    const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+    let body = serde_json::json!({
+        "context": innertube_client_context(),
+        "browseId": browse_id,
+    });
+    let value = innertube_post(ENDPOINT, body)?;
+    let artist_norm = normalize_artist_match(artist);
+
+    let mut data = ArtistProfileData {
+        artist: artist.to_owned(),
+        ..Default::default()
+    };
+
+    // --- Header: avatar / banner / subscribers ---------------------------
+    // Header shapes: musicImmersiveHeaderRenderer (artist page) and
+    // musicVisualHeaderRenderer. Thumbnails live under
+    // thumbnail/musicThumbnailRenderer/thumbnail/thumbnails and under
+    // foregroundThumbnailRenderer for the wide banner.
+    let header = value
+        .pointer("/header/musicImmersiveHeaderRenderer")
+        .or_else(|| value.pointer("/header/musicVisualHeaderRenderer"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if !header.is_null() {
+        // Square avatar: sweep EVERY header thumbnail path — immersive and
+        // visual headers nest the square avatar in different places.
+        let mut best_avatar: Option<(u64, String)> = None;
+        for path in [
+            "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+            "/thumbnail/musicThumbnailRenderer/thumbnails",
+            "/thumbnail/contentThumbnailRenderer/image/thumbnails",
+            "/foregroundThumbnail/musicThumbnailRenderer/thumbnails",
+            "/foregroundThumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+        ] {
+            if let Some(list) = header.pointer(path).and_then(|v| v.as_array()) {
+                for t in list {
+                    let url = t.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                    let w = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+                    let h = t.get("height").and_then(|h| h.as_u64()).unwrap_or(0);
+                    // Only square-ish thumbs (the avatar), never banner crops.
+                    if url.contains("fcrop64") || (w > 0 && h > 0 && w * 5 > h * 7) {
+                        continue;
+                    }
+                    if best_avatar.as_ref().map(|(bw, _)| w > *bw).unwrap_or(true) {
+                        best_avatar = Some((w, url.to_owned()));
+                    }
+                }
+            }
+        }
+        // Wide banner: every banner-shaped path (wide thumbs, banner-crop
+        // URLs, foreground strips) — pick the largest.
+        let mut best_banner: Option<(u64, String)> = None;
+        for path in [
+            "/foregroundThumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+            "/foregroundThumbnailRenderer/thumbnail/thumbnails",
+            "/backgroundThumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+            "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+            "/thumbnail/musicThumbnailRenderer/thumbnails",
+        ] {
+            if let Some(list) = header.pointer(path).and_then(|v| v.as_array()) {
+                for t in list {
+                    let url = t.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                    let w = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+                    let h = t.get("height").and_then(|h| h.as_u64()).unwrap_or(0);
+                    // Banner-shaped: wide aspect OR the fcrop64 banner crop.
+                    let is_wide = (h == 0 && w > 0) || (h > 0 && w * 5 > h * 7);
+                    let is_banner_crop = url.contains("fcrop64");
+                    if !is_wide && !is_banner_crop {
+                        continue;
+                    }
+                    if best_banner.as_ref().map(|(bw, _)| w > *bw).unwrap_or(true) {
+                        best_banner = Some((w, url.to_owned()));
+                    }
+                }
+            }
+        }
+        // Banner: store the LARGEST-width entry (thumbnails arrays are
+        // ascending; max_by width is explicit) rewritten to the crisp hero
+        // resolution so it never grabs a tiny thumbnail.
+        if let Some((_, burl)) = best_banner.as_ref() {
+            data.banner_url = hero_banner_url(burl);
+        }
+        // Square/portrait avatar: the header's foregroundThumbnail (visual
+        // header pages) — the highest-trust in-page source.
+        if let Some((_, url)) = best_avatar {
+            data.avatar_url = Some(url);
+        }
+
+        let mut best_banner: Option<(u64, String)> = None;
+        for path in [
+            "/foregroundThumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+            "/foregroundThumbnailRenderer/thumbnail/thumbnails",
+            "/backgroundThumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+            "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+            "/thumbnail/musicThumbnailRenderer/thumbnails",
+        ] {
+            if let Some(list) = header.pointer(path).and_then(|v| v.as_array()) {
+                for t in list {
+                    let url = t.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                    let w = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+                    let h = t.get("height").and_then(|h| h.as_u64()).unwrap_or(0);
+                    // Banner-shaped: wide aspect OR the fcrop64 banner crop.
+                    let is_wide = (h == 0 && w > 0) || (h > 0 && w * 5 > h * 7);
+                    let is_banner_crop = url.contains("fcrop64");
+                    if !is_wide && !is_banner_crop {
+                        continue;
+                    }
+                    if best_banner.as_ref().map(|(bw, _)| w > *bw).unwrap_or(true) {
+                        best_banner = Some((w, url.to_owned()));
+                    }
+                }
+            }
+        }
+        if let Some((_, url)) = best_banner {
+            data.banner_url = Some(url);
+        }
+        // Subscriber count.
+        let subs = header
+            .pointer("/subscriptionButton/subscribeButtonRenderer/subscriberCountText/simpleText")
+            .or_else(|| header.pointer("/subscriptionButton/subscribeButtonRenderer/subscriberCountText/runs/0/text"))
+            .and_then(|v| v.as_str())
+            .map(parse_subscriber_label)
+            .unwrap_or_default();
+        if !subs.is_empty() {
+            data.subscribers = subs;
+        }
+    }
+
+    // --- Shelf walk: Songs shelf + Albums / Singles & EPs carousels -------
+    let shelves = value
+        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .or_else(|| {
+            // Two-column artist pages nest shelves under secondaryContents.
+            value.pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents")
+        })
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut seen_ids = std::collections::HashSet::new();
+    // (browseId, params) of the Songs shelf's "full list" continuation —
+    // the preview shelf shows ~5 songs; the bottom endpoint fetches all.
+    let mut songs_full: Option<(String, String)> = None;
+    for section in &shelves {
+        // Songs: musicShelfRenderer with a Songs title.
+        if let Some(shelf) = section.get("musicShelfRenderer") {
+            let shelf_title = shelf
+                .pointer("/title/runs/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if shelf_title.contains("song") || shelf_title.contains("popular") {
+                // Grab the full-list endpoint FIRST (bottom of the shelf or
+                // the title's own navigation endpoint).
+                let bottom = shelf
+                    .pointer("/bottomEndpoint/browseEndpoint")
+                    .or_else(|| {
+                        shelf.pointer("/title/runs/0/navigationEndpoint/browseEndpoint")
+                    });
+                if let Some(ep) = bottom {
+                    let bid = ep.get("browseId").and_then(|v| v.as_str()).unwrap_or("");
+                    let prm = ep.get("params").and_then(|v| v.as_str()).unwrap_or("");
+                    if !bid.is_empty() {
+                        songs_full = Some((bid.to_owned(), prm.to_owned()));
+                    }
+                }
+                if let Some(rows) = shelf.get("contents").and_then(|v| v.as_array()) {
+                    for row in rows {
+                        if let Some(r) = row.get("musicResponsiveListItemRenderer") {
+                            if let Some(mut track) = parse_row_into_track(r) {
+                                // Songs shelf only: strip MVs/lyric/fan
+                                // uploads that occasionally surface.
+                                if is_non_song_title(&track.title) {
+                                    continue;
+                                }
+                                // Prefer shelf artist (the page's artist).
+                                if track.channel == "Unknown artist" || track.channel.is_empty() {
+                                    track.channel = artist.to_owned();
+                                    track.raw_channel = artist.to_owned();
+                                }
+                                if seen_ids.insert(track.id.clone()) {
+                                    data.top_tracks.push(ArtistTrack {
+                                        track,
+                                        views: String::new(),
+                                        album: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        // Albums / Singles & EPs: musicCarouselShelfRenderer of
+        // musicTwoRowItemRenderer cells with album browse ids (MPREb...).
+        if let Some(carousel) = section.get("musicCarouselShelfRenderer") {
+            let shelf_title = carousel
+                .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title/runs/0/text")
+                .or_else(|| carousel.pointer("/header/title/runs/0/text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let is_release_shelf = shelf_title.contains("album")
+                || shelf_title.contains("single")
+                || shelf_title.contains("ep");
+            if !is_release_shelf {
+                continue;
+            }
+            if let Some(cells) = carousel.get("contents").and_then(|v| v.as_array()) {
+                for cell in cells {
+                    let item = cell
+                        .get("musicTwoRowItemRenderer")
+                        .or_else(|| cell.get("musicResponsiveListItemRenderer"));
+                    let Some(item) = item else { continue };
+                    let id = item
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !id.starts_with("MPREb") {
+                        continue;
+                    }
+                    let raw_title = item
+                        .pointer("/title/runs/0/text")
+                        .or_else(|| {
+                            item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                        })
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    if raw_title.is_empty() {
+                        continue;
+                    }
+                    // Subtitle: "Album • 1995" / "EP • 2010" / "Single • 2020".
+                    let subtitle = item
+                        .pointer("/subtitle/runs")
+                        .and_then(|v| v.as_array())
+                        .map(|runs| {
+                            runs.iter()
+                                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("")
+                        })
+                        .unwrap_or_default();
+                    let year = subtitle
+                        .split_whitespace()
+                        .find(|w| {
+                            let w = w.trim_end_matches(|c: char| !c.is_ascii_digit());
+                            w.len() == 4
+                                && w.chars().all(|c| c.is_ascii_digit())
+                                && w.parse::<u32>()
+                                    .map(|y| (1900..2100).contains(&y))
+                                    .unwrap_or(false)
+                        })
+                        .map(str::to_owned);
+                    let thumbnail_url = item
+                        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+                        .or_else(|| item.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|list| list.last())
+                        .and_then(|t| t.get("url"))
+                        .and_then(|u| u.as_str())
+                        .map(str::to_owned);
+                    if !data
+                        .album_releases
+                        .iter()
+                        .any(|r| r.playlist_id == id)
+                    {
+                        data.album_releases.push(AlbumRelease {
+                            title: raw_title,
+                            playlist_id: id.to_owned(),
+                            thumbnail_url,
+                            year,
+                            track_count: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Full Songs list: the /browse Songs shelf is a ~5-row PREVIEW. Follow
+    // its bottomEndpoint (browseId + params) with one more /browse POST to
+    // pull the complete official songs list (50-100+ tracks). No bottom
+    // endpoint (or too few rows) -> fall back to one InnerTube
+    // Songs-filter search.
+    if songs_full.is_some() || data.top_tracks.len() < 15 {
+        const BROWSE_ENDPOINT: &str =
+            "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+        const SEARCH_ENDPOINT: &str =
+            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+        let mut full_rows: Vec<serde_json::Value> = Vec::new();
+        if let Some((bid, prm)) = &songs_full {
+            let mut body = serde_json::json!({
+                "context": innertube_client_context(),
+                "browseId": bid,
+            });
+            if !prm.is_empty() {
+                body["params"] = serde_json::json!(prm);
+            }
+            if let Ok(full) = innertube_post(BROWSE_ENDPOINT, body) {
+                let paths = [
+                    "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
+                    "/contents/sectionListRenderer/contents",
+                ];
+                for path in paths {
+                    if let Some(sections) = full.pointer(path).and_then(|v| v.as_array()) {
+                        for section in sections {
+                            if let Some(rows) = section
+                                .pointer("/musicShelfRenderer/contents")
+                                .and_then(|v| v.as_array())
+                            {
+                                full_rows.extend(rows.clone());
+                            }
+                        }
+                    }
+                    if !full_rows.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if full_rows.is_empty() {
+            // Fallback: one Songs-filter search for the artist (the same
+            // params the app's song search uses).
+            let body = serde_json::json!({
+                "context": innertube_client_context(),
+                "query": artist,
+                "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
+            });
+            if let Ok(full) = innertube_post(SEARCH_ENDPOINT, body) {
+                if let Some(sections) = full
+                    .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                    .and_then(|v| v.as_array())
+                {
+                    for section in sections {
+                        if let Some(rows) = section
+                            .pointer("/musicShelfRenderer/contents")
+                            .and_then(|v| v.as_array())
+                        {
+                            full_rows.extend(rows.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Merge the full list into top_tracks (dedup by id).
+        for row in &full_rows {
+            let Some(r) = row.get("musicResponsiveListItemRenderer") else {
+                continue;
+            };
+            if let Some(mut track) = parse_row_into_track(r) {
+                if is_non_song_title(&track.title) {
+                    continue;
+                }
+                if track.channel == "Unknown artist" || track.channel.is_empty() {
+                    track.channel = artist.to_owned();
+                    track.raw_channel = artist.to_owned();
+                }
+                if seen_ids.insert(track.id.clone()) {
+                    data.top_tracks.push(ArtistTrack {
+                        track,
+                        views: String::new(),
+                        album: None,
+                    });
+                }
+            }
+        }
+    }
+    // Avatar fallback chain (in priority order):
+    //   1. in-page header foregroundThumbnail (handled above),
+    //   2. the SQUARE thumbnail from the initial Artists /search result,
+    //   3. the banner URL rewritten into a square face-centered crop
+    //      (=w400-h400-p-l90-rj) — never the raw wide banner.
+    if data.avatar_url.is_none() {
+        if let Some(url) = &search_avatar_url {
+            data.avatar_url = Some(url.clone());
+        } else if let Some(banner) = &data.banner_url {
+            data.avatar_url = square_googleusercontent_url(banner);
+        }
+    }
+    let _ = artist_norm;
+    Ok(data)
+}
+
+/// Rewrite a Googleusercontent image URL into a square crop request:
+/// everything after the image id is replaced with `=w400-h400-p-l90-rj`
+/// (400x400 center-cropped portrait). Non-Googleusercontent URLs are
+/// returned unchanged (already usable).
+/// Rewrite a Googleusercontent banner URL to a crisp hero resolution:
+/// everything after the image id is replaced with `=w1600-h660-l90-rj`
+/// (1600x660, JPEG q90). Non-Googleusercontent URLs are returned as-is.
+fn hero_banner_url(url: &str) -> Option<String> {
+    if url.contains("googleusercontent.com") {
+        let base = url.split('=').next().unwrap_or(url);
+        Some(format!("{base}=w1600-h660-l90-rj"))
+    } else {
+        Some(url.to_owned())
+    }
+}
+
+fn square_googleusercontent_url(url: &str) -> Option<String> {
+    if url.contains("googleusercontent.com") {
+        // The image id ends at the first '=' (size/crop params). Request a
+        // 400x400 smart square crop: `-c-` = center/face-aware crop, `-l90`
+        // = JPEG quality, `-rj` = raw JSON-friendly bytes. (The `-p-` smart
+        // person framing variant is tried by nothing else here; `-c-` is
+        // the reliable face-centered crop for group photos.)
+        let base = url.split('=').next().unwrap_or(url);
+        Some(format!("{base}=w400-h400-c-l90-rj"))
+    } else {
+        Some(url.to_owned())
+    }
+}
+
+/// Fetch an album's tracklist directly from YouTube Music InnerTube
+/// `/browse` using the album's `browseId` (`MPREb...`). Returns numbered
+/// playable rows in album order (no yt-dlp process at all). The album
+/// title from the browse header backs the channel field so rows read
+/// "<Artist>" consistently.
+pub fn innertube_album_tracks(browse_id: &str) -> Result<Vec<OnlineTrack>, String> {
+    const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+    let body = serde_json::json!({
+        "context": innertube_client_context(),
+        "browseId": browse_id,
+    });
+    let value = innertube_post(ENDPOINT, body)?;
+    // Album artist: the page header's title run ("Album - <Name>" or the
+    // dedicated album page's runs), with the byline for the artist name.
+    let album_artist = value
+        .pointer("/header/musicDetailHeaderRenderer/subtitle/runs")
+        .and_then(|v| v.as_array())
+        .and_then(|runs| {
+            runs.iter()
+                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                .next()
+                .map(clean_topic_artist)
+        })
+        .filter(|a| !a.is_empty())
+        .unwrap_or_default();
+    let mut out: Vec<OnlineTrack> = Vec::new();
+    // Album tracklists live in one of TWO container shapes depending on the
+    // page layout: singleColumn tabs (classic) or twoColumn secondary
+    // contents. Walk BOTH, collecting every musicShelfRenderer's rows.
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for root in [
+        "/contents/singleColumnBrowseResultsRenderer/tabs",
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents",
+        "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents",
+    ] {
+        if let Some(nodes) = value.pointer(root).and_then(|v| v.as_array()) {
+            for node in nodes {
+                // Tabs carry a nested tabRenderer; section lists carry the
+                // shelf directly.
+                let sections: Vec<&serde_json::Value> = if root.contains("/tabs") && root.ends_with("/tabs") {
+                    node.get("tabRenderer")
+                        .and_then(|t| t.pointer("/content/sectionListRenderer/contents"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().collect())
+                        .unwrap_or_default()
+                } else {
+                    vec![node]
+                };
+                for section in sections {
+                    if let Some(contents) = section
+                        .pointer("/musicShelfRenderer/contents")
+                        .and_then(|v| v.as_array())
+                    {
+                        rows.extend(contents.clone());
+                    }
+                }
+            }
+        }
+        if !rows.is_empty() {
+            break;
+        }
+    }
+    for row in &rows {
+        let Some(r) = row.get("musicResponsiveListItemRenderer") else {
+            continue;
+        };
+        let Some(mut track) = parse_row_into_track(r) else {
+            continue;
+        };
+        // Album rows index with an index column; titles may carry the
+        // artist prefix. Prefer the shelf artist when the row's is missing.
+        if track.channel.is_empty() || track.channel == "Unknown artist" {
+            track.channel = album_artist.clone();
+            track.raw_channel = album_artist.clone();
+        }
+        if track.thumbnail_url.is_none() {
+            // Albums share their artwork with tracks: use the ytimg
+            // convention so covers resolve without extra fetches.
+            track.thumbnail_url = Some(format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                track.id
+            ));
+        }
+        out.push(track);
+    }
+    Ok(out)
+}
+
+pub fn fetch_artist_profile(cmd: &CommandTemplate, artist_name: &str) -> ArtistProfileData {
+    let artist = clean_topic_artist(artist_name);
+    // PRIMARY: InnerTube artist browse (HTTPS, no yt-dlp) — avatar, banner,
+    // subscriber count, official Songs shelf (zero MVs / fan uploads) and
+    // Albums / Singles & EPs shelves in two fast POSTs.
+    if let Ok((browse_id, search_avatar)) = innertube_artist_browse_id(&artist) {
+        if let Ok(mut data) = innertube_artist_browse(&browse_id, &artist, search_avatar.clone()) {
+            if data.avatar_url.is_none() {
+                data.avatar_url = search_avatar;
+            }
+            if !data.top_tracks.is_empty() {
+                return data;
+            }
+        }
+    }
+    // FALLBACK: the legacy yt-dlp / search-page pipeline (silent — the
+    // InnerTube attempt simply failed).
+    let mut data = ArtistProfileData {
+        artist: artist.clone(),
+        ..Default::default()
+    };
+    let query = format!("{artist} topic");
+    if let Ok(value) = innertube_artist_search(&query) {
+        // Trust gate: the header card is only the artist's OWN when its
+        // title / the top-hit channel matches the normalized artist name
+        // (ignoring "/", "-", spaces and " - Topic"). Otherwise the whole
+        // header (avatar/banner) is from a different artist and must be
+        // discarded — this is how "HUNTR/X" picked up a random user photo.
+        let artist_norm = normalize_artist_match(&artist);
+        let header_artist = value
+            .pointer("/header/musicImmersiveHeaderRenderer/title/runs/0/text")
+            .or_else(|| value.pointer("/header/musicVisualHeaderRenderer/title/runs/0/text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let header_norm = normalize_artist_match(&clean_topic_artist(header_artist));
+        let header_matches = !header_norm.is_empty()
+            && (header_norm == artist_norm
+                || artist_norm.contains(&header_norm)
+                || header_norm.contains(&artist_norm));
+        // The Immersive header is YT Music's dedicated artist page — when
+        // its title matches, avatar/banner are trustworthy.
+        if header_matches {
+            data.avatar_url = value
+                .pointer("/header/musicImmersiveHeaderRenderer/thumbnail/contentThumbnailRenderer/image")
+                .and_then(largest_thumbnail)
+                .or_else(|| {
+                    value
+                        .pointer("/header/musicVisualHeaderRenderer")
+                        .and_then(largest_thumbnail)
+                });
+            data.banner_url = value
+                .pointer("/header/musicVisualHeaderRenderer/banner/contentThumbnailRenderer/image")
+                .or_else(|| value.pointer("/header/musicVisualHeaderRenderer"))
+                .and_then(largest_thumbnail);
+        }
+        // Non-matching headers still contribute nothing to the avatar.
+        let _ = &data.banner_url;
+        let subs_direct = if header_matches {
+            value
+                .pointer("/header/musicImmersiveHeaderRenderer/subscriptionButton/subscribeButtonRenderer/subscriberCountText/simpleText")
+                .and_then(|v| v.as_str().map(str::to_owned))
+        } else {
+            None
+        };
+        if let Some(subs) = subs_direct
+            .or_else(|| {
+                // Generic sweep: any subscriberCountText on the page.
+                fn sweep(node: &serde_json::Value) -> Option<String> {
+                    if let Some(text) = node.get("subscriberCountText").and_then(|s| {
+                        s.get("simpleText")
+                            .and_then(|t| t.as_str())
+                            .or_else(|| s.pointer("/runs/0/text").and_then(|t| t.as_str()))
+                    }) {
+                        return Some(text.to_owned());
+                    }
+                    if let Some(map) = node.as_object() {
+                        for v in map.values() {
+                            if let Some(found) = sweep(v) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    if let Some(list) = node.as_array() {
+                        for v in list {
+                            if let Some(found) = sweep(v) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    None
+                }
+                sweep(&value)
+            })
+        {
+            data.subscribers = parse_subscriber_label(&subs);
+        }
+        // Track rows from every musicShelf on the page.
+        let mut seen = std::collections::HashSet::new();
+        if let Ok((tracks, _)) = parse_innertube_songs_public(&value) {
+            for track in tracks {
+                if seen.insert(track.id.clone()) {
+                    data.top_tracks.push(ArtistTrack {
+                        track,
+                        views: String::new(),
+                        album: None,
+                    });
+                }
+            }
+        }
+    }
+    // 2) yt-dlp search for view counts + album fields; merged by video id
+    //    so InnerTube rows keep their clean artist/duration while gaining
+    //    the richer metadata.
+    let mut merged = std::collections::HashMap::new();
+    let flat = format!("ytsearch15:{query}");
+    if let Ok(text) = run_flat_search(
+        cmd,
+        &[
+            "--flat-playlist",
+            "--print",
+            "%(id)s\t%(title)s\t%(channel,uploader|Unknown Artist)s\t%(duration)s\t%(view_count)s\t%(album)s",
+            &flat,
+        ],
+    ) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line == "NA" {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let id = parts[0].trim().to_owned();
+            if id.len() != 11 {
+                continue;
+            }
+            let title = parts[1].trim().to_owned();
+            let raw_channel = parts[2].trim().to_owned();
+            let channel = clean_topic_artist(&raw_channel);
+            let duration_secs = extract_duration(&serde_json::json!({
+                "duration": serde_json::Value::Null,
+                "duration_string": parts[3].trim().to_owned(),
+            }));
+            let views = parts
+                .get(4)
+                .and_then(|v| v.trim().replace(',', "").parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .map(format_compact_views)
+                .unwrap_or_default();
+            let album = parts
+                .get(5)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s != "NA");
+            merged.insert(
+                id.clone(),
+                ArtistTrack {
+                    track: OnlineTrack {
+                        id,
+                        title,
+                        channel: channel.clone(),
+                        raw_channel,
+                        duration_secs,
+                        thumbnail_url: None,
+                    },
+                    views,
+                    album: album.clone(),
+                },
+            );
+            if let Some(a) = &album {
+                if !data.albums.contains(a) {
+                    data.albums.push(a.clone());
+                }
+            }
+        }
+    }
+    // Merge: enrich InnerTube rows with yt-dlp views/album, then append
+    // yt-dlp-only rows, deduped by id. Sort by views presence descending so
+    // the most-popular rows lead the Popular tab.
+    for row in data.top_tracks.iter_mut() {
+        if let Some(m) = merged.remove(&row.track.id) {
+            if row.views.is_empty() {
+                row.views = m.views.clone();
+            }
+            if row.album.is_none() {
+                row.album = m.album.clone();
+            }
+            if row.track.thumbnail_url.is_none() {
+                row.track.thumbnail_url = m.track.thumbnail_url.clone();
+            }
+        }
+    }
+    let mut extras: Vec<ArtistTrack> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in &data.top_tracks {
+        seen.insert(row.track.id.clone());
+    }
+    for m in merged.into_values() {
+        if seen.insert(m.track.id.clone()) {
+            extras.push(m);
+        }
+    }
+    // Non-song uploads (lyric videos, dance covers, reactions, karaokes...)
+    // never belong on an artist's Popular list.
+    data.top_tracks.retain(|r| !is_non_song_title(&r.track.title));
+    extras.retain(|r| !is_non_song_title(&r.track.title));
+    data.top_tracks.append(&mut extras);
+    data.top_tracks.sort_by_key(|r| std::cmp::Reverse(!r.views.is_empty()));
+
+
+    // 4) REAL channel avatar + banner: yt-dlp channel lookup. The
+    //    `--playlist-items 0` flag stops the walk before any tab contents,
+    //    so only the channel header JSON (thumbnails, follower count) is
+    //    fetched. Two candidate channels are tried (the @handle form and a
+    //    quoted "<artist> official artist" channel search), and a
+    //    candidate is ONLY accepted when its channel name closely matches
+    //    the requested artist — names like "HUNTR/X" otherwise resolve to
+    //    random unrelated accounts via the slash-stripped handle.
+    let normalized_artist = normalize_artist_match(&artist);
+    let candidates: Vec<String> = {
+        let mut c = Vec::new();
+        // 1. @handle form (slash/spaces stripped) — matched only after the
+        //    name check below passes.
+        let handle = artist
+            .chars()
+            .filter(|ch| ch.is_alphanumeric() || matches!(*ch, ' ' | '-' | '_'))
+            .collect::<String>()
+            .replace(' ', "");
+        if !handle.is_empty() {
+            c.push(format!("https://www.youtube.com/@{handle}"));
+        }
+        // 2. Exact-quoted channel search for the official artist / Topic
+        //    channel (yt-dlp channel search returns channel pages for
+        //    CHANNEL-type results).
+        c.push(format!(
+            "ytsearch2:\"{}\" official artist channel",
+            artist.replace('"', "")
+        ));
+        c
+    };
+    for url in &candidates {
+        // Channel-search results can include videos; the header JSON is
+        // only meaningful when the extractor resolved a channel page.
+        let Ok(text) = run_flat_search_timeout(
+            cmd,
+            &[
+                "--playlist-items",
+                "0",
+                "--dump-single-json",
+                "--no-warnings",
+                url,
+            ],
+            10,
+        ) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+            continue;
+        };
+        // Identity check: channel / uploader / title must closely match the
+        // artist. A random unrelated account ("Troy Douglas HuntrX") fails
+        // the full-token containment, while "HUNTR/X", "Backstreet Boys -
+        // Topic", "Charlie Puth Official" pass.
+        let channel_name = value
+            .get("channel")
+            .or_else(|| value.get("uploader"))
+            .or_else(|| value.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let channel_norm = normalize_artist_match(&clean_topic_artist(channel_name));
+        let name_matches = !channel_norm.is_empty()
+            && (channel_norm == normalized_artist
+                || channel_norm.starts_with(&format!("{normalized_artist} "))
+                || normalized_artist.starts_with(&format!("{channel_norm} "))
+                || channel_norm.contains(&normalized_artist));
+        if !name_matches {
+            continue;
+        }
+        let thumbs = value
+            .get("thumbnails")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // Square thumb = the real channel avatar (yt3... host).
+        let best_avatar = thumbs
+            .iter()
+            .filter_map(|t| {
+                let url = t.get("url")?.as_str()?;
+                let w = t.get("width").and_then(|w| w.as_u64());
+                let h = t.get("height").and_then(|h| h.as_u64());
+                // Skip banner-crop variants (fcrop64 param) and
+                // non-square thumbs.
+                if url.contains("fcrop64") {
+                    return None;
+                }
+                match (w, h) {
+                    (Some(w), Some(h)) if w == h => Some((w, url.to_owned())),
+                    (None, _) => Some((0, url.to_owned())),
+                    _ => None,
+                }
+            })
+            .max_by_key(|(w, _)| *w);
+        if let Some((_, url)) = best_avatar {
+            data.avatar_url = Some(url);
+        }
+        // Widest thumb = channel banner.
+        if data.banner_url.is_none() {
+            if let Some(best) = thumbs
+                .iter()
+                .filter_map(|t| {
+                    let url = t.get("url")?.as_str()?;
+                    let w = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+                    Some((w, url.to_owned()))
+                })
+                .max_by_key(|(w, _)| *w)
+            {
+                let (_, url) = best;
+                data.banner_url = Some(url);
+            }
+        }
+        // Real subscriber count straight from the channel header.
+        if data.subscribers.is_empty() {
+            if let Some(n) = value.get("channel_follower_count").and_then(|c| c.as_u64()) {
+                let compact = format_compact_count(n);
+                data.subscribers = format!("{compact} subscribers");
+            }
+        }
+        break; // trusted channel found: stop trying candidates
+    }
+    // Last-resort avatar: keep whatever InnerTube header gave us. When no
+    // trustworthy channel matched, fall back to the HIGHEST-PRIORITY
+    // matched official song's own thumbnail (its channel was already
+    // verified to be the artist's Topic/official channel by the sort in
+    // the search pipeline) — never a random channel's avatar.
+    if data.avatar_url.is_none() {
+        let official = data
+            .top_tracks
+            .iter()
+            .find(|r| {
+                r.track.raw_channel.to_lowercase().ends_with(" - topic")
+                    || clean_topic_artist(&r.track.raw_channel)
+                        .eq_ignore_ascii_case(&artist)
+            })
+            .or_else(|| data.top_tracks.first());
+        if let Some(row) = official {
+            data.avatar_url = Some(format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                row.track.id
+            ));
+        }
+    }
+    data
+}
+
+/// Normalized form for channel/artist name matching: lowercase, all
+/// non-alphanumerics dropped ("HUNTR/X" -> "huntrx"). Pure containment on
+/// this form decides whether a channel belongs to the artist.
+fn normalize_artist_match(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+// ---------------------------------------------------------------------------
+// Persistent artist-profile cache: %APPDATA%\Sonorartist_cache.json —
+// revisiting an artist opens instantaneously with zero yt-dlp / CPU spike.
+// Entries hold the full profile (avatar, banner, subscribers, Popular
+// tracks AND fetched albums) plus the fetch timestamp.
+// ---------------------------------------------------------------------------
+
+/// One on-disk cache entry: profile + when it was fetched.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct CachedArtistProfile {
+    pub data: ArtistProfileData,
+    /// True once the (slow) Albums fetch has also completed and been
+    /// folded into `data.album_releases`.
+    pub albums_loaded: bool,
+    /// Unix seconds of the fetch; entries older than ARTIST_CACHE_TTL_SECS
+    /// are re-fetched on access.
+    pub fetched_at: u64,
+    /// Fetched album tracklists keyed by album browseId (`MPREb...`) so
+    /// reopening any album's detail view is instant (no network at all).
+    #[serde(default)]
+    pub album_tracks: std::collections::HashMap<String, Vec<OnlineTrack>>,
+}
+
+/// Cache lifetime: 7 days. Artist discographies move slowly; a week-old
+/// Popular list is still fresh for a music app.
+pub const ARTIST_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Cache schema version. Bumped when the fetch pipeline changes in a way
+/// that makes old cached entries wrong (e.g. the unguarded avatar lookup
+/// that matched "HUNTR/X" to a random user photo): older files are
+/// discarded wholesale on load.
+pub const ARTIST_CACHE_VERSION: u32 = 9;
+
+/// Cache file path: same data-dir convention as persist.rs
+/// (%APPDATA%\Sonorartist_cache.json or the portable fallback).
+fn artist_cache_path() -> std::path::PathBuf {
+    let dir = std::env::var("SONORA_DATA_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var("APPDATA")
+                .ok()
+                .filter(|a| !a.is_empty())
+                .map(|a| std::path::PathBuf::from(a).join("Sonora"))
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+        });
+    dir.join("artist_cache.json")
+}
+
+/// Load the whole artist cache from disk (None on any failure or on a
+/// schema-version mismatch — stale entries from older fetch logic are
+/// discarded rather than served).
+pub fn load_artist_cache() -> Option<std::collections::HashMap<String, CachedArtistProfile>> {
+    let path = artist_cache_path();
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // Accept both the versioned envelope and the bare map (older builds).
+    if let Some(v) = value.get("version").and_then(|v| v.as_u64()) {
+        if v != ARTIST_CACHE_VERSION as u64 {
+            eprintln!("artist cache: stale schema v{v}, discarding");
+            return None;
+        }
+    } else {
+        // Bare map from an older build: untrusted avatars possible.
+        return None;
+    }
+    serde_json::from_value(value.get("entries").cloned().unwrap_or(value)).ok()
+}
+
+/// Write the artist cache to disk (atomic-ish via .tmp rename; failures
+/// logged, never fatal).
+pub fn save_artist_cache(cache: &std::collections::HashMap<String, CachedArtistProfile>) {
+    let path = artist_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let envelope = serde_json::json!({
+        "version": ARTIST_CACHE_VERSION,
+        "entries": cache,
+    });
+    let Ok(json) = serde_json::to_string(&envelope) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        eprintln!("artist cache: cannot write {}", tmp.display());
+    }
+}
+
+/// Compact integer formatting ("12.4M", "947K") for subscriber counts.
+fn format_compact_count(n: u64) -> String {
+    let (value, suffix) = if n >= 1_000_000_000 {
+        (n as f64 / 1_000_000_000.0, "B")
+    } else if n >= 1_000_000 {
+        (n as f64 / 1_000_000.0, "M")
+    } else if n >= 1_000 {
+        (n as f64 / 1_000.0, "K")
+    } else {
+        (n as f64, "")
+    };
+    if value >= 100.0 || suffix.is_empty() {
+        format!("{value:.0}{suffix}")
+    } else {
+        format!("{value:.1}{suffix}")
+    }
+}
+
+/// Thin wrapper so the artist fetcher can reuse the Songs-shelf parser
+/// without exposing internals: returns (tracks, continuation).
+fn parse_innertube_songs_public(
+    value: &serde_json::Value,
+) -> Result<SongSearchPage, String> {
+    let (tracks, cont) = parse_innertube_songs(value);
+    if tracks.is_empty() {
+        Err("no tracks".to_owned())
+    } else {
+        Ok((tracks, cont))
+    }
+}
+
+/// One InnerTube search POST used for the artist header + shelf. Same
+/// WEB_REMIX context as `innertube_song_search`, but returns the raw JSON
+/// so header (avatar/banner/subscribers) parsing stays local.
+fn innertube_artist_search(query: &str) -> Result<serde_json::Value, String> {
+    const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+    let body = serde_json::json!({
+        "context": innertube_client_context(),
+        "query": query,
+    });
+    innertube_post(ENDPOINT, body)
 }
 
 #[cfg(test)]
