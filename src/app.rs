@@ -774,6 +774,10 @@ pub struct PlayerApp {
     /// Followed Artists card currently hovered (drives the page's ambient
     /// color priority).
     followed_hover_artist: Option<String>,
+    /// Video id of the Home row (Recommended For You / Trending Now) whose
+    /// context menu is currently open — keeps that exact row highlighted
+    /// while the menu is up; cleared automatically when the menu closes.
+    home_context_row_id: Option<String>,
     /// Album pending "Save as Playlist" from a grid card: the release is
     /// remembered while its tracklist is fetched on a background thread;
     /// the completion handler creates the playlist on arrival.
@@ -1080,6 +1084,7 @@ impl Default for PlayerApp {
             album_detail_failed: false,
             album_save_feedback: None,
             followed_hover_artist: None,
+            home_context_row_id: None,
             album_card_save_pending: None,
             dragging_playlist_idx: None,
             grid_card_rects_prev: Vec::new(),
@@ -5932,6 +5937,10 @@ impl PlayerApp {
     /// selection in the view that raised it.
     fn draw_track_context_menu(&mut self, ui: &mut Ui) {
         let Some(target) = self.open_track_context_menu.clone() else {
+            // Menu closed: drop the Home row highlight automatically.
+            if self.home_context_row_id.is_some() {
+                self.home_context_row_id = None;
+            }
             return;
         };
         let captured_present = self.context_menu_track.is_some();
@@ -7113,6 +7122,10 @@ impl PlayerApp {
                 .unwrap_or(false);
             let result = result.clone();
             let mut row_click_handled = false;
+            // Highlight this exact row while ITS context menu is open
+            // (same translucent rounded fill as hover/selection elsewhere).
+            let selected =
+                self.home_context_row_id.as_deref() == Some(result.id.as_str());
             let action = online_result_row(
                 ui,
                 &result,
@@ -7123,7 +7136,7 @@ impl PlayerApp {
                 liked,
                 self.track_in_any_playlist(&result.id, &result.title),
                 self.thumbnail_for(&result).as_ref(),
-                false,
+                selected,
                 i,
                 &mut row_click_handled,
                 true, // compact: single click already plays
@@ -7172,6 +7185,15 @@ impl PlayerApp {
                             folder,
                         );
                     }
+                }
+                // Right-click opens the SAME context menu as Search results
+                // (the exact right-clicked row is captured so the menu
+                // resolves against it regardless of self.online_results).
+                OnlineRowAction::ContextMenu(_) => {
+                    self.capture_context_menu_track(None, Some(&result));
+                    self.open_track_context_menu = Some(ContextMenuTarget::SearchOnline);
+                    self.home_context_row_id = Some(result.id.clone());
+                    self.raise_context_menu();
                 }
                 _ => {}
             }
@@ -7232,6 +7254,11 @@ impl PlayerApp {
                 .unwrap_or(false);
             let result = result.clone();
             let mut row_click_handled = false;
+            // Highlight this exact row while ITS context menu is open.
+            // Keyed by track id (not index), so a song appearing in BOTH
+            // sections never highlights both rows.
+            let selected =
+                self.home_context_row_id.as_deref() == Some(result.id.as_str());
             let action = online_result_row(
                 ui,
                 &result,
@@ -7242,7 +7269,7 @@ impl PlayerApp {
                 liked,
                 self.track_in_any_playlist(&result.id, &result.title),
                 self.thumbnail_for(&result).as_ref(),
-                false,
+                selected,
                 i,
                 &mut row_click_handled,
                 true, // compact: single click already plays
@@ -7289,6 +7316,15 @@ impl PlayerApp {
                             folder,
                         );
                     }
+                }
+                // Right-click opens the SAME context menu as Search results
+                // (the exact right-clicked row is captured so the menu
+                // resolves against it regardless of self.online_results).
+                OnlineRowAction::ContextMenu(_) => {
+                    self.capture_context_menu_track(None, Some(&result));
+                    self.open_track_context_menu = Some(ContextMenuTarget::SearchOnline);
+                    self.home_context_row_id = Some(result.id.clone());
+                    self.raise_context_menu();
                 }
                 _ => {}
             }
@@ -8472,7 +8508,9 @@ impl eframe::App for PlayerApp {
                         self.context_menu_clicked_this_frame = true;
                     }
                 });
-            // Close on Escape or any click outside the menu.
+            // Close on Escape or any click outside the menu. The Home row
+            // gray highlight is cleared with it so it never lingers after
+            // the menu is dismissed.
             if ctx.input(|i| i.key_pressed(egui::Key::Escape))
                 || area_response.response.clicked_elsewhere()
             {
@@ -8480,12 +8518,14 @@ impl eframe::App for PlayerApp {
                 self.open_track_context_menu = None;
                 self.context_menu_track = None;
         self.context_menu_playlist_key = None;
+                self.home_context_row_id = None;
             }
         } else if self.open_track_context_menu.is_some() {
             // Raised without a position (shouldn't happen): drop it.
             self.open_track_context_menu = None;
             self.context_menu_track = None;
         self.context_menu_playlist_key = None;
+            self.home_context_row_id = None;
         }
 
         // --- Audio output device picker popup (bottom bar) ---
@@ -9545,7 +9585,8 @@ ui.add_space(8.0);
                     }
                     // ONE release handler: reorder + persist, then reset.
                     if self.dragging_playlist_idx.is_some()
-                        && ui.input(|i| i.pointer.any_released())
+                        && ui
+                            .input(|i| i.pointer.button_released(egui::PointerButton::Primary))
                     {
                         if let (Some(from), Some(to)) = (
                             self.dragging_playlist_idx.take(),
@@ -12436,8 +12477,23 @@ impl PlayerApp {
                 }
             });
             // Cache the card rects for the NEXT frame's press-origin gate
-            // (assigned once, after the loop ends).
-            self.home_card_rects_prev = card_drag_rects.clone();
+            // (assigned once, after the loop ends). Each rect is clipped to
+            // the visible viewport: scrolled-off cards must never report a
+            // rect that overlaps the recommendations/trending rows below,
+            // or a press down there would gate drag-to-scroll and swallow
+            // their right-clicks.
+            let clip = ui.clip_rect();
+            self.home_card_rects_prev = card_drag_rects
+                .iter()
+                .filter_map(|(card, play)| {
+                    let visible = card.intersect(clip);
+                    if visible.is_positive() {
+                        Some((visible, *play))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             // While dragging from the Home grid: floating name badge at the
             // cursor + drop-target matching against the card rects.
             if dragging_idx.is_some() && drag_is_here {
@@ -12492,7 +12548,8 @@ impl PlayerApp {
             // ONE release handler: reorder + persist, then reset.
             if self.dragging_playlist_idx.is_some()
                 && drag_is_here
-                && ui.input(|i| i.pointer.any_released())
+                && ui
+                    .input(|i| i.pointer.button_released(egui::PointerButton::Primary))
             {
                 if let (Some(from), Some(to)) = (
                     self.dragging_playlist_idx.take(),
