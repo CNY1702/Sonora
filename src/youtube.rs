@@ -3838,13 +3838,28 @@ fn largest_thumbnail(value: &serde_json::Value) -> Option<String> {
 /// per-album yt-dlp processes are spawned at all. Hard 12s timeout means
 /// the Albums tab always settles — either releases render or the clean
 /// "No albums found." empty state shows — never stuck loading.
-pub fn fetch_artist_albums(cmd: &CommandTemplate, artist_name: &str) -> Vec<AlbumRelease> {
+pub fn fetch_artist_albums(
+    cmd: &CommandTemplate,
+    artist_name: &str,
+) -> Result<Vec<AlbumRelease>, String> {
     let artist = clean_topic_artist(artist_name);
+    // PRIMARY: InnerTube artist browse — the artist's own Albums / Singles
+    // & EPs shelves carry real YT Music album cards (browseId MPREb_...,
+    // cover art, year). The yt-dlp ytsearch fallback returns YouTube
+    // videos/mixes, which is why Charlie Puth previously showed "No albums
+    // found".
+    if let Ok((browse_id, _avatar)) = innertube_artist_browse_id(&artist) {
+        if let Ok(data) = innertube_artist_browse(&browse_id, &artist, None) {
+            if !data.album_releases.is_empty() {
+                return Ok(data.album_releases);
+            }
+        }
+    }
     let mut out: Vec<AlbumRelease> = Vec::new();
-    let artist_lower = artist.to_lowercase();
-    let artist_norm = normalize_artist_match(&artist);
     // JSON per line: playlist rows expose playlist ids + thumbnails.
-    let Ok(text) = run_flat_search_timeout(
+    // Errors are REPORTED (not silently swallowed as an empty list) so the
+    // UI can distinguish a failed fetch from a genuine zero-album artist.
+    let text = run_flat_search_timeout(
         cmd,
         &[
             "--flat-playlist",
@@ -3853,9 +3868,7 @@ pub fn fetch_artist_albums(cmd: &CommandTemplate, artist_name: &str) -> Vec<Albu
             &format!("ytsearch8:\"{artist}\" full album"),
         ],
         12,
-    ) else {
-        return out;
-    };
+    )?;
     for line in text.lines() {
         let line = line.trim();
         if !line.starts_with('{') {
@@ -3880,15 +3893,11 @@ pub fn fetch_artist_albums(cmd: &CommandTemplate, artist_name: &str) -> Vec<Albu
         if raw_title.is_empty() {
             continue;
         }
-        // Must reference the artist (normalized containment on the title).
-        let title_lower = raw_title.to_lowercase();
-        let title_norm = normalize_artist_match(&raw_title);
-        if !artist_norm.is_empty()
-            && !title_norm.contains(&artist_norm)
-            && !title_lower.contains(&artist_lower)
-        {
-            continue;
-        }
+        // NOTE: album titles frequently do NOT contain the artist name
+        // ("Nine Track Mind" by Charlie Puth), so requiring artist
+        // containment here dropped every album and cached an empty list.
+        // The ytsearch query is already scoped to the artist; only the
+        // compilation/tribute filters below weed out junk.
         let thumbnail_url = value
             .pointer("/thumbnails/0/url")
             .or_else(|| value.pointer("/thumbnail/url"))
@@ -3948,7 +3957,7 @@ pub fn fetch_artist_albums(cmd: &CommandTemplate, artist_name: &str) -> Vec<Albu
             });
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4566,7 +4575,11 @@ fn square_googleusercontent_url(url: &str) -> Option<String> {
 /// playable rows in album order (no yt-dlp process at all). The album
 /// title from the browse header backs the channel field so rows read
 /// "<Artist>" consistently.
-pub fn innertube_album_tracks(browse_id: &str) -> Result<Vec<OnlineTrack>, String> {
+pub fn innertube_album_tracks(
+    browse_id: &str,
+    fallback_artist: &str,
+    fallback_cover: Option<String>,
+) -> Result<Vec<OnlineTrack>, String> {
     const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
     let body = serde_json::json!({
         "context": innertube_client_context(),
@@ -4574,7 +4587,9 @@ pub fn innertube_album_tracks(browse_id: &str) -> Result<Vec<OnlineTrack>, Strin
     });
     let value = innertube_post(ENDPOINT, body)?;
     // Album artist: the page header's title run ("Album - <Name>" or the
-    // dedicated album page's runs), with the byline for the artist name.
+    // dedicated album page's runs), with the byline for the artist name —
+    // falling back to the artist profile name the caller already knows
+    // (some album page layouts omit the parseable subtitle).
     let album_artist = value
         .pointer("/header/musicDetailHeaderRenderer/subtitle/runs")
         .and_then(|v| v.as_array())
@@ -4585,7 +4600,52 @@ pub fn innertube_album_tracks(browse_id: &str) -> Result<Vec<OnlineTrack>, Strin
                 .map(clean_topic_artist)
         })
         .filter(|a| !a.is_empty())
-        .unwrap_or_default();
+        .unwrap_or_else(|| fallback_artist.to_owned());
+    // Canonical ALBUM COVER + ALBUM TITLE: some album pages carry a full
+    // musicDetailHeaderRenderer; others (e.g. "Millennium 2.0") have an
+    // EMPTY /header and put the title + cover in
+    // /microformatDataRenderer.{title,thumbnail.thumbnails}. Try the
+    // header first, then microformat — without this the album title came
+    // back empty (killing the ATV resolution pass) and the cover None
+    // (leaving hqdefault video frames on every row).
+    let mut album_cover = value
+        .pointer("/header/musicDetailHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| {
+            value.pointer("/header/musicResponsiveHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        })
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .map(str::to_owned);
+    let mut album_title = value
+        .pointer("/header/musicDetailHeaderRenderer/title/runs/0/text")
+        .or_else(|| value.pointer("/header/musicResponsiveHeaderRenderer/title/runs/0/text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    if album_cover.is_none() {
+        album_cover = fallback_cover.clone();
+    }
+    if album_cover.is_none() || album_title.is_empty() {
+        // Microformat fallback (present on EVERY album page).
+        if album_cover.is_none() {
+            album_cover = value
+                .pointer("/microformatDataRenderer/thumbnail/thumbnails")
+                .and_then(|v| v.as_array())
+                .and_then(|list| list.last())
+                .and_then(|t| t.get("url"))
+                .and_then(|u| u.as_str())
+                .map(str::to_owned);
+        }
+        if album_title.is_empty() {
+            album_title = value
+                .pointer("/microformatDataRenderer/title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+        }
+    }
     let mut out: Vec<OnlineTrack> = Vec::new();
     // Album tracklists live in one of TWO container shapes depending on the
     // page layout: singleColumn tabs (classic) or twoColumn secondary
@@ -4631,21 +4691,171 @@ pub fn innertube_album_tracks(browse_id: &str) -> Result<Vec<OnlineTrack>, Strin
         let Some(mut track) = parse_row_into_track(r) else {
             continue;
         };
+        // YouTube Music album pages occasionally surface non-audio rows
+        // (videos attached to the album). Studio audio only: reject both
+        // blocklisted markers AND any explicit "(... Video)" / "Video)"
+        // title suffix, since an album track must never be a music video.
+        let tl = track.title.to_lowercase();
+        if is_non_song_title(&track.title)
+            || tl.contains("video)")
+            || tl.ends_with(" video")
+            || tl.contains("music video")
+            || tl.contains("pink heart video")
+        {
+            continue;
+        }
         // Album rows index with an index column; titles may carry the
-        // artist prefix. Prefer the shelf artist when the row's is missing.
-        if track.channel.is_empty() || track.channel == "Unknown artist" {
-            track.channel = album_artist.clone();
-            track.raw_channel = album_artist.clone();
-        }
-        if track.thumbnail_url.is_none() {
-            // Albums share their artwork with tracks: use the ytimg
-            // convention so covers resolve without extra fetches.
-            track.thumbnail_url = Some(format!(
-                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
-                track.id
-            ));
-        }
+        // artist prefix. ALWAYS stamp the album artist (rows on YTM album
+        // pages commonly omit the artist column entirely) — a saved track
+        // from an album must never carry a blank artist.
+        track.channel = album_artist.clone();
+        track.raw_channel = album_artist.clone();
+        // EVERY row renders the album's own cover art (shared artwork) —
+        // never a per-video thumbnail (which for album rows is often the
+        // music video's frame). Rows without an album cover keep None
+        // (monogram fallback) until the ATV pass assigns a square cover.
+        track.thumbnail_url = album_cover.clone();
         out.push(track);
+    }
+
+    // ===== ATV studio-audio resolution =====
+    // The album /browse shelf rows carry OMV (Official Music Video) ids
+    // with video thumbnails (e.g. Ed Sheeran's "Old Phone" →
+    // rj5dxoMY-dE, an hqdefault letterboxed frame) while the Songs-filter
+    // search carries the ATV (studio audio) ids with clean square covers
+    // (GZ-raN0P9zY). One Songs-filter search for "<artist> <album title>"
+    // resolves every OMV row to its ATV twin: matched by normalized
+    // title, with the closest duration as tiebreak. Unmatched rows keep
+    // their OMV row (with the album cover) so nothing is lost.
+    if !out.is_empty() {
+        // Songs-filter query: "<artist> <album title>" returns the full ATV
+        // tracklist. album_title/album_artist include the microformat
+        // fallbacks above.
+        if album_title.is_empty() {
+            return Ok(out);
+        }
+        let album_query = if !album_artist.is_empty() {
+            format!("{album_artist} {album_title}")
+        } else {
+            format!("{} {album_title}", fallback_artist)
+        };
+        let search_body = serde_json::json!({
+            "context": innertube_client_context(),
+            "query": album_query,
+            "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
+        });
+        if let Ok(search_value) = innertube_post(
+            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+            search_body,
+        ) {
+            // ATV candidates: (normalized title, videoId, thumb, duration,
+            // channel). Only rows whose channel matches the album artist
+            // qualify — a title-only match once picked "The New Boy Sound
+            // Machine - Topic" (a tribute) for Backstreet Boys.
+            let artist_norm = normalize_artist_match(&album_artist);
+            let mut atv: Vec<(String, String, Option<String>, u32, String)> = Vec::new();
+            let mut atv_rows: Vec<serde_json::Value> = Vec::new();
+            if let Some(sections) = search_value
+                .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(|v| v.as_array())
+            {
+                for section in sections {
+                    if let Some(rows) = section
+                        .pointer("/musicShelfRenderer/contents")
+                        .and_then(|v| v.as_array())
+                    {
+                        atv_rows.extend(rows.clone());
+                    }
+                }
+            }
+            for row in &atv_rows {
+                let Some(r) = row.get("musicResponsiveListItemRenderer") else {
+                    continue;
+                };
+                // ATV rows only: the search shelf marks the type on the
+                // play endpoint config.
+                let mvtype = r
+                    .pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if mvtype != "MUSIC_VIDEO_TYPE_ATV" {
+                    continue;
+                }
+                let Some(t) = parse_row_into_track(r) else {
+                    continue;
+                };
+                // Strict studio-audio verification: channel must match the
+                // album artist (Topic channels carry " - Topic", stripped).
+                let channel_ok = artist_norm.is_empty()
+                    || normalize_artist_match(&clean_topic_artist(&t.channel)) == artist_norm
+                    || normalize_artist_match(&clean_topic_artist(&t.channel))
+                        .contains(&artist_norm);
+                if !channel_ok {
+                    continue;
+                }
+                let thumb = t
+                    .thumbnail_url
+                    .clone()
+                    .unwrap_or_default();
+                atv.push((
+                    t.title.to_lowercase(),
+                    t.id.clone(),
+                    Some(thumb),
+                    t.duration_secs,
+                    t.channel.clone(),
+                ));
+            }
+            // Resolve each OMV row to its ATV twin.
+            for row in out.iter_mut() {
+                let norm = row.title.to_lowercase();
+                let dur = row.duration_secs;
+                let candidates: Vec<&(String, String, Option<String>, u32, String)> = atv
+                    .iter()
+                    .filter(|(t, _, _, _, _)| *t == norm)
+                    .collect();
+                if candidates.is_empty() {
+                    // Unmatched row: album cover only — never an hqdefault
+                    // video frame. If no cover was resolved at all, keep
+                    // None (the row falls back to a monogram rather than a
+                    // music-video frame).
+                    row.thumbnail_url = album_cover.clone();
+                    continue;
+                }
+                // Closest duration wins when multiple ATV entries share the
+                // title (radios/remixes filtered above by the ATV gate).
+                let best = if dur > 0 {
+                    candidates
+                        .iter()
+                        .min_by_key(|(_, _, _, d, _)| {
+                            (i64::from(*d) - i64::from(dur)).abs()
+                        })
+                        .copied()
+                } else {
+                    candidates.first().copied()
+                };
+                if let Some((_, id, thumb, atv_dur, _ch)) = best {
+                    row.id = id.clone();
+                    // ATV rows carry a clean square googleusercontent cover;
+                    // use it (falls back to the album cover when absent).
+                    row.thumbnail_url = Some(
+                        thumb
+                            .clone()
+                            .unwrap_or_else(|| {
+                                album_cover
+                                    .clone()
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "https://i.ytimg.com/vi/{id}/hqdefault.jpg",
+                                        )
+                                    })
+                            }),
+                    );
+                    if row.duration_secs == 0 && *atv_dur > 0 {
+                        row.duration_secs = *atv_dur;
+                    }
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -5045,7 +5255,7 @@ pub const ARTIST_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// that makes old cached entries wrong (e.g. the unguarded avatar lookup
 /// that matched "HUNTR/X" to a random user photo): older files are
 /// discarded wholesale on load.
-pub const ARTIST_CACHE_VERSION: u32 = 10;
+pub const ARTIST_CACHE_VERSION: u32 = 13;
 
 /// Cache file path: same data-dir convention as persist.rs
 /// (%APPDATA%\Sonorartist_cache.json or the portable fallback).

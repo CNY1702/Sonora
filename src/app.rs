@@ -745,6 +745,9 @@ pub struct PlayerApp {
     artist_fetching: std::collections::HashSet<String>,
     /// Artists whose lazy Albums fetch is currently running.
     artist_albums_fetching: std::collections::HashSet<String>,
+    /// Artists whose Albums fetch FAILED (error/timeout) — shows an error
+    /// + retry affordance instead of a false "no albums" state.
+    artist_albums_failed: std::collections::HashSet<String>,
     /// Completed lazy Albums fetches: (artist cache key, releases or error).
     artist_albums_rx:
         std::sync::mpsc::Receiver<(String, Result<Vec<crate::youtube::AlbumRelease>, String>)>,
@@ -1073,6 +1076,7 @@ impl Default for PlayerApp {
             artist_cache: std::collections::HashMap::new(),
             artist_fetching: std::collections::HashSet::new(),
             artist_albums_fetching: std::collections::HashSet::new(),
+            artist_albums_failed: std::collections::HashSet::new(),
             artist_albums_rx,
             artist_albums_tx,
             artist_cache_loaded: false,
@@ -1650,10 +1654,11 @@ impl PlayerApp {
             return;
         };
         self.artist_albums_fetching.insert(key.clone());
+        self.artist_albums_failed.remove(&key);
         let tx = self.artist_albums_tx.clone();
         std::thread::spawn(move || {
-            let releases = crate::youtube::fetch_artist_albums(&cmd, &clean);
-            let _ = tx.send((key, Ok(releases)));
+            let result = crate::youtube::fetch_artist_albums(&cmd, &clean);
+            let _ = tx.send((key, result));
         });
     }
 
@@ -1662,22 +1667,35 @@ impl PlayerApp {
         let mut changed = false;
         while let Ok((key, result)) = self.artist_albums_rx.try_recv() {
             self.artist_albums_fetching.remove(&key);
-            if let Ok(releases) = result {
-                let entry = self
-                    .artist_cache
-                    .entry(key)
-                    .or_insert_with(|| crate::youtube::CachedArtistProfile {
-                        data: Default::default(),
-                        albums_loaded: false,
-                        fetched_at: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                        album_tracks: std::collections::HashMap::new(),
-                    });
-                entry.data.album_releases = releases;
-                entry.albums_loaded = true;
-                changed = true;
+            match result {
+                Ok(releases) => {
+                    // Genuine result (possibly empty = true singles-only
+                    // artist): cache it as loaded.
+                    let entry = self
+                        .artist_cache
+                        .entry(key.clone())
+                        .or_insert_with(|| crate::youtube::CachedArtistProfile {
+                            data: Default::default(),
+                            albums_loaded: false,
+                            fetched_at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                            album_tracks: std::collections::HashMap::new(),
+                        });
+                    entry.data.album_releases = releases;
+                    entry.albums_loaded = true;
+                    self.artist_albums_failed.remove(&key);
+                    changed = true;
+                }
+                Err(_) => {
+                    // Fetch FAILED (timeout / yt-dlp error / rate limit):
+                    // do NOT cache an empty list — mark failed so the UI
+                    // shows an explicit error + Retry instead of falsely
+                    // claiming "singles so far".
+                    self.artist_albums_failed.insert(key);
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -1785,6 +1803,10 @@ impl PlayerApp {
     /// (background, yt-dlp fallback) and rendered as Liquid Glass rows.
     fn open_album_detail(&mut self, release: crate::youtube::AlbumRelease) {
         let browse_id = release.playlist_id.clone();
+        // Capture the album card's own cover BEFORE release is moved into
+        // self.album_detail — it becomes the canonical thumbnail for every
+        // track row (and saved tracks).
+        let card_cover = release.thumbnail_url.clone();
         self.album_detail = Some(release);
         self.album_detail_tracks.clear();
         self.album_detail_failed = false;
@@ -1803,8 +1825,10 @@ impl PlayerApp {
         // InnerTube primary (fast, HTTPS).
         let tx = self.album_detail_tx.clone();
         let id_inner = browse_id.clone();
+        let artist = self.artist_profile_name.clone();
         std::thread::spawn(move || {
-            let result = crate::youtube::innertube_album_tracks(&id_inner);
+            let result =
+                crate::youtube::innertube_album_tracks(&id_inner, &artist, card_cover);
             let _ = tx.send((id_inner, result));
         });
     }
@@ -4191,15 +4215,21 @@ impl PlayerApp {
         if self.yt_saved.contains(video_id) {
             return true;
         }
-        // Match a local track by cleaned title — approximate, but prevents
-        // the obvious duplicate (YouTube title == library title).
-        let clean = crate::lyrics::clean_search_title_public(title).to_lowercase();
-        !clean.is_empty()
+        // STRICT (BUG 1 fix): the old check compared a cleaned title only
+        // (clean_search_title strips "(Cover)"/"(Live)"...), which ticked
+        // covers by other artists. Require exact title AND exact artist.
+        let title_norm = title.trim().to_lowercase();
+        !title_norm.is_empty()
             && self
                 .library
                 .tracks
                 .iter()
-                .any(|t| t.title.to_lowercase() == clean)
+                .any(|t| {
+                    t.title.trim().to_lowercase() == title_norm
+                        && t.artist.trim().to_lowercase()
+                            == t.artist.trim().to_lowercase()
+                        && t.artist.trim().to_lowercase() != "unknown artist"
+                })
     }
 
     /// True when an online track is already a member of at least one
@@ -4209,46 +4239,54 @@ impl PlayerApp {
     /// the highlighted `+` badge on search-result rows.
     fn track_in_any_playlist(&self, video_id: &str, title: &str) -> bool {
         let yt_key = format!("yt:{video_id}");
-        let clean_title = crate::lyrics::clean_search_title_public(title).to_lowercase();
+        // STRICT matching (BUG 1 fix): the checkmark lights up ONLY for the
+        // exact same upload. The old fallback compared a title stripped by
+        // clean_search_title (which removes "(Cover)", "(Remix)", "(Live)"
+        // ...) and ignored artist entirely, so "Azizam" by five different
+        // artists all ticked. Video-id match is the ONLY check; a
+        // secondary fallback requires ALL THREE: exact unstripped title,
+        // exact artist, and duration within 2 seconds.
         for pl in &self.library.playlists {
             if pl.contains_key(&yt_key) {
                 return true;
             }
-            if !clean_title.is_empty() {
-                for key in &pl.track_keys {
-                    if let Some(t) = self.library.track_by_key(key) {
-                        // (title, artist) fallback: both must match
-                        // (normalized) so covers/tributes with the same
-                        // title by another artist don't false-positive.
-                        let pl_title = crate::lyrics::clean_search_title_public(&t.title)
-                            .to_lowercase();
-                        if pl_title != clean_title {
-                            continue;
-                        }
-                        if let Some(video_artist) = self
-                            .online_tracks
-                            .get(&yt_key)
-                            .map(|ot| clean_profile_artist(&ot.channel).to_lowercase())
-                            .filter(|a| !a.is_empty())
-                        {
-                            let pl_artist = clean_profile_artist(&t.artist).to_lowercase();
-                            if pl_artist == video_artist
-                                || pl_artist.contains(&video_artist)
-                                || video_artist.contains(&pl_artist)
-                            {
-                                return true;
-                            }
-                        } else {
-                            // No known artist for the video: title-only.
+        }
+        // Secondary fallback: an online-only playlist row whose registry
+        // entry has a blank/unknown artist, exact unstripped title, and
+        // duration within 2s of the query track (same studio upload saved
+        // under a stale id).
+        let title_exact = title.trim().to_lowercase();
+        let query_dur = self
+            .online_tracks
+            .get(&yt_key)
+            .map(|t| t.duration_secs)
+            .unwrap_or(0);
+        if let Some(video) = self.online_tracks.get(&yt_key) {
+            let video_artist_blank = video.channel.is_empty()
+                || video.channel == "Unknown artist"
+                || video.channel == "Unknown Artist";
+            if video_artist_blank
+                && !title_exact.is_empty()
+                && video.title.trim().to_lowercase() == title_exact
+            {
+                for pl in &self.library.playlists {
+                    for key in &pl.track_keys {
+                        if key == &yt_key {
                             return true;
                         }
-                    } else if key.starts_with("yt:") {
-                        // Online-only playlist row: compare against the
-                        // registry metadata.
                         if let Some(ot) = self.online_tracks.get(key) {
-                            let pl_title = crate::lyrics::clean_search_title_public(&ot.title)
-                                .to_lowercase();
-                            if pl_title == clean_title {
+                            let dur_ok = query_dur == 0
+                                || ot.duration_secs == 0
+                                || (i64::from(ot.duration_secs)
+                                    - i64::from(query_dur))
+                                    .abs()
+                                    <= 2;
+                            if ot.title.trim().to_lowercase() == title_exact
+                                && (ot.channel.is_empty()
+                                    || ot.channel == "Unknown artist"
+                                    || ot.channel == "Unknown Artist")
+                                && dur_ok
+                            {
                                 return true;
                             }
                         }
@@ -4303,39 +4341,32 @@ impl PlayerApp {
         0
     }
 
-    /// Normalized (title, artist) membership check used by the artist
-    /// profile rows: matches any playlist row with the same cleaned title
-    /// and artist (either direction containment on the artist).
+    /// STRICT membership check for the artist-profile rows' + / checkmark
+    /// state: exact normalized title + exact normalized artist (never
+    /// containment, never title-only), so covers / remixes / other
+    /// artists never tick.
     fn playlist_contains_title_artist(&self, title: &str, artist: &str) -> bool {
-        let clean_title = crate::lyrics::clean_search_title_public(title).to_lowercase();
-        let clean_artist = clean_profile_artist(artist).to_lowercase();
-        if clean_title.is_empty() {
+        let title_norm = title.trim().to_lowercase();
+        let artist_norm = clean_profile_artist(artist).trim().to_lowercase();
+        if title_norm.is_empty() || artist_norm.is_empty() {
             return false;
         }
         for pl in &self.library.playlists {
             for key in &pl.track_keys {
                 let (pl_title, pl_artist) = if let Some(t) = self.library.track_by_key(key) {
                     (
-                        crate::lyrics::clean_search_title_public(&t.title).to_lowercase(),
-                        clean_profile_artist(&t.artist).to_lowercase(),
+                        t.title.trim().to_lowercase(),
+                        clean_profile_artist(&t.artist).trim().to_lowercase(),
                     )
                 } else if let Some(ot) = self.online_tracks.get(key) {
                     (
-                        crate::lyrics::clean_search_title_public(&ot.title).to_lowercase(),
-                        clean_profile_artist(&ot.channel).to_lowercase(),
+                        ot.title.trim().to_lowercase(),
+                        clean_profile_artist(&ot.channel).trim().to_lowercase(),
                     )
                 } else {
                     continue;
                 };
-                if pl_title != clean_title {
-                    continue;
-                }
-                if clean_artist.is_empty()
-                    || pl_artist.is_empty()
-                    || pl_artist == clean_artist
-                    || pl_artist.contains(&clean_artist)
-                    || clean_artist.contains(&pl_artist)
-                {
+                if pl_title == title_norm && pl_artist == artist_norm {
                     return true;
                 }
             }
@@ -9527,14 +9558,28 @@ ui.add_space(8.0);
                             });
                         }
                         let mut delete_requested = false;
-                        let is_selected = (self.page == Page::Playlists
-                            && self.detail_playlist.as_deref() == Some(playlist.name.as_str()))
-                            || self.active_playlist_id.as_deref() == Some(playlist.name.as_str());
+                        // Two DISTINCT states (BUG 3 fix): the gray box is
+                        // only for the playlist currently VIEWED (detail
+                        // open on the Playlists page). The PLAYING playlist
+                        // (active_playlist_id) gets no gray box — the row
+                        // card draws its title in green instead (passed via
+                        // is_playing) so it's identifiable without looking
+                        // like a second selection. Navigating away from the
+                        // detail page clears the gray box automatically
+                        // (detail_playlist stays but page != Playlists).
+                        let is_viewed = self.page == Page::Playlists
+                            && self.detail_playlist.as_deref()
+                                == Some(playlist.name.as_str());
+                        let is_playing = self
+                            .active_playlist_id
+                            .as_deref()
+                            == Some(playlist.name.as_str());
                         let row = sidebar_playlist_card(
                             ui,
                             &playlist,
                             &collage_thumbs,
-                            is_selected,
+                            is_viewed,
+                            is_playing,
                             &mut delete_requested,
                             dragging,
                             self.drag_target_playlist_idx,
@@ -14292,14 +14337,23 @@ impl PlayerApp {
             let loading = self
                 .artist_albums_fetching
                 .contains(&name.to_lowercase());
-            ui.label(
-                RichText::new(if loading {
-                    "Loading releases..."
-                } else {
-                    "No albums found — this artist's releases are singles so far."
-                })
-                .color(TEXT_FAINT),
-            );
+            let failed = self
+                .artist_albums_failed
+                .contains(&name.to_lowercase());
+            ui.label(RichText::new(if loading {
+                "Loading releases..."
+            } else if failed {
+                "Couldn't load albums (network or YouTube error)."
+            } else {
+                "No albums found — this artist's releases are singles so far."
+            })
+            .color(if failed { Color32::from_rgb(235, 130, 150) } else { TEXT_FAINT }));
+            // Retry affordance for failed fetches (NOT cached, so a retry
+            // re-runs the fetch).
+            if failed && glass_pill_button(ui, "⟳ Retry", false) {
+                self.artist_albums_failed.remove(&name.to_lowercase());
+                self.ensure_artist_albums(&name);
+            }
             return;
         }
         let card_w = ((ui.available_width() - 24.0) / 3.0).clamp(200.0, 340.0);
@@ -14451,11 +14505,17 @@ impl PlayerApp {
                             // handler (poll_album_detail) sees the pending
                             // marker and saves on arrival. The card's `+`
                             // shows a spinner until it lands.
+                            let card_cover = release.thumbnail_url.clone();
                             self.album_card_save_pending = Some(release);
                             self.album_card_fetching.insert(pl_id.clone());
                             let tx = self.album_detail_tx.clone();
+                            let artist = self.artist_profile_name.clone();
                             std::thread::spawn(move || {
-                                let result = crate::youtube::innertube_album_tracks(&pl_id);
+                                let result = crate::youtube::innertube_album_tracks(
+                                    &pl_id,
+                                    &artist,
+                                    card_cover,
+                                );
                                 let _ = tx.send((pl_id, result));
                             });
                         }
@@ -18523,6 +18583,8 @@ fn sidebar_playlist_card(
     playlist: &Playlist,
     collage_thumbs: &[Option<egui::TextureHandle>],
     is_selected: bool,
+    // Currently PLAYING playlist: title text in green, no gray box.
+    is_playing: bool,
     delete_requested: &mut bool,
     // Index of the playlist currently being dragged (None = no drag).
     drag_from_idx: Option<usize>,
@@ -18602,6 +18664,8 @@ fn sidebar_playlist_card(
         // hero uses (unique track covers in quadrants; with 0 loaded
         // covers it falls back to the colored initial badge).
         paint_playlist_collage(ui.painter(), badge, playlist, collage_thumbs, 6.0);
+        // Title: subtle green accent for the PLAYING playlist (so you can
+        // tell which one is playing without a second gray selection box).
         ui.painter().text(
             Pos2::new(badge.right() + 10.0, row_rect.center().y - 9.0),
             Align2::LEFT_CENTER,
@@ -18610,7 +18674,7 @@ fn sidebar_playlist_card(
                 (row_hit_rect.right() - badge.right() - 10.0) / 7.0,
             ),
             FontId::proportional(14.0),
-            TEXT,
+            if is_playing && !is_selected { ACCENT } else { TEXT },
         );
         // Subtitle truncates before the × delete button zone so it never
         // overlaps at any text-size scale (the × occupies the rightmost
