@@ -4439,7 +4439,40 @@ fn innertube_artist_browse(
                 }
             }
         }
-        // Merge the full list into top_tracks (dedup by id).
+        // The preview shelf's first ~5 rows often omit durations while the
+        // full Songs list has them. Index the full list first (by videoId
+        // and normalized title), then merge: preview rows with duration 0
+        // are backfilled from the full-list entry before dedup.
+        let mut full_by_id: std::collections::HashMap<String, OnlineTrack> =
+            std::collections::HashMap::new();
+        let mut full_by_title: std::collections::HashMap<String, OnlineTrack> =
+            std::collections::HashMap::new();
+        for row in &full_rows {
+            let Some(r) = row.get("musicResponsiveListItemRenderer") else {
+                continue;
+            };
+            if let Some(t) = parse_row_into_track(r) {
+                full_by_id.insert(t.id.clone(), t.clone());
+                full_by_title
+                    .entry(t.title.to_lowercase())
+                    .or_insert(t);
+            }
+        }
+        // Backfill preview rows missing durations.
+        for row in data.top_tracks.iter_mut() {
+            if row.track.duration_secs == 0 {
+                if let Some(full) = full_by_id.get(&row.track.id) {
+                    row.track.duration_secs = full.duration_secs;
+                } else if let Some(full) =
+                    full_by_title.get(&row.track.title.to_lowercase())
+                {
+                    row.track.duration_secs = full.duration_secs;
+                }
+            }
+        }
+        // Merge the full list into top_tracks (dedup by id; skip rows the
+        // preview already has — including backfilled ones — so ordering
+        // and durations come from the richest source).
         for row in &full_rows {
             let Some(r) = row.get("musicResponsiveListItemRenderer") else {
                 continue;
@@ -4458,6 +4491,26 @@ fn innertube_artist_browse(
                         views: String::new(),
                         album: None,
                     });
+                }
+            }
+        }
+    }
+    // Final safety: any remaining duration == 0 rows fall back to the
+    // normalized (title, artist) match against sibling rows.
+    {
+        let known: Vec<(String, u32)> = data
+            .top_tracks
+            .iter()
+            .filter(|r| r.track.duration_secs > 0)
+            .map(|r| (r.track.title.to_lowercase(), r.track.duration_secs))
+            .collect();
+        for row in data.top_tracks.iter_mut() {
+            if row.track.duration_secs == 0 {
+                let key = row.track.title.to_lowercase();
+                if let Some((_, dur)) =
+                    known.iter().find(|(t, _)| *t == key)
+                {
+                    row.track.duration_secs = *dur;
                 }
             }
         }
@@ -4992,7 +5045,7 @@ pub const ARTIST_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// that makes old cached entries wrong (e.g. the unguarded avatar lookup
 /// that matched "HUNTR/X" to a random user photo): older files are
 /// discarded wholesale on load.
-pub const ARTIST_CACHE_VERSION: u32 = 9;
+pub const ARTIST_CACHE_VERSION: u32 = 10;
 
 /// Cache file path: same data-dir convention as persist.rs
 /// (%APPDATA%\Sonorartist_cache.json or the portable fallback).

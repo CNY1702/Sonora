@@ -778,6 +778,22 @@ pub struct PlayerApp {
     /// remembered while its tracklist is fetched on a background thread;
     /// the completion handler creates the playlist on arrival.
     album_card_save_pending: Option<crate::youtube::AlbumRelease>,
+    /// Playlist drag-to-reorder (sidebar + Home grid share one state):
+    /// index of the playlist being dragged.
+    dragging_playlist_idx: Option<usize>,
+    /// Home grid card rects from the PREVIOUS frame: lets the ScrollArea
+    /// decide (before the cards draw) whether the current press started
+    /// inside a card, and thus whether DRAG-to-scroll must yield to the
+    /// card's drag gesture.
+    grid_card_rects_prev: Vec<egui::Rect>,
+    /// Home "Your Playlists" showcase card rects from the previous frame
+    /// as (card_rect, play_button_rect) pairs — same press-origin gate as
+    /// above but for the Home page's page-level ScrollArea.
+    home_card_rects_prev: Vec<(egui::Rect, egui::Rect)>,
+    /// Drop target index while dragging (the row/card under the pointer).
+    drag_target_playlist_idx: Option<usize>,
+    /// Which surface the drag started on ("sidebar" / "grid").
+    playlist_drag_source: Option<String>,
     /// Per-album "✓ Saved" flash timestamps keyed by browseId.
     album_card_saved_at: std::collections::HashMap<String, std::time::Instant>,
     /// Album browseIds with a card-triggered fetch in flight (spinner
@@ -1065,6 +1081,11 @@ impl Default for PlayerApp {
             album_save_feedback: None,
             followed_hover_artist: None,
             album_card_save_pending: None,
+            dragging_playlist_idx: None,
+            grid_card_rects_prev: Vec::new(),
+            home_card_rects_prev: Vec::new(),
+            drag_target_playlist_idx: None,
+            playlist_drag_source: None,
             album_card_saved_at: std::collections::HashMap::new(),
             album_card_fetching: std::collections::HashSet::new(),
             album_detail_rx,
@@ -1689,6 +1710,23 @@ impl PlayerApp {
         let tracks = self.album_detail_tracks.clone();
         self.save_release_as_playlist(&release, tracks);
         self.album_save_feedback = Some(std::time::Instant::now());
+    }
+
+    /// Move a playlist from `from_idx` to `to_idx` in the single-source
+    /// `playlists` Vec using ITEM-INDEX semantics (both are 0..len card
+    /// indices; remove+insert lands the dragged playlist exactly at
+    /// `to_idx` in both directions), then persist immediately. Name-based
+    /// selection state (active playlist / detail view) is unaffected since
+    /// it matches by name, not index.
+    fn move_playlist(&mut self, from_idx: usize, to_idx: usize) {
+        let len = self.library.playlists.len();
+        if from_idx == to_idx || from_idx >= len || len == 0 {
+            return;
+        }
+        let to_idx = to_idx.min(len - 1);
+        let pl = self.library.playlists.remove(from_idx);
+        self.library.playlists.insert(to_idx, pl);
+        self.save_state();
     }
 
     /// Create a new playlist from an album release + its tracklist
@@ -9154,9 +9192,36 @@ impl PlayerApp {
                 // momentarily collapse the container height. One id per
                 // page keeps each page's offset independent and stable.
                 let scroll_id = format!("page_scroll_{:?}", self.page);
+                // Home "Your Playlists" card drag support: when the press
+                // ORIGINATED inside a showcase card (and NOT on its green
+                // play button), disable DRAG-to-scroll for the gesture so
+                // the card's drag-to-reorder wins. Presses on empty
+                // background / recommendations keep drag-to-scroll.
+                let press_in_home_card = self.page == Page::Home
+                    && ui.input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .map(|origin| {
+                                self.home_card_rects_prev
+                                    .iter()
+                                    .any(|(card, play)| {
+                                        card.contains(origin) && !play.contains(origin)
+                                    })
+                            })
+                            .unwrap_or(false)
+                    });
+                let scroll_source = if press_in_home_card {
+                    egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                        | egui::scroll_area::ScrollSource::SCROLL_BAR
+                } else {
+                    egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                        | egui::scroll_area::ScrollSource::SCROLL_BAR
+                        | egui::scroll_area::ScrollSource::DRAG
+                };
                 egui::ScrollArea::vertical()
                     .id_salt(scroll_id)
                     .auto_shrink([false, false])
+                    .scroll_source(scroll_source)
                     // Never auto-hide the scrollbar: a floating bar that
                     // fades out on click looked like the scrollbar
                     // "disappearing" on the Search Results page.
@@ -9400,7 +9465,13 @@ ui.add_space(8.0);
                         egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                     )
                     .show(ui, |ui| {
-                    for i in 0..self.library.playlists.len() {
+                    // Drag state read once per frame; rows register their
+                    // rects so the pointer can be matched to a drop target.
+                    let dragging = self.dragging_playlist_idx;
+                    let drag_is_here = self.playlist_drag_source.as_deref() == Some("sidebar");
+                    let mut row_rects: Vec<egui::Rect> = Vec::new();
+                    let n_playlists = self.library.playlists.len();
+                    for i in 0..n_playlists {
                         let playlist = self.library.playlists[i].clone();
                         // Preload the first 4 unique track covers for the 2x2
                         // sidebar collage (async cache; None = not loaded yet,
@@ -9419,13 +9490,24 @@ ui.add_space(8.0);
                         let is_selected = (self.page == Page::Playlists
                             && self.detail_playlist.as_deref() == Some(playlist.name.as_str()))
                             || self.active_playlist_id.as_deref() == Some(playlist.name.as_str());
-                        if sidebar_playlist_card(
+                        let row = sidebar_playlist_card(
                             ui,
                             &playlist,
                             &collage_thumbs,
                             is_selected,
                             &mut delete_requested,
-                        ) {
+                            dragging,
+                            self.drag_target_playlist_idx,
+                            i,
+                        );
+                        row_rects.push(row.row_rect);
+                        // Drag start: index-based (short clicks still open —
+                        // the row distinguishes click from drag internally).
+                        if row.drag_started && dragging.is_none() {
+                            self.dragging_playlist_idx = Some(i);
+                            self.playlist_drag_source = Some("sidebar".to_owned());
+                        }
+                        if row.row_clicked {
                             // Open this playlist in the full-page Playlist Detail
                             // two-column view (the sidebar stays visible for
                             // seamless switching between playlists).
@@ -9436,6 +9518,81 @@ ui.add_space(8.0);
                             self.confirm_delete_playlist = Some(playlist.name.clone());
                         }
                         ui.add_space(4.0);
+                    }
+                    // While dragging: match the pointer against every row's
+                    // rect to set the drop target (insertion line is drawn by
+                    // the row itself).
+                    if dragging.is_some() && drag_is_here {
+                        let pos = ui.input(|i| i.pointer.interact_pos());
+                        self.drag_target_playlist_idx = pos.and_then(|p| {
+                            row_rects
+                                .iter()
+                                .position(|r| r.contains(p))
+                                .or_else(|| {
+                                    if p.y < row_rects.first().map(|r| r.top()).unwrap_or(0.0) {
+                                        Some(0)
+                                    } else {
+                                        row_rects.last().and_then(|r| {
+                                            if p.y > r.bottom() {
+                                                Some(row_rects.len() - 1)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    }
+                                })
+                        });
+                    }
+                    // ONE release handler: reorder + persist, then reset.
+                    if self.dragging_playlist_idx.is_some()
+                        && ui.input(|i| i.pointer.any_released())
+                    {
+                        if let (Some(from), Some(to)) = (
+                            self.dragging_playlist_idx.take(),
+                            self.drag_target_playlist_idx.take(),
+                        ) {
+                            if from != to {
+                                self.move_playlist(from, to);
+                            }
+                        }
+                        self.playlist_drag_source = None;
+                    }
+                    // Floating name badge at the cursor while dragging.
+                    if dragging.is_some() && drag_is_here {
+                        if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                            let name = dragging
+                                .and_then(|from| self.library.playlists.get(from))
+                                .map(|p| p.name.clone())
+                                .unwrap_or_default();
+                            if !name.is_empty() {
+                                let galley = ui.painter().layout_no_wrap(
+                                    name.clone(),
+                                    FontId::proportional(13.5),
+                                    TEXT,
+                                );
+                                let sz = galley.size() + egui::vec2(20.0, 12.0);
+                                let badge_rect = Rect::from_center_size(
+                                    p + egui::vec2(30.0, -6.0),
+                                    sz,
+                                );
+                                ui.painter().add(Shape::rect_filled(
+                                    badge_rect,
+                                    egui::CornerRadius::same(8),
+                                    Color32::from_rgba_unmultiplied(38, 38, 38, 240),
+                                ));
+                                ui.painter().add(Shape::rect_stroke(
+                                    badge_rect,
+                                    egui::CornerRadius::same(8),
+                                    Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.8)),
+                                    egui::StrokeKind::Inside,
+                                ));
+                                ui.painter().galley(
+                                    badge_rect.center() - galley.size() / 2.0,
+                                    galley,
+                                    TEXT,
+                                );
+                            }
+                        }
                     }
                 });
             });
@@ -12232,8 +12389,13 @@ impl PlayerApp {
             let playlists = self.library.playlists.clone();
             let mut opened: Option<String> = None;
             let mut played: Option<(String, Vec<(String, Track)>)> = None;
+            // Drag state read once per frame; cards register their rects so
+            // the pointer can be matched to a drop target.
+            let dragging_idx = self.dragging_playlist_idx;
+            let drag_is_here = self.playlist_drag_source.as_deref() == Some("home_grid");
+            let mut card_drag_rects: Vec<(egui::Rect, egui::Rect)> = Vec::new();
             ui.horizontal_wrapped(|ui| {
-                for playlist in &playlists {
+                for (idx, playlist) in playlists.iter().enumerate() {
                     let tracks = playlist.resolve_full(&self.library, &self.online_tracks);
                     let mut thumbnail_textures: Vec<Option<egui::TextureHandle>> = Vec::new();
                     for (key, track) in tracks.iter().take(4) {
@@ -12245,12 +12407,16 @@ impl PlayerApp {
                             None => thumbnail_textures.push(None),
                         }
                     }
-                    let clicked = playlist_showcase_card(
+                    let drag_from = if drag_is_here { dragging_idx } else { None };
+                    let (clicked, drag) = playlist_showcase_card(
                         ui,
                         playlist,
                         &tracks,
                         &thumbnail_textures,
+                        drag_from,
+                        idx,
                     );
+                    card_drag_rects.push((drag.card_rect, drag.play_rect));
                     match clicked {
                         PlaylistShowcaseAction::Open => {
                             opened = Some(playlist.name.clone());
@@ -12260,9 +12426,84 @@ impl PlayerApp {
                         }
                         PlaylistShowcaseAction::None => {}
                     }
+                    // Drag start: index-based (short clicks still open —
+                    // drag_delta distinguishes them inside the card).
+                    if drag.drag_started && dragging_idx.is_none() {
+                        self.dragging_playlist_idx = Some(idx);
+                        self.playlist_drag_source = Some("home_grid".to_owned());
+                    }
                     ui.add_space(10.0);
                 }
             });
+            // Cache the card rects for the NEXT frame's press-origin gate
+            // (assigned once, after the loop ends).
+            self.home_card_rects_prev = card_drag_rects.clone();
+            // While dragging from the Home grid: floating name badge at the
+            // cursor + drop-target matching against the card rects.
+            if dragging_idx.is_some() && drag_is_here {
+                let pointer = ui.input(|i| i.pointer.interact_pos());
+                let latest = ui.input(|i| i.pointer.latest_pos());
+                self.drag_target_playlist_idx = pointer.and_then(|p| {
+                    card_drag_rects
+                        .iter()
+                        .position(|(card, _)| card.contains(p))
+                        .or_else(|| {
+                            card_drag_rects.last().and_then(|(card, _)| {
+                                if p.y > card.bottom() {
+                                    Some(card_drag_rects.len() - 1)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                });
+                if let Some(from) = dragging_idx {
+                    if let (Some(p), Some(name)) = (
+                        latest,
+                        playlists.get(from).map(|pl| pl.name.clone()),
+                    ) {
+                        let galley = ui.painter().layout_no_wrap(
+                            name.clone(),
+                            FontId::proportional(13.5),
+                            TEXT,
+                        );
+                        let sz = galley.size() + egui::vec2(20.0, 12.0);
+                        let badge_rect =
+                            Rect::from_center_size(p + egui::vec2(30.0, -6.0), sz);
+                        ui.painter().add(Shape::rect_filled(
+                            badge_rect,
+                            egui::CornerRadius::same(8),
+                            Color32::from_rgba_unmultiplied(38, 38, 38, 240),
+                        ));
+                        ui.painter().add(Shape::rect_stroke(
+                            badge_rect,
+                            egui::CornerRadius::same(8),
+                            Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.8)),
+                            egui::StrokeKind::Inside,
+                        ));
+                        ui.painter().galley(
+                            badge_rect.center() - galley.size() / 2.0,
+                            galley,
+                            TEXT,
+                        );
+                    }
+                }
+            }
+            // ONE release handler: reorder + persist, then reset.
+            if self.dragging_playlist_idx.is_some()
+                && drag_is_here
+                && ui.input(|i| i.pointer.any_released())
+            {
+                if let (Some(from), Some(to)) = (
+                    self.dragging_playlist_idx.take(),
+                    self.drag_target_playlist_idx.take(),
+                ) {
+                    if from != to {
+                        self.move_playlist(from, to);
+                    }
+                }
+                self.playlist_drag_source = None;
+            }
             if let Some(name) = opened {
                 // Mirror the sidebar behavior: open the full-page Playlist
                 // Detail two-column view for this playlist.
@@ -12775,6 +13016,39 @@ impl PlayerApp {
         ui.add_space(12.0);
 
         let card_w = (ui.available_width() - 12.0) / 2.0;
+        let drag_source_is_grid = self.playlist_drag_source.as_deref() == Some("grid");
+        let dragging_idx = self.dragging_playlist_idx;
+        let mut card_rects: Vec<egui::Rect> = Vec::new();
+        // ScrollArea drag-to-scroll vs card drag deadlock fix: decide from
+        // the pointer's PRESS ORIGIN (previous-frame card rects) whether
+        // the gesture began inside a playlist card. If so, disable DRAG
+        // for the whole gesture so the card's click_and_drag wins instead
+        // of the ScrollArea stealing it on press/move. Presses on empty
+        // background keep drag-to-scroll.
+        let press_in_card = ui.input(|i| {
+            i.pointer
+                .press_origin()
+                .map(|origin| {
+                    self.grid_card_rects_prev.iter().any(|r| r.contains(origin))
+                })
+                .unwrap_or(false)
+        });
+        let scroll_source = if (dragging_idx.is_some() && drag_source_is_grid)
+            || (drag_source_is_grid && press_in_card)
+            || (!drag_source_is_grid && press_in_card && dragging_idx.is_none())
+        {
+            egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                | egui::scroll_area::ScrollSource::SCROLL_BAR
+        } else {
+            egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                | egui::scroll_area::ScrollSource::SCROLL_BAR
+                | egui::scroll_area::ScrollSource::DRAG
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("playlists_grid")
+            .auto_shrink([false, false])
+            .scroll_source(scroll_source)
+            .show(ui, |ui| {
         for i in 0..self.library.playlists.len() {
             let playlist = self.library.playlists[i].clone();
             // Resolve every frame from state.playlists — local tracks via
@@ -12805,7 +13079,7 @@ impl PlayerApp {
             } else {
                 None
             };
-            playlist_grid_card(
+            let grid_drag = playlist_grid_card(
                 ui,
                 &playlist,
                 &tracks,
@@ -12826,10 +13100,20 @@ impl PlayerApp {
                 },
                 rename_ref,
                 self.scroll_to_playlist_id.as_deref() == Some(playlist.name.as_str()),
+                dragging_idx,
+                self.drag_target_playlist_idx,
+                i,
             );
+            card_rects.push(grid_drag.rect);
             // Scroll request consumed: the card just jumped into view.
             if self.scroll_to_playlist_id.as_deref() == Some(playlist.name.as_str()) {
                 self.scroll_to_playlist_id = None;
+            }
+            // Drag start: index-based (short clicks still open via the
+            // title interact; drags reorder).
+            if grid_drag.drag_started && dragging_idx.is_none() {
+                self.dragging_playlist_idx = Some(i);
+                self.playlist_drag_source = Some("grid".to_owned());
             }
             // Keep the live edit buffer across frames while renaming.
             if is_renaming {
@@ -12940,6 +13224,46 @@ impl PlayerApp {
             }
             ui.add_space(6.0);
         }
+        // Cache the card rects for the NEXT frame's press-origin gate
+        // (assigned once, after the loop ends — not O(n²) inside it).
+        self.grid_card_rects_prev = card_rects.clone();
+        }); // ScrollArea (playlists grid)
+
+        // Drop resolution + release handler OUTSIDE the ScrollArea (same
+        // structure as the working sidebar handlers): the pointer position
+        // is read at the top level so ScrollArea clipping/scrolling can
+        // never suppress it, and the card rects are screen-space already.
+        if dragging_idx.is_some() && drag_source_is_grid {
+            let pos = ui.input(|i| i.pointer.interact_pos());
+            self.drag_target_playlist_idx = pos.and_then(|p| {
+                card_rects
+                    .iter()
+                    .position(|r| r.contains(p))
+                    .or_else(|| {
+                        card_rects.last().and_then(|r| {
+                            if p.y > r.bottom() {
+                                Some(card_rects.len() - 1)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+            });
+        }
+        if self.dragging_playlist_idx.is_some()
+            && drag_source_is_grid
+            && ui.input(|i| i.pointer.any_released())
+        {
+            if let (Some(from), Some(to)) = (
+                self.dragging_playlist_idx.take(),
+                self.drag_target_playlist_idx.take(),
+            ) {
+                if from != to {
+                    self.move_playlist(from, to);
+                }
+            }
+            self.playlist_drag_source = None;
+        }
     }
 
     /// Search Results view: matching tracks (click to play) and playlists.
@@ -13009,6 +13333,9 @@ impl PlayerApp {
                     },
                     rename_ref,
                     false,
+                    None,
+                    None,
+                    0,
                 );
                 // Keep the live edit buffer across frames while renaming.
                 if is_renaming {
@@ -13863,23 +14190,23 @@ impl PlayerApp {
             action = ArtistRowAction::ContextMenu;
         }
         // Plain row click plays anywhere in the row's empty space — exactly
-        // like the rest of the app. The row surface is Sense::hover (the
-        // heart / `+` / checkmark nest their own Sense::click regions on
-        // top), so the play intent needs an explicit interact whose click
-        // is EXCLUDED when the pointer position lands inside one of the
-        // nested button rects (heart, `+`/checkmark) — position-based, so
-        // the buttons always consume their own clicks first.
+        // like the rest of the app. The play interact rect EXCLUDES the
+        // right-hand action strip (heart | +/✓ | duration) entirely: egui
+        // gives click priority to the first interact registered over an
+        // area, so a full-row interact would swallow the buttons' clicks.
+        // With the strip carved out, the heart/`+` regions are the ONLY
+        // interact over their own area and their clicks can never trigger
+        // playback.
         if action == ArtistRowAction::None {
+            let actions_strip_left = heart_rect.left() - 6.0;
+            let mut play_rect = row_rect;
+            play_rect.max.x = actions_strip_left.max(row_rect.left());
             let row_click = ui.interact(
-                row_rect,
+                play_rect,
                 Id::new("artist-row-play").with(number).with(&title),
                 Sense::click(),
             );
-            let click_pos = row_click.interact_pointer_pos();
-            let over_button = click_pos
-                .map(|p| heart_rect.contains(p) || plus_rect.contains(p))
-                .unwrap_or(false);
-            if row_click.clicked() && !over_button {
+            if row_click.clicked() {
                 action = ArtistRowAction::Play;
             }
         }
@@ -14493,7 +14820,15 @@ impl PlayerApp {
                 }
                 self.raise_context_menu();
             }
-            if resp.clicked() {
+            // Play click EXCLUDES the right-hand action strip (heart | +):
+            // the row surface is the first interact registered over the
+            // row, so without this position check it swallows the buttons'
+            // clicks before they can fire.
+            let row_play_clicked = resp
+                .interact_pointer_pos()
+                .map(|p| !heart_rect.contains(p) && !plus_rect.contains(p))
+                .unwrap_or(false);
+            if resp.clicked() && row_play_clicked {
                 self.active_playlist_id = None;
                 self.queue_playlist(&keys, i);
                 self.begin_queue_navigation();
@@ -18114,19 +18449,42 @@ fn online_result_row(
 /// All drawing and interaction happens inside it, and the × is positioned
 /// at an explicit coordinate anchored to `row_rect.right() - 14.0` — not
 /// flowed after text — so every × lands on the same X for every playlist.
+/// Drag interaction outcome for a sidebar playlist row.
+pub struct SidebarRowDrag {
+    pub row_clicked: bool,
+    /// True on the frame the drag gesture STARTED on this row (the caller
+    /// sets `dragging_playlist_idx = Some(idx)`).
+    pub drag_started: bool,
+    /// This row's full screen rect (the caller matches the pointer to a
+    /// drop target across all rows).
+    pub row_rect: egui::Rect,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sidebar_playlist_card(
     ui: &mut Ui,
     playlist: &Playlist,
     collage_thumbs: &[Option<egui::TextureHandle>],
     is_selected: bool,
     delete_requested: &mut bool,
-) -> bool {
+    // Index of the playlist currently being dragged (None = no drag).
+    drag_from_idx: Option<usize>,
+    // Current drop target index (draws the insertion line on this row).
+    drag_target_idx: Option<usize>,
+    // This row's list index.
+    row_idx: usize,
+) -> SidebarRowDrag {
     let mut row_clicked = false;
+    let mut drag_started = false;
     let height = 46.0;
     let row_rect = Rect::from_min_size(
         ui.cursor().min,
         egui::vec2(ui.available_width(), height),
     );
+    let is_dragging = drag_from_idx == Some(row_idx);
+    // Insertion line: a bright 2px green horizontal line above this row
+    // when it is the drop target (and not the dragged row itself).
+    let is_target = drag_target_idx == Some(row_idx) && !is_dragging;
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(row_rect),
         |ui| {
@@ -18135,15 +18493,29 @@ fn sidebar_playlist_card(
         let row_hit_w = row_rect.width() - 28.0;
         let row_hit_rect =
             Rect::from_min_size(row_rect.left_top(), Vec2::new(row_hit_w, height));
+        // click_and_drag: short clicks open the playlist, drags reorder.
         let row_resp = ui
             .interact(
                 row_hit_rect,
                 Id::new("pl-row").with(&playlist.name),
-                Sense::click(),
+                Sense::click_and_drag(),
             )
             .on_hover_text(&playlist.name);
         let row_hovered = row_resp.hovered() || rect_contains_pointer(ui, row_hit_rect);
-        if is_selected {
+        // Dragged row: translucent emerald lift highlight.
+        if is_dragging {
+            ui.painter().add(Shape::rect_filled(
+                row_rect,
+                egui::CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(29, 185, 84, 42),
+            ));
+            ui.painter().add(Shape::rect_stroke(
+                row_rect,
+                egui::CornerRadius::same(8),
+                Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7)),
+                egui::StrokeKind::Inside,
+            ));
+        } else if is_selected {
             let corner = egui::CornerRadius::same(8);
             let fill_alpha = if row_hovered { 24u8 } else { 16u8 };
             ui.painter().add(Shape::rect_filled(
@@ -18196,7 +18568,11 @@ fn sidebar_playlist_card(
             FontId::proportional(12.0),
             TEXT_FAINT,
         );
-        row_clicked = row_resp.clicked();
+        // Short click opens the playlist; a click that was part of a drag
+        // gesture does NOT (egui distinguishes them: drag_stopped means the
+        // pointer moved during the press).
+        row_clicked = row_resp.clicked() && row_resp.drag_delta().length() < 4.0;
+        drag_started = row_resp.drag_started();
         // Pixel-exact × anchored to the right edge of the fixed row_rect.
         let close_rect = egui::Rect::from_center_size(
             egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
@@ -18220,8 +18596,23 @@ fn sidebar_playlist_card(
             row_clicked = false;
         }
     });
-    row_clicked
+    // Bright 2px green insertion line above this row (drop target).
+    if is_target {
+        ui.painter().line_segment(
+            [
+                Pos2::new(row_rect.left() + 4.0, row_rect.top() - 2.0),
+                Pos2::new(row_rect.right() - 4.0, row_rect.top() - 2.0),
+            ],
+            Stroke::new(2.0_f32, ACCENT),
+        );
+    }
+    SidebarRowDrag {
+        row_clicked,
+        drag_started,
+        row_rect,
+    }
 }
+
 
 /// Outcome of interacting with a playlist card on the Playlists page.
 enum PlaylistCardAction {
@@ -18255,6 +18646,17 @@ enum PlaylistCardAction {
 /// "+ Add Track" button at the bottom.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
+/// Drag interaction info for a playlists-grid card.
+pub struct GridCardDrag {
+    /// True when the drag gesture started on THIS card AND the press was
+    /// not on a nested button (Play pill / × delete).
+    pub drag_started: bool,
+    /// This card's screen rect (the caller matches the pointer to a drop
+    /// target across all cards).
+    pub rect: egui::Rect,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn playlist_grid_card(
     ui: &mut Ui,
     playlist: &Playlist,
@@ -18268,7 +18670,13 @@ fn playlist_grid_card(
     is_liked: &dyn Fn(&str, &Track) -> bool,
     renaming: Option<&mut String>,
     scroll_to_me: bool,
-) {
+    // Index of the playlist being dragged (None = no drag).
+    dragging_idx: Option<usize>,
+    // Current drop target index (green accent border on this card).
+    drag_target_idx: Option<usize>,
+    // This card's list index.
+    card_idx: usize,
+) -> GridCardDrag {
     let track_row_h = 30.0;
     // --- Header metrics (computed BEFORE allocation so the wrap layout
     // --- can grow the card height) ---
@@ -18355,7 +18763,33 @@ fn playlist_grid_card(
     // Bottom padding matches the 14px side/top padding: the old +40 slack
     // reserved room for the bottom button row that no longer exists.
     let height = 78.0 + header_extra + tracks.len() as f32 * track_row_h + 14.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let is_dragging = dragging_idx == Some(card_idx);
+    let (rect, card_resp) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    // Drop-target indicator: bright emerald border on the target card.
+    let is_drop_target = drag_target_idx == Some(card_idx) && !is_dragging;
+    // Dragged card: dim + lift.
+    if is_dragging {
+        ui.painter().add(Shape::rect_filled(
+            rect,
+            egui::CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(29, 185, 84, 26),
+        ));
+    } else if is_drop_target {
+        ui.painter().add(Shape::rect_stroke(
+            rect,
+            egui::CornerRadius::same(12),
+            Stroke::new(2.0_f32, ACCENT.gamma_multiply(0.8)),
+            egui::StrokeKind::Inside,
+        ));
+    }
+    // Drag detection mirrors the sidebar: `drag_started` fires when the
+    // ScrollArea didn't consume the press and the press was not on a
+    // nested button. Assigned AFTER play_rect/del_rect exist (see below);
+    // declared here so early-return paths can build the result.
+    let mut drag_started = false;
+    // The card was opened via a click on the title (handled below by the
+    // title interact); the background click_and_drag never opens it.
     if scroll_to_me {
         // Jump this card into view (sidebar click navigated here).
         ui.scroll_to_rect(rect, Some(egui::Align::TOP));
@@ -18446,13 +18880,13 @@ fn playlist_grid_card(
         );
         if save_resp.clicked() || commit_enter {
             *action = PlaylistCardAction::CommitRename(buffer.trim().to_owned());
-            return;
+            return GridCardDrag { drag_started, rect };
         }
         if cancel_resp.clicked() || cancel_esc {
             *action = PlaylistCardAction::CancelRename;
-            return;
+            return GridCardDrag { drag_started, rect };
         }
-        return;
+        return GridCardDrag { drag_started, rect };
     }
     // Clickable title: click (or the ✎ icon) starts inline renaming.
     // Row 1 of the header column: title (2px gap above the subtitle).
@@ -18525,10 +18959,12 @@ fn playlist_grid_card(
     );
     if title_resp.clicked() || rename_resp.clicked() {
         *action = PlaylistCardAction::Rename;
-        return;
+        return GridCardDrag { drag_started, rect };
     }
     // Delete-playlist button in the top-right corner (reserved zone).
     let del_rect = Rect::from_center_size(del_btn_center, Vec2::splat(28.0));
+
+    let _ = drag_started;
     let del_resp = ui
         .interact(
             del_rect,
@@ -18544,7 +18980,7 @@ fn playlist_grid_card(
     paint_x(ui, del_btn_center, 6.0, del_color);
     if del_resp.clicked() {
         *action = PlaylistCardAction::DeletePlaylist;
-        return;
+        return GridCardDrag { drag_started, rect };
     }
     // Header action row (row 3 of the header column): green "▶ Play" pill
     // (muted when empty) and the "+ Add Track" pill — always inside the
@@ -18559,6 +18995,28 @@ fn playlist_grid_card(
         Pos2::new(rename_rect.right() + pill_gap, rect.top() + pills_y),
         play_size,
     );
+
+    // Drag detection (see the early declaration): the press must not sit
+    // on a nested button (green Play pill / × delete).
+    let press_over_nested_button = card_resp
+        .interact_pointer_pos()
+        .map(|p| play_rect.contains(p) || del_rect.contains(p))
+        .unwrap_or(false);
+    drag_started = card_resp.drag_started_by(egui::PointerButton::Primary)
+        && dragging_idx.is_none()
+        && !press_over_nested_button;
+    // Short click on the card background opens the playlist (drags never
+    // do — drag_delta distinguishes them, and presses on the Play / ×
+    // buttons are excluded in drag_started above).
+    let bg_click_opens = card_resp.clicked()
+        && card_resp.drag_delta().length() < 4.0
+        && !card_resp
+            .interact_pointer_pos()
+            .map(|p| play_rect.contains(p) || del_rect.contains(p))
+            .unwrap_or(false);
+    if bg_click_opens {
+        *action = PlaylistCardAction::PlayPlaylist;
+    }
     let play_resp = if has_tracks {
         let resp = ui
             .interact(
@@ -18640,7 +19098,7 @@ fn playlist_grid_card(
     };
     if play_resp.is_some_and(|r| r.clicked()) {
         *action = PlaylistCardAction::PlayPlaylist;
-        return;
+        return GridCardDrag { drag_started, rect };
     }
 
     // --- "+ Add Track" pill (right of Play; Rename shrinks if needed) ---
@@ -18702,7 +19160,7 @@ fn playlist_grid_card(
     );
     if add_resp.clicked() {
         *action = PlaylistCardAction::AddTrack;
-        return;
+        return GridCardDrag { drag_started, rect };
     }
     // Track rows: clickable (plays), with a subtle hover remove ×.
     let mut y = badge.bottom() + 12.0;
@@ -18846,7 +19304,7 @@ fn playlist_grid_card(
         );
         if heart_resp.clicked() {
             *action = PlaylistCardAction::ToggleLike(i);
-            return;
+            return GridCardDrag { drag_started, rect };
         }
         // Duration right-aligned between the heart and the ×.
         ui.painter().text(
@@ -18896,9 +19354,14 @@ fn playlist_grid_card(
         if rm_resp.clicked() {
             // Stop here so removal never also triggers row playback.
             *action = PlaylistCardAction::RemoveTrack(track_key.clone());
-            return;
+            return GridCardDrag { drag_started, rect };
         }
         y += track_row_h;
+    }
+
+    GridCardDrag {
+        drag_started,
+        rect,
     }
 }
 
@@ -19153,7 +19616,11 @@ fn playlist_showcase_card(
     playlist: &Playlist,
     tracks: &[(String, Track)],
     thumbnails: &[Option<egui::TextureHandle>],
-) -> PlaylistShowcaseAction {
+    // Index of the playlist currently being dragged (None = no drag).
+    dragging_idx: Option<usize>,
+    // This card's list index.
+    card_idx: usize,
+) -> (PlaylistShowcaseAction, ShowcaseCardDrag) {
     const ART: f32 = 164.0;
     const RADIUS: f32 = 12.0;
     const CARD_W: f32 = 200.0;
@@ -19161,14 +19628,41 @@ fn playlist_showcase_card(
 
     // 12px beneath the play button and extra breathing room below subtitle.
     let card_h = ART + 128.0;
+    let is_dragging = dragging_idx == Some(card_idx);
+    // click_and_drag: short clicks open the playlist, drags reorder.
     let (card_rect, card_resp) =
-        ui.allocate_exact_size(Vec2::new(CARD_W, card_h), Sense::click());
+        ui.allocate_exact_size(Vec2::new(CARD_W, card_h), Sense::click_and_drag());
     let hovered = card_resp.hovered() || ui.rect_contains_pointer(card_rect);
     paint_liquid_glass_card(ui.painter(), card_rect, 12, None, hovered);
-    if card_resp.clicked() {
+    // Dragged card: translucent emerald lift; drop target: green border.
+    if is_dragging {
+        ui.painter().add(Shape::rect_filled(
+            card_rect,
+            egui::CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(29, 185, 84, 26),
+        ));
+    }
+    let is_drop_target = dragging_idx.is_some()
+        && !is_dragging
+        && ui
+            .input(|i| i.pointer.interact_pos())
+            .map(|p| card_rect.contains(p))
+            .unwrap_or(false);
+    if is_drop_target {
+        ui.painter().add(Shape::rect_stroke(
+            card_rect,
+            egui::CornerRadius::same(12),
+            Stroke::new(2.0_f32, ACCENT.gamma_multiply(0.8)),
+            egui::StrokeKind::Inside,
+        ));
+    }
+    // Short click opens the playlist (drags never do — drag_delta
+    // distinguishes them); presses on the play button are excluded below
+    // by the button's own interact.
+    if card_resp.clicked() && card_resp.drag_delta().length() < 4.0 {
         action = PlaylistShowcaseAction::Open;
     }
-    if hovered {
+    if hovered && !is_dragging {
         ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
     }
 
@@ -19237,7 +19731,33 @@ fn playlist_showcase_card(
     if btn_resp.clicked() {
         action = PlaylistShowcaseAction::Play;
     }
-    action
+    // Drag detection (mirrors the sidebar): drag must not have started on
+    // the play button; threshold on movement is handled by the caller.
+    let drag_started = card_resp.drag_started_by(egui::PointerButton::Primary)
+        && !btn_rect.contains(
+            card_resp
+                .interact_pointer_pos()
+                .unwrap_or(Pos2::ZERO),
+        );
+    (
+        action,
+        ShowcaseCardDrag {
+            drag_started,
+            card_rect,
+            play_rect: btn_rect,
+        },
+    )
+}
+
+/// Drag interaction info for a Home "Your Playlists" showcase card.
+pub struct ShowcaseCardDrag {
+    /// True when the drag gesture started on THIS card AND the press was
+    /// not on the green play button.
+    pub drag_started: bool,
+    /// The card's screen rect (pointer target matching).
+    pub card_rect: egui::Rect,
+    /// The play button's screen rect (press-origin exclusion).
+    pub play_rect: egui::Rect,
 }
 
 /// Playlist Detail left hero panel: 210x210 2x2 collage (14px radius),
