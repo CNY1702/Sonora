@@ -4607,6 +4607,28 @@ impl PlayerApp {
     /// playlists all match even when their id/URL format differs. Drives
     /// the highlighted `+` badge on search-result rows.
     fn track_in_any_playlist(&self, video_id: &str, title: &str) -> bool {
+        self.track_in_any_playlist_ex(video_id, title, ("", 0))
+    }
+
+    /// Full matcher: like `track_in_any_playlist`, but the caller may also
+    /// supply the query track's KNOWN duration and artist (album detail
+    /// rows have both; Search passes empty strings, keeping its behavior
+    /// identical). Fallback tiers, each requiring the exact unstripped
+    /// title and exact artist — so covers/remixes by other artists can
+    /// never tick:
+    ///   1. exact `yt:<id>` membership (the same upload);
+    ///   2. registry entry with blank/unknown artist + exact title +
+    ///      duration within 2s (stale id, original helper path);
+    ///   3. KNOWN duration supplied: exact title + exact artist + duration
+    ///      within 2s — the 1-second album/single re-upload case (e.g. "18"
+    ///      4:08 on the single vs 4:09 on the album) without weakening the
+    ///      artist guard that BUG 1 added.
+    fn track_in_any_playlist_ex(
+        &self,
+        video_id: &str,
+        title: &str,
+        known: (&str, u32),
+    ) -> bool {
         let yt_key = format!("yt:{video_id}");
         // STRICT matching (BUG 1 fix): the checkmark lights up ONLY for the
         // exact same upload. The old fallback compared a title stripped by
@@ -4620,46 +4642,59 @@ impl PlayerApp {
                 return true;
             }
         }
-        // Secondary fallback: an online-only playlist row whose registry
-        // entry has a blank/unknown artist, exact unstripped title, and
-        // duration within 2s of the query track (same studio upload saved
-        // under a stale id).
         let title_exact = title.trim().to_lowercase();
-        let query_dur = self
-            .online_tracks
-            .get(&yt_key)
-            .map(|t| t.duration_secs)
-            .unwrap_or(0);
-        if let Some(video) = self.online_tracks.get(&yt_key) {
-            let video_artist_blank = video.channel.is_empty()
-                || video.channel == "Unknown artist"
-                || video.channel == "Unknown Artist";
-            if video_artist_blank
-                && !title_exact.is_empty()
-                && video.title.trim().to_lowercase() == title_exact
-            {
-                for pl in &self.library.playlists {
-                    for key in &pl.track_keys {
-                        if key == &yt_key {
-                            return true;
-                        }
-                        if let Some(ot) = self.online_tracks.get(key) {
-                            let dur_ok = query_dur == 0
-                                || ot.duration_secs == 0
-                                || (i64::from(ot.duration_secs)
-                                    - i64::from(query_dur))
-                                    .abs()
-                                    <= 2;
-                            if ot.title.trim().to_lowercase() == title_exact
-                                && (ot.channel.is_empty()
-                                    || ot.channel == "Unknown artist"
-                                    || ot.channel == "Unknown Artist")
-                                && dur_ok
-                            {
-                                return true;
-                            }
-                        }
-                    }
+        if title_exact.is_empty() {
+            return false;
+        }
+        // Query-track facts: prefer what the caller supplied (album row),
+        // falling back to the online registry (Search rows).
+        let (query_artist, query_dur) = if known.0.is_empty() && known.1 == 0 {
+            match self.online_tracks.get(&yt_key) {
+                Some(v) => (v.channel.clone(), v.duration_secs),
+                None => (String::new(), 0),
+            }
+        } else {
+            (known.0.to_owned(), known.1)
+        };
+        let artist_known = !(query_artist.is_empty()
+            || query_artist == "Unknown artist"
+            || query_artist == "Unknown Artist");
+        for pl in &self.library.playlists {
+            for key in &pl.track_keys {
+                if key == &yt_key {
+                    return true;
+                }
+                let Some(ot) = self.online_tracks.get(key) else {
+                    continue;
+                };
+                if ot.title.trim().to_lowercase() != title_exact {
+                    continue;
+                }
+                let dur_ok = query_dur == 0
+                    || ot.duration_secs == 0
+                    || (i64::from(ot.duration_secs) - i64::from(query_dur)).abs() <= 2;
+                let ot_artist_blank = ot.channel.is_empty()
+                    || ot.channel == "Unknown artist"
+                    || ot.channel == "Unknown Artist";
+                // Tier 2: the original stale-id path — registry entry with
+                // a blank artist on BOTH sides, exact title, duration ok.
+                if ot_artist_blank
+                    && (query_artist.is_empty()
+                        || query_artist == "Unknown artist"
+                        || query_artist == "Unknown Artist")
+                    && dur_ok
+                {
+                    return true;
+                }
+                // Tier 3: caller supplied a real artist + duration — exact
+                // artist match on both sides guards against different
+                // artists' same-titled songs.
+                if artist_known
+                    && dur_ok
+                    && clean_profile_artist(&ot.channel).to_lowercase()
+                        == clean_profile_artist(&query_artist).to_lowercase()
+                {
+                    return true;
                 }
             }
         }
@@ -14609,7 +14644,14 @@ impl PlayerApp {
                 is_current,
                 thumb,
                 self.online_liked.contains(&online.id),
-                self.track_in_any_playlist(&online.id, &online.title),
+                // Album rows know the artist and the resolved duration, so
+                // the ✓ matcher can also catch the 1-second album/single
+                // re-upload tier (exact title + artist + dur ≤ 2s apart).
+                self.track_in_any_playlist_ex(
+                    &online.id,
+                    &online.title,
+                    (&online.channel, dur),
+                ),
             )
         };
         if is_current {
