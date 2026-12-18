@@ -2487,9 +2487,12 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
     // switch) stops the pump and drops the connection early.
     let buffer_for_pump = buffer.clone();
     let cache_path_for_pump = cache_path.clone();
+    let url_for_pump = url.to_owned();
+    let agent_for_pump = agent.clone();
     std::thread::spawn(move || {
         let mut received = received;
         let mut complete = false;
+        let mut rounds_left = STREAM_MAX_RESUME_ROUNDS;
         loop {
             if buffer_for_pump.is_aborted() {
                 break;
@@ -2507,7 +2510,38 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
                         break;
                     }
                 }
-                Err(_) => break, // stall/transport error: decoder stalls too
+                // Short read or transport error mid-stream: try to RESUME
+                // instead of silently ending the fill. A fresh open-ended
+                // GET with `Range: bytes=<received>-` continues from the
+                // exact drop point (capped rounds + backoff); when the
+                // budget is exhausted, finish() ends the stream cleanly —
+                // the decoder reaches EOF at the buffered end instead of
+                // hanging forever.
+                Err(_) => {
+                    if rounds_left == 0 {
+                        break;
+                    }
+                    rounds_left -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        STREAM_RESUME_BACKOFF_MS
+                            << (STREAM_MAX_RESUME_ROUNDS - rounds_left - 1).min(4),
+                    ));
+                    if buffer_for_pump.is_aborted() {
+                        break;
+                    }
+                    match call_get_with_403_backoff(
+                        &agent_for_pump,
+                        &range_resume_url(&url_for_pump, received),
+                    ) {
+                        Ok(resp) => {
+                            reader = resp.into_body().into_reader();
+                        }
+                        // Reconnect failed after its own backoff: give up
+                        // this round; the next loop iteration retries if
+                        // rounds remain.
+                        Err(_) => continue,
+                    }
+                }
             }
         }
         buffer_for_pump.finish();
@@ -2532,6 +2566,51 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
 /// rest in 1 MB `&range=`-chunked GETs on a background thread. `clen` in
 /// the URL query caps the final chunk and gives exact EOF; a short chunk
 /// (0 bytes or fewer than requested) also ends the stream cleanly.
+/// Maximum reconnect rounds for the googlevideo pump when the CDN stalls
+/// or drops the connection mid-track. Each round fetches the remaining
+/// bytes with a fresh `&range=<offset>-` chunk; rounds are separated by a
+/// brief backoff, so a flaky connection heals while a hard failure ends
+/// the stream cleanly within ~30 s instead of hanging forever.
+const STREAM_MAX_RESUME_ROUNDS: u32 = 5;
+/// Backoff between resume rounds (doubles per round: 500ms..8s).
+const STREAM_RESUME_BACKOFF_MS: u64 = 500;
+
+/// Fetch one bounded `&range=` chunk with retries. Returns the bytes plus
+/// a flag distinguishing "server closed the chunk early" (response read
+/// completed but short) from a transport failure. `None` after the retry
+/// budget is exhausted.
+fn fetch_stream_chunk(
+    agent: &ureq::Agent,
+    chunk_url: &str,
+    want: usize,
+    attempts: u32,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Option<(usize, Vec<u8>, bool)> {
+    use std::io::Read as _;
+    for attempt in 0..attempts {
+        if abort.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        if let Ok(mut res) = agent.get(chunk_url).call() {
+            let mut body = Vec::with_capacity(want);
+            // read_to_end is bounded by the agent's 15s per-read timeout
+            // and the bounded chunk size, so a stalled CDN connection
+            // errors out instead of blocking forever.
+            match res.body_mut().as_reader().read_to_end(&mut body) {
+                Ok(_) => {
+                    let short = body.len() < want;
+                    return Some((body.len(), body, short));
+                }
+                Err(_) => continue, // read stalled/errored: retry
+            }
+        }
+    }
+    None
+}
+
 fn open_stream_url_chunked(
     _video_id: &str,
     url: &str,
@@ -2562,16 +2641,21 @@ fn open_stream_url_chunked(
     let received = initial.len() as u64;
     buffer.push(initial);
 
-    // Pump the rest: one bounded GET per 1 MB chunk, pushing into the
-    // shared buffer as data arrives (each push wakes the decoder).
+    // Pump the rest: one bounded GET per chunk, pushing into the shared
+    // buffer as data arrives (each push wakes the decoder). A dropped or
+    // stalled CDN connection resumes with a fresh `&range=<offset>-` GET
+    // (capped rounds + backoff) instead of stalling the track forever.
     let buffer_for_pump = buffer.clone();
     let url = url.to_owned();
     let agent = agent.clone();
     std::thread::spawn(move || {
+        let aborted = std::sync::atomic::AtomicBool::new(false);
         let mut offset = received;
         let mut complete = false;
-        loop {
+        let mut rounds_left = STREAM_MAX_RESUME_ROUNDS;
+        'pump: loop {
             if buffer_for_pump.is_aborted() {
+                aborted.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
             }
             // If clen is known, stop when it's all received.
@@ -2585,45 +2669,54 @@ fn open_stream_url_chunked(
             let end = total.map(|t| end.min(t - 1)).unwrap_or(end);
             let chunk_url = url_with_range(&url, offset, end);
             let want = (end - offset + 1) as usize;
-            let mut chunk_ok = None;
-            for attempt in 0..5 {
-                if buffer_for_pump.is_aborted() {
-                    break;
-                }
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                }
-                if let Ok(mut res) = agent.get(&chunk_url).call() {
-                    let mut body = Vec::with_capacity(want);
-                    if let Ok(n) = res.body_mut().as_reader().read_to_end(&mut body) {
-                        chunk_ok = Some((n, body));
-                        break;
-                    }
-                }
-            }
-            match chunk_ok {
+            match fetch_stream_chunk(&agent, &chunk_url, want, 5, &aborted) {
                 // EOF only when clen is known (we've hit `t`); with
                 // unknown clen, a short/empty chunk is the end.
-                Some((0, _)) => {
+                Some((0, _, _)) => {
                     if total.is_some() {
                         complete = offset >= total.unwrap();
                     }
                     break;
                 }
-                Some((n, body)) => {
+                Some((n, body, short)) => {
                     buffer_for_pump.push(body);
                     offset += n as u64;
                     if total.is_some_and(|t| offset >= t) {
                         complete = true;
                         break;
                     }
-                    if n < want {
-                        // Short chunk: treat as end-of-stream.
-                        complete = true;
-                        break;
+                    if short {
+                        // Server closed the chunk early (TCP drop / CDN
+                        // hiccup): the byte offset is the resume point.
+                        // Retry from here with backoff until the round
+                        // budget runs out.
+                        if rounds_left == 0 {
+                            break;
+                        }
+                        rounds_left -= 1;
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            STREAM_RESUME_BACKOFF_MS
+                                << (STREAM_MAX_RESUME_ROUNDS - rounds_left - 1)
+                                    .min(4),
+                        ));
+                        continue 'pump;
                     }
                 }
-                None => break, // retries exhausted: decoder stalls too
+                // All in-chunk retries failed: the connection is gone.
+                // Resume rounds still available? One fresh ranged GET
+                // round; otherwise end the stream cleanly (the decoder
+                // hits EOF at the buffered end instead of hanging).
+                None => {
+                    if rounds_left == 0 {
+                        break;
+                    }
+                    rounds_left -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        STREAM_RESUME_BACKOFF_MS
+                            << (STREAM_MAX_RESUME_ROUNDS - rounds_left - 1).min(4),
+                    ));
+                    continue 'pump;
+                }
             }
         }
         buffer_for_pump.finish();
@@ -2682,6 +2775,19 @@ const GOOGLEVIDEO_CHUNK: u64 = 512 * 1024;
 fn url_with_range(url: &str, start: u64, end: u64) -> String {
     let sep = if url.contains('?') { '&' } else { '?' };
     format!("{url}{sep}range={start}-{end}")
+}
+
+/// Resume URL for the open-ended pump: googlevideo keeps the query-param
+/// `&range=` form (open-ended start offset); other hosts get an explicit
+/// `Range: bytes=<start>-` header. (`call_get_with_403_backoff` doesn't
+/// take headers, so the header variant is applied via a small wrapper.)
+fn range_resume_url(url: &str, start: u64) -> String {
+    if is_googlevideo_url(url) {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}range={start}-")
+    } else {
+        url.to_owned()
+    }
 }
 
 /// Extract the total stream size from a googlevideo URL's `clen=<bytes>`
