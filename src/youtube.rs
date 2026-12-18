@@ -1432,11 +1432,6 @@ fn locate_ffmpeg() -> Option<PathBuf> {
 /// switch / Stop) the ffmpeg child is killed and reaped — no orphans.
 /// Blocks only until the decoder can probe the format; the caller runs
 /// this on a background thread so the UI never stalls.
-/// Convenience wrapper without fallbacks (kept for tests/tools).
-#[allow(dead_code)]
-pub fn open_live_stream_url(url: &str) -> Result<OpenedStream, String> {
-    open_live_stream_url_inner(url, &[])
-}
 
 /// Try `stream_url` then each fallback in order, reporting every failure
 /// so the toast shows which endpoints were attempted.

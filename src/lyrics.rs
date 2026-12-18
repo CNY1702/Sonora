@@ -651,10 +651,15 @@ fn pick_fuzzy_result(
 
 /// In-memory cache of online-lyrics results, kept both by track id (for the
 /// fast in-session path) and by stable key (for persistence across restarts).
+/// Both maps are capped: evicting an entry only costs a re-fetch if that
+/// track's lyrics are opened again (results are also persisted to disk).
 pub struct OnlineLyricsCache {
     cache: std::collections::HashMap<u32, Lyrics>,
     by_key: std::collections::HashMap<String, Lyrics>,
 }
+
+/// Maximum cached lyric entries per key table (a lyric entry is a few KB).
+const MAX_LYRICS_CACHE_ENTRIES: usize = 120;
 
 impl Default for OnlineLyricsCache {
     fn default() -> Self {
@@ -672,11 +677,23 @@ impl OnlineLyricsCache {
 
     pub fn insert(&mut self, track_id: u32, lyrics: Lyrics) {
         self.cache.insert(track_id, lyrics);
+        while self.cache.len() > MAX_LYRICS_CACHE_ENTRIES {
+            let Some(victim) = self.cache.keys().next().cloned() else {
+                break;
+            };
+            self.cache.remove(&victim);
+        }
     }
 
     /// Insert under a stable key (used when restoring persisted entries).
     pub fn insert_key(&mut self, key: String, lyrics: Lyrics) {
         self.by_key.insert(key, lyrics);
+        while self.by_key.len() > MAX_LYRICS_CACHE_ENTRIES {
+            let Some(victim) = self.by_key.keys().next().cloned() else {
+                break;
+            };
+            self.by_key.remove(&victim);
+        }
     }
 
     /// Look up by stable key.

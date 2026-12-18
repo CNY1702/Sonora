@@ -21,6 +21,12 @@ const SIDEBAR_BG: Color32 = Color32::from_rgb(0, 0, 0); // #000000
 /// Cap on cached thumbnail TextureHandles; oldest entries are evicted so
 /// egui frees unused texture memory.
 const MAX_THUMBNAIL_TEXTURES: usize = 120;
+/// Cap for the per-cover accent-color map; evicted alongside texture
+/// evictions so it can never grow without bound across a long session.
+const MAX_THUMBNAIL_ACCENTS: usize = 240;
+/// Cap on RAM-resident artist profiles; the full cache (with per-album
+/// tracklists) lives on disk and is reloaded on demand for evicted artists.
+const MAX_ARTIST_CACHE_RAM: usize = 12;
 const MAIN_BG: Color32 = Color32::from_rgb(18, 18, 18); // #121212
 const CARD_BG: Color32 = Color32::from_rgb(24, 24, 24); // #181818
 const CARD_HOVER: Color32 = Color32::from_rgb(40, 40, 40); // #282828
@@ -806,6 +812,22 @@ pub struct PlayerApp {
     /// Album browseIds with a card-triggered fetch in flight (spinner
     /// state on the card's `+` button until the save completes).
     album_card_fetching: std::collections::HashSet<String>,
+    /// Album download state, mirroring the playlist batch downloader:
+    /// pending release whose tracks are being fetched, and the browseIds
+    /// currently queued/being fetched so the ⬇ icon shows a spinner.
+    album_dl_pending: Option<crate::youtube::AlbumRelease>,
+    album_dl_fetching: std::collections::HashSet<String>,
+    /// Open "Add album to playlist" popup: (release, anchor position).
+    /// Raised by the album card's `+` / the detail view's save pill.
+    album_plus_menu: Option<(crate::youtube::AlbumRelease, egui::Pos2)>,
+    /// Frame the popup was opened on (outside-click dismissal skip).
+    album_plus_opened_frame: Option<u64>,
+    /// Popup rect from the previous frame, for outside-click detection.
+    album_plus_menu_rect: Option<egui::Rect>,
+    /// Pending "append to existing playlist": (release, playlist name)
+    /// awaiting the album tracklist fetch; completed in poll_album_detail.
+    album_plus_pending_add:
+        Option<(crate::youtube::AlbumRelease, String)>,
     /// Incoming album-detail tracklists: (browseId, tracks or error).
     album_detail_rx:
         std::sync::mpsc::Receiver<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
@@ -1097,6 +1119,12 @@ impl Default for PlayerApp {
             playlist_drag_source: None,
             album_card_saved_at: std::collections::HashMap::new(),
             album_card_fetching: std::collections::HashSet::new(),
+            album_dl_pending: None,
+            album_dl_fetching: std::collections::HashSet::new(),
+            album_plus_menu: None,
+            album_plus_opened_frame: None,
+            album_plus_menu_rect: None,
+            album_plus_pending_add: None,
             album_detail_rx,
             album_detail_tx,
             artist_popular_page: 0,
@@ -1297,9 +1325,6 @@ impl PlayerApp {
     /// text size (which then wins every startup). The sidebar percentage
     /// display is normalized to this baseline, so 1.1 shows as "100%".
     const BASE_TEXT_SCALE: f32 = 1.1;
-    /// Kept for compatibility with earlier references.
-    #[allow(dead_code)]
-    const DEFAULT_UI_SCALE: f32 = Self::BASE_TEXT_SCALE;
 
     /// Next available sequential default playlist name ("New Playlist 1",
     /// "New Playlist 2", ...): the first number whose name is unused, so a
@@ -1699,6 +1724,7 @@ impl PlayerApp {
             }
         }
         if changed {
+            self.cap_artist_cache_ram();
             self.persist_artist_cache();
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
@@ -1708,6 +1734,29 @@ impl PlayerApp {
 
     /// Write the artist cache to disk (best-effort, throttled to when
     /// content actually changed).
+    /// Cap the RAM-resident artist profiles at MAX_ARTIST_CACHE_RAM. Only
+    /// the profile for the currently open artist is pinned; everything else
+    /// is evicted (it stays on disk in artist_cache.json and reloads
+    /// instantly — possibly with a background refresh — when revisited).
+    fn cap_artist_cache_ram(&mut self) {
+        if self.artist_cache.len() <= MAX_ARTIST_CACHE_RAM {
+            return;
+        }
+        let pinned = self.artist_profile_name.to_lowercase();
+        // Oldest-fetched first, but never the artist being viewed.
+        let mut victims: Vec<(u64, String)> = self
+            .artist_cache
+            .iter()
+            .filter(|(k, _)| **k != pinned)
+            .map(|(k, e)| (e.fetched_at, k.clone()))
+            .collect();
+        victims.sort_by_key(|(at, _)| *at);
+        let excess = self.artist_cache.len() - MAX_ARTIST_CACHE_RAM;
+        for (_, key) in victims.into_iter().take(excess) {
+            self.artist_cache.remove(&key);
+        }
+    }
+
     fn persist_artist_cache(&self) {
         crate::youtube::save_artist_cache(&self.artist_cache);
     }
@@ -1721,18 +1770,6 @@ impl PlayerApp {
         self.album_detail_tracks.clear();
         self.album_detail_failed = false;
         self.album_save_feedback = None;
-    }
-
-    /// Create a new playlist from the currently loaded album detail
-    /// tracks (named after the album; "(2)", "(3)"... on collisions),
-    /// persist to state.json, and flash the confirmation state.
-    fn save_album_as_playlist(&mut self) {
-        let Some(release) = self.album_detail.clone() else {
-            return;
-        };
-        let tracks = self.album_detail_tracks.clone();
-        self.save_release_as_playlist(&release, tracks);
-        self.album_save_feedback = Some(std::time::Instant::now());
     }
 
     /// Move a playlist from `from_idx` to `to_idx` in the single-source
@@ -1796,6 +1833,123 @@ impl PlayerApp {
             ),
             std::time::Instant::now(),
         ));
+    }
+
+    /// Append an album's tracks to an EXISTING playlist, skipping tracks
+    /// already present (exact `yt:<id>` membership match — the same key
+    /// the playlist stores — never a bare-title guess). Toasts the result.
+    fn add_release_to_playlist(
+        &mut self,
+        release: &crate::youtube::AlbumRelease,
+        playlist_name: &str,
+        tracks: Vec<crate::youtube::OnlineTrack>,
+    ) {
+        let Some(playlist) = self
+            .library
+            .playlists
+            .iter_mut()
+            .find(|p| p.name == playlist_name)
+        else {
+            return;
+        };
+        let album_len = tracks.len();
+        for t in &tracks {
+            self.online_tracks
+                .entry(format!("yt:{}", t.id))
+                .or_insert_with(|| t.clone());
+        }
+        let mut added = 0usize;
+        for t in &tracks {
+            let key = format!("yt:{}", t.id);
+            if !playlist.track_keys.contains(&key) {
+                playlist.track_keys.push(key);
+                added += 1;
+            }
+        }
+        self.save_state();
+        self.toast = Some((
+            if added == album_len {
+                format!(
+                    "Added {added} tracks from \"{}\" to \"{}\"",
+                    release.title, playlist_name
+                )
+            } else if added > 0 {
+                format!(
+                    "Added {added} of {album_len} tracks from \"{}\" to \"{}\" (rest already present)",
+                    release.title, playlist_name
+                )
+            } else {
+                format!("All tracks already in \"{}\"", playlist_name)
+            },
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// The album's `+` was clicked (card or detail view): open the
+    /// "new playlist OR existing playlist" popup anchored at the button.
+    fn open_album_plus_menu(&mut self, release: crate::youtube::AlbumRelease, anchor: egui::Pos2) {
+        self.album_plus_menu = Some((release, anchor));
+        self.album_plus_opened_frame = Some(self.frame_counter);
+    }
+
+    /// Kick off the pending popup action once the album's tracklist is
+    /// available: "new playlist" creates it, "existing playlist" appends
+    /// with duplicate-skipping. Fetching (when needed) goes through
+    /// innertube_album_tracks and completes in poll_album_detail.
+    fn begin_album_plus_action(&mut self, release: &crate::youtube::AlbumRelease, target: AlbumPlusTarget) {
+        let browse_id = release.playlist_id.clone();
+        let cached = self
+            .artist_cache
+            .get(&self.artist_profile_name.to_lowercase())
+            .and_then(|e| e.album_tracks.get(&browse_id))
+            .cloned()
+            .or_else(|| {
+                let open_id = self
+                    .album_detail
+                    .as_ref()
+                    .map(|r| r.playlist_id.clone())
+                    .unwrap_or_default();
+                if open_id == browse_id && !self.album_detail_tracks.is_empty() {
+                    Some(self.album_detail_tracks.clone())
+                } else {
+                    None
+                }
+            });
+        if let Some(tracks) = cached {
+            self.finish_album_plus_action(release, target, tracks);
+            return;
+        }
+        // Tracklist not loaded: fetch via the ATV studio-audio resolver and
+        // complete on arrival (poll_album_detail). The card/detail spinner
+        // shows the fetch is in flight.
+        self.album_card_fetching.insert(browse_id.clone());
+        self.album_plus_pending_add = Some((release.clone(), target.playlist_name()));
+        let tx = self.album_detail_tx.clone();
+        let artist = self.artist_profile_name.clone();
+        let card_cover = release.thumbnail_url.clone();
+        std::thread::spawn(move || {
+            let result = crate::youtube::innertube_album_tracks(&browse_id, &artist, card_cover);
+            let _ = tx.send((browse_id, result));
+        });
+    }
+
+    /// Complete a pending popup action with a fetched/cached tracklist.
+    fn finish_album_plus_action(
+        &mut self,
+        release: &crate::youtube::AlbumRelease,
+        target: AlbumPlusTarget,
+        tracks: Vec<crate::youtube::OnlineTrack>,
+    ) {
+        match target {
+            AlbumPlusTarget::NewPlaylist => {
+                self.save_release_as_playlist(release, tracks);
+                self.album_card_saved_at
+                    .insert(release.playlist_id.clone(), std::time::Instant::now());
+            }
+            AlbumPlusTarget::Existing(name) => {
+                self.add_release_to_playlist(release, &name, tracks);
+            }
+        }
     }
 
     /// Open the inline Album Detail view for a release card: the card's
@@ -1865,6 +2019,58 @@ impl PlayerApp {
                         }
                     }
                 }
+                // A popup-chosen action ("new playlist" / "append to
+                // existing") for a closed album still completes on arrival.
+                if self.album_plus_pending_add.is_some()
+                    && self
+                        .album_plus_pending_add
+                        .as_ref()
+                        .map(|(r, _)| r.playlist_id == browse_id)
+                        .unwrap_or(false)
+                {
+                    if let ((release, target_name), Ok(tracks)) =
+                        (self.album_plus_pending_add.take().unwrap(), &result)
+                    {
+                        self.album_card_fetching.remove(&release.playlist_id);
+                        let target = if target_name.is_empty() {
+                            AlbumPlusTarget::NewPlaylist
+                        } else {
+                            AlbumPlusTarget::Existing(target_name.clone())
+                        };
+                        if !tracks.is_empty() {
+                            self.finish_album_plus_action(&release, target, tracks.clone());
+                        } else {
+                            self.toast = Some((
+                                format!(
+                                    "No tracks found for '{}'",
+                                    release.title
+                                ),
+                                std::time::Instant::now(),
+                            ));
+                        }
+                    }
+                }
+                // An album download fetch for a closed album still starts
+                // its batch on arrival (the spinner icon may live on the
+                // artist grid while the detail view is elsewhere).
+                if self.album_dl_fetching.contains(&browse_id) {
+                    self.album_dl_fetching.remove(&browse_id);
+                    if let (Some(release), Ok(tracks)) =
+                        (self.album_dl_pending.take(), &result)
+                    {
+                        if !tracks.is_empty() {
+                            self.download_album_batch(&release, tracks.clone());
+                        } else {
+                            self.toast = Some((
+                                format!(
+                                    "No downloadable tracks found for '{}'",
+                                    release.title
+                                ),
+                                std::time::Instant::now(),
+                            ));
+                        }
+                    }
+                }
                 continue;
             }
             match result {
@@ -1916,8 +2122,36 @@ impl PlayerApp {
                             album_tracks: std::collections::HashMap::new(),
                         });
                     entry.album_tracks.insert(browse_id.clone(), tracks.clone());
+                    self.cap_artist_cache_ram();
                     self.persist_artist_cache();
                     self.album_detail_tracks = tracks;
+                    // A popup-chosen action was waiting on THIS tracklist:
+                    // create or append now that the tracks are registered.
+                    if self
+                        .album_plus_pending_add
+                        .as_ref()
+                        .map(|(r, _)| r.playlist_id == browse_id)
+                        .unwrap_or(false)
+                    {
+                        if let Some((release, target_name)) = self.album_plus_pending_add.take() {
+                            self.album_card_fetching.remove(&release.playlist_id);
+                            let target = if target_name.is_empty() {
+                                AlbumPlusTarget::NewPlaylist
+                            } else {
+                                AlbumPlusTarget::Existing(target_name.clone())
+                            };
+                            let plus_tracks = self.album_detail_tracks.clone();
+                            self.finish_album_plus_action(&release, target, plus_tracks);
+                        }
+                    }
+                    // An album download was waiting on THIS tracklist:
+                    // start the batch now that the tracks are registered.
+                    if self.album_dl_fetching.remove(&browse_id) {
+                        if let Some(release) = self.album_dl_pending.take() {
+                            let dl_tracks = self.album_detail_tracks.clone();
+                            self.download_album_batch(&release, dl_tracks);
+                        }
+                    }
                     changed = true;
                 }
                 Err(_) => {
@@ -1977,6 +2211,7 @@ impl PlayerApp {
             changed = true;
         }
         if changed {
+            self.cap_artist_cache_ram();
             self.persist_artist_cache();
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
@@ -4124,6 +4359,140 @@ impl PlayerApp {
         });
     }
 
+    /// Download an album's studio-audio tracks using the exact playlist
+    /// batch-download flow. If the album's tracklist is already loaded
+    /// (album detail view or artist cache) the batch starts immediately;
+    /// otherwise the tracklist is fetched via the InnerTube album resolver
+    /// on a background thread and the download starts when it arrives.
+    fn start_album_download(&mut self, release: crate::youtube::AlbumRelease) {
+        // Already queued/fetching for this album: no duplicate batches.
+        if self.album_dl_fetching.contains(&release.playlist_id) {
+            self.toast = Some((
+                format!("'{}' is already queued for download", release.title),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        if self.pl_dl_rx.is_some() {
+            self.toast = Some((
+                "A download batch is already running".to_owned(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        let browse_id = release.playlist_id.clone();
+        // Cached tracklist (album detail open, or persisted artist cache):
+        // start the batch directly — the same flow as Download Playlist.
+        let cached = self
+            .artist_cache
+            .get(&self.artist_profile_name.to_lowercase())
+            .and_then(|e| e.album_tracks.get(&browse_id))
+            .cloned()
+            .or_else(|| {
+                let open_id = self
+                    .album_detail
+                    .as_ref()
+                    .map(|r| r.playlist_id.clone())
+                    .unwrap_or_default();
+                if open_id == browse_id && !self.album_detail_tracks.is_empty() {
+                    Some(self.album_detail_tracks.clone())
+                } else {
+                    None
+                }
+            });
+        if let Some(tracks) = cached {
+            self.download_album_batch(&release, tracks);
+            return;
+        }
+        // No tracklist yet: fetch via innertube_album_tracks (the ATV
+        // studio-audio resolver) and start the batch on arrival.
+        self.album_dl_pending = Some(release.clone());
+        self.album_dl_fetching.insert(browse_id.clone());
+        let tx = self.album_detail_tx.clone();
+        let artist = self.artist_profile_name.clone();
+        let card_cover = release.thumbnail_url.clone();
+        std::thread::spawn(move || {
+            let result = crate::youtube::innertube_album_tracks(&browse_id, &artist, card_cover);
+            let _ = tx.send((browse_id, result));
+        });
+    }
+
+    /// Start the shared playlist batch download for an album's tracks,
+    /// writing into "<chosen root>/<album title>/" exactly like the
+    /// playlist downloader writes "<root>/<playlist name>/".
+    fn download_album_batch(
+        &mut self,
+        release: &crate::youtube::AlbumRelease,
+        tracks: Vec<crate::youtube::OnlineTrack>,
+    ) {
+        let Some((cmd, _)) = self.ytdlp.clone() else {
+            self.online_error = Some("yt-dlp.exe not found".to_owned());
+            return;
+        };
+        // Same default folder + native picker as start_playlist_download.
+        let default_dir = std::env::var("USERPROFILE")
+            .map(|home| std::path::PathBuf::from(home).join("Music").join("Downloads"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = std::fs::create_dir_all(&default_dir);
+        let chosen_dir = match rfd::FileDialog::new()
+            .set_title("Choose download folder")
+            .set_directory(&default_dir)
+            .pick_folder()
+        {
+            Some(f) => f,
+            None => return, // user cancelled the picker
+        };
+        let folder = chosen_dir.join(sanitize_playlist_folder_name(&release.title));
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            self.online_error = Some(format!("cannot create download folder: {e}"));
+            return;
+        }
+        // Register tracks in the online registry, then build the same
+        // Online jobs the playlist downloader builds from "yt:<id>" keys.
+        let mut jobs: Vec<crate::youtube::PlaylistDownloadItem> = Vec::new();
+        let mut labels: Vec<String> = Vec::new();
+        for t in &tracks {
+            self.online_tracks
+                .entry(format!("yt:{}", t.id))
+                .or_insert_with(|| t.clone());
+            let artist = if t.channel == "Unknown artist" {
+                String::new()
+            } else {
+                t.channel.clone()
+            };
+            jobs.push(crate::youtube::PlaylistDownloadItem::Online {
+                video_id: t.id.clone(),
+                base_name: crate::youtube::playlist_track_base_name(&artist, &t.title),
+            });
+            labels.push(t.title.clone());
+        }
+        if jobs.is_empty() {
+            self.toast = Some((
+                "No downloadable tracks found for this album".to_owned(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pl_dl_total = jobs.len();
+        self.pl_dl_done = 0;
+        self.pl_dl_failed = 0;
+        self.pl_dl_current_label = labels.first().cloned().unwrap_or_default();
+        self.pl_dl_cancel = Some(cancel.clone());
+        self.pl_dl_rx = Some(rx);
+        self.pl_dl_folder = Some(folder.clone());
+        self.pl_dl_refresh_folder = Some(folder.clone());
+        let album_title = release.title.clone();
+        std::thread::spawn(move || {
+            crate::youtube::download_playlist_batch(&cmd, jobs, folder, cancel, tx)
+        });
+        self.toast = Some((
+            format!("Downloading album '{album_title}' ({} tracks)", labels.len()),
+            std::time::Instant::now(),
+        ));
+    }
+
     /// Drain playlist-download worker outcomes; when the batch completes
     /// (or is cancelled), refresh the local library so copied/downloaded
     /// files appear immediately.
@@ -4589,17 +4958,6 @@ impl PlayerApp {
         } else {
             self.queue.clone()
         }
-    }
-
-    /// Load a queue and start playing from a specific track in it.
-    /// Legacy numeric-id queue path (kept for potential external uses; the
-    /// unified queue path below handles playlist playback now).
-    #[allow(dead_code)]
-    fn play_from_queue(&mut self, queue: Vec<u32>, start: u32) {
-        self.queue = queue;
-        // Legacy local queue: the unified queue mirrors the filtered library
-        // (rebuilt by play_track below), so capture it there.
-        self.play_track(start);
     }
 
     /// Thumbnail URL for a Home showcase collage tile: the track's saved
@@ -5603,39 +5961,6 @@ impl PlayerApp {
         }
     }
 
-    /// Batch toggle liked status for all selected tracks. (Retained for
-    /// potential reuse; the context menu now routes through
-    /// `toggle_like_track`, the heart button's exact helper.)
-    #[allow(dead_code)]
-    fn context_toggle_liked(&mut self) {
-        let snapshot = self.selected_tracks_snapshot();
-        let any_unliked = snapshot.iter().any(|(local, _)| {
-            local
-                .as_ref()
-                .map(|t| !self.favorites.contains(&t.id))
-                .unwrap_or(false)
-        });
-        for (local, online) in &snapshot {
-            if let Some(t) = local {
-                if any_unliked {
-                    self.favorites.insert(t.id);
-                } else {
-                    self.favorites.remove(&t.id);
-                }
-            } else if let Some(t) = online {
-                if any_unliked {
-                    self.online_tracks
-                        .entry(format!("yt:{}", t.id))
-                        .or_insert_with(|| t.clone());
-                    self.online_liked.insert(t.id.clone());
-                } else {
-                    self.online_liked.remove(&t.id);
-                }
-            }
-        }
-        self.save_state();
-    }
-
     /// Batch "Go to Artist": switch to Search and query the first
     /// selected track's artist.
     fn context_go_to_artist(&mut self) {
@@ -5943,25 +6268,6 @@ impl PlayerApp {
     /// shift between the click and the menu item press.
     fn capture_context_menu_playlist_key(&mut self, key: &str) {
         self.context_menu_playlist_key = Some(key.to_owned());
-    }
-
-    /// The captured right-clicked track when it is a local library track
-    /// (with a real file path — demo/online stand-ins return None).
-    #[allow(dead_code)]
-    fn context_menu_local_track(&self) -> Option<&Track> {
-        self.context_menu_track
-            .as_ref()
-            .and_then(|(local, _)| local.as_ref())
-            .filter(|t| t.path.is_some())
-    }
-
-    /// The captured right-clicked track when it is an online (YouTube)
-    /// track.
-    #[allow(dead_code)]
-    fn context_menu_online_track(&self) -> Option<&crate::youtube::OnlineTrack> {
-        self.context_menu_track
-            .as_ref()
-            .and_then(|(_, online)| online.as_ref())
     }
 
     /// Render the Spotify-style right-click context menu for the active
@@ -6373,6 +6679,19 @@ impl PlayerApp {
         }
     }
 
+    /// Insert into `thumbnail_accent_color`, evicting arbitrary stale
+    /// entries past MAX_THUMBNAIL_ACCENTS (an evicted accent is recomputed
+    /// from pixels on the next texture load, so eviction is loss-free).
+    fn thumbnail_accent_insert(&mut self, url: String, accent: Option<Color32>) {
+        self.thumbnail_accent_color.insert(url, accent);
+        while self.thumbnail_accent_color.len() > MAX_THUMBNAIL_ACCENTS {
+            let Some(victim) = self.thumbnail_accent_color.keys().next().cloned() else {
+                break;
+            };
+            self.thumbnail_accent_color.remove(&victim);
+        }
+    }
+
     /// Drain loaded thumbnails into the texture cache.
     fn poll_thumbnails(&mut self, ctx: &egui::Context) {
         let mut changed = false;
@@ -6457,7 +6776,7 @@ impl PlayerApp {
                         let value = value_clamp(max);
                         hsv_to_rgb(hue_deg, sat, value)
                     });
-                self.thumbnail_accent_color.insert(url.clone(), accent);
+                self.thumbnail_accent_insert(url.clone(), accent);
             }
             // RAM guard: downscale any oversized image to fit within
             // THUMBNAIL_MAX_SIDE before it becomes a texture — cover art
@@ -7081,15 +7400,10 @@ impl PlayerApp {
         }
     }
 
-    /// Live-stream UI guard: seek-bar scrubbing and near-end auto-skip are
-    /// meaningless on radio (the monitor thread reads these mirrors, and
-    /// audio.rs already gates end-of-track on `is_live_stream`). Kept as a
-    /// documented helper for callers that need the check explicitly.
-    #[allow(dead_code)]
-    fn seek_enabled(&self) -> bool {
-        !self.player.is_live_stream
-    }
-
+    /// Live-stream UI guard note: seek-bar scrubbing and near-end
+    /// auto-skip are meaningless on radio (the monitor thread reads these
+    /// mirrors, and audio.rs already gates end-of-track on
+    /// `is_live_stream`).
     /// Home "Recommended For You" shelf: the taste-filtered candidate list
     /// rendered with the shared online result row. Clicking a row plays it
     /// and queues the rest of the recommendations behind it (same unified
@@ -8942,6 +9256,7 @@ impl eframe::App for PlayerApp {
         self.draw_bar_add_menu(ctx);
         self.draw_stats_overlay(ctx);
         self.draw_add_tracks_modal(ctx);
+        self.draw_album_plus_menu(ctx);
 
         // Space toggles play/pause. Checked after the panels are drawn so
         // `wants_keyboard_input()` reflects this frame's focus (the search
@@ -10235,6 +10550,119 @@ ui.add_space(8.0);
             ctx.request_repaint();
         }
     }
+    /// "Add album to playlist" popup raised by the album card's `+` / the
+    /// detail view's save pill. Same frame/row styling as the track
+    /// context menu (dark card, 224px rows, menu_item rows, separators).
+    /// Offers "New playlist from <Album>" plus every existing playlist
+    /// (library order, same as the Add-to-playlist picker). Outside click
+    /// or Esc closes it without hitting the album card underneath.
+    fn draw_album_plus_menu(&mut self, ctx: &egui::Context) {
+        let Some((release, anchor)) = self.album_plus_menu.clone() else {
+            self.album_plus_menu_rect = None;
+            return;
+        };
+        let just_opened = self.album_plus_opened_frame == Some(self.frame_counter);
+        // Anchor the menu below the button, flipping above when it would
+        // spill past the bottom of the screen.
+        let menu_size = egui::vec2(224.0, 0.0);
+        let screen_rect = ctx.content_rect();
+        let mut pos = anchor;
+        if pos.y + 220.0 > screen_rect.bottom() {
+            pos.y = (anchor.y - 230.0).max(screen_rect.top() + 8.0);
+        }
+        pos.x = pos
+            .x
+            .min(screen_rect.right() - menu_size.x - 8.0)
+            .max(screen_rect.left() + 8.0);
+        // Full-screen transparent BACKDROP behind the popup (same pattern
+        // as the online-add menu): any press on empty space lands here and
+        // closes the popup without ever reaching the album card
+        // underneath. Suppressed on the opening frame so the `+` click
+        // can't dismiss its own menu. Esc closes too.
+        let esc_closed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let backdrop_closed = !just_opened
+            && egui::Area::new(Id::new("album-plus-backdrop"))
+                .fixed_pos(screen_rect.left_top())
+                .order(egui::Order::Background)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    ui.set_min_size(screen_rect.size());
+                    ui.allocate_rect(screen_rect, Sense::click()).clicked()
+                })
+                .inner;
+        if backdrop_closed || esc_closed {
+            self.album_plus_menu = None;
+            self.album_plus_opened_frame = None;
+            ctx.request_repaint();
+            return;
+        }
+        let response = egui::Area::new(Id::new("album-plus-menu"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(38, 38, 38))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(110),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(224.0);
+                        menu_header(ui, &format!("\"{}\"", release.title));
+                        menu_separator(ui);
+                        if menu_item(
+                            ui,
+                            &format!("+ New playlist from \"{}\"", release.title),
+                            MenuIcon::Plus,
+                            TEXT,
+                            false,
+                        ) {
+                            let target = AlbumPlusTarget::NewPlaylist;
+                            self.album_plus_menu = None;
+                            self.begin_album_plus_action(&release, target);
+                        }
+                        menu_separator(ui);
+                        // Existing playlists in library order — the same
+                        // ordering the Add-to-playlist picker shows.
+                        let names: Vec<String> = self
+                            .library
+                            .playlists
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .collect();
+                        let mut chosen: Option<String> = None;
+                        for name in &names {
+                            if menu_item(
+                                ui,
+                                name,
+                                MenuIcon::Play,
+                                TEXT_MUTED,
+                                false,
+                            ) {
+                                chosen = Some(name.clone());
+                            }
+                        }
+                        if let Some(name) = chosen {
+                            self.album_plus_menu = None;
+                            self.begin_album_plus_action(
+                                &release,
+                                AlbumPlusTarget::Existing(name),
+                            );
+                        }
+                    });
+            });
+        let menu_rect = response.response.rect;
+        self.album_plus_menu_rect = Some(menu_rect);
+        ctx.request_repaint();
+    }
+
+    /// Modal playlist-track picker: dark card with a live local filter
     /// box, "+ Add" buttons per track, and "Added" checkmarks.
     #[allow(deprecated)] // allocate_new_ui is the requested API here
     fn draw_add_tracks_modal(&mut self, ctx: &egui::Context) {
@@ -12163,6 +12591,24 @@ fn clean_profile_artist(name: &str) -> String {
         .unwrap_or(name)
         .trim()
         .to_owned()
+}
+
+/// Target chosen in the album `+` popup: create a new playlist from the
+/// album, or append to an existing one (named).
+#[derive(Clone, PartialEq)]
+enum AlbumPlusTarget {
+    NewPlaylist,
+    Existing(String),
+}
+
+impl AlbumPlusTarget {
+    /// Stable identity used for the pending-add marker.
+    fn playlist_name(&self) -> String {
+        match self {
+            AlbumPlusTarget::NewPlaylist => String::new(),
+            AlbumPlusTarget::Existing(name) => name.clone(),
+        }
+    }
 }
 
 fn track_from_online(online: &crate::youtube::OnlineTrack) -> Track {
@@ -14425,21 +14871,36 @@ impl PlayerApp {
                     if resp.hovered() {
                         ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
                     }
-                    // "+ Save as playlist" pinned to the card's bottom-right
-                    // corner: consumes its own click (never opens the album
-                    // detail), fetches the album's tracks if not cached,
-                    // creates the playlist, and flashes a brief "\u2713".
+                    // Corner action buttons, pinned to the card's bottom-right
+                    // and EXACTLY co-aligned: identical 30x30 rects sharing
+                    // one center.y line, identical vector icons
+                    // (draw_menu_icon 14x14, same metrics as the track
+                    // context menu) so ⬇ and `+` align on every card.
+                    const BTN_SIZE: f32 = 30.0;
+                    const BTN_GAP: f32 = 8.0;
+                    let btn_center_y = rect.bottom() - 38.0 + BTN_SIZE / 2.0;
                     let plus_rect = Rect::from_min_size(
-                        Pos2::new(rect.right() - 38.0, rect.bottom() - 38.0),
-                        Vec2::splat(30.0),
+                        Pos2::new(
+                            rect.right() - 8.0 - BTN_SIZE,
+                            btn_center_y - BTN_SIZE / 2.0,
+                        ),
+                        Vec2::splat(BTN_SIZE),
                     );
+                    let dl_rect = Rect::from_min_size(
+                        Pos2::new(
+                            plus_rect.left() - BTN_GAP - BTN_SIZE,
+                            btn_center_y - BTN_SIZE / 2.0,
+                        ),
+                        Vec2::splat(BTN_SIZE),
+                    );
+                    // "+" — opens the Add-album-to-playlist popup.
                     let plus_resp = ui
                         .interact(
                             plus_rect,
                             Id::new("album-card-add").with(&release.playlist_id),
                             Sense::click(),
                         )
-                        .on_hover_text("Save album as playlist");
+                        .on_hover_text("Add album to playlist");
                     let saved_recently = self
                         .album_card_saved_at
                         .get(&release.playlist_id)
@@ -14468,57 +14929,83 @@ impl PlayerApp {
                             },
                         ));
                     }
-                    // Glyph: ✓ (saved) / ⟳ spinner (fetching) / + (~18px).
-                    ui.painter().text(
-                        plus_rect.center(),
-                        Align2::CENTER_CENTER,
-                        if saved_recently {
-                            "✓"
-                        } else if fetching {
-                            "⟳"
-                        } else {
-                            "+"
-                        },
-                        FontId::proportional(18.0),
-                        plus_color,
-                    );
+                    // Glyph: ✓ (saved) / + vector icon (identical metrics to
+                    // the card's ⬇ icon; fetching state is shown by the
+                    // accent-colored circle behind the glyph).
+                    if saved_recently {
+                        ui.painter().text(
+                            plus_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "✓",
+                            FontId::proportional(15.0),
+                            plus_color,
+                        );
+                    } else {
+                        draw_menu_icon(
+                            ui.painter(),
+                            plus_rect.center(),
+                            MenuIcon::Plus,
+                            plus_color,
+                        );
+                    }
                     if plus_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    // "⬇ Download album": fetches (or reuses) the album's
+                    // studio-audio tracklist and runs the shared playlist
+                    // batch download.
+                    let dl_fetching = self
+                        .album_dl_fetching
+                        .contains(&release.playlist_id)
+                        || (self.pl_dl_rx.is_some()
+                            && self.pl_dl_folder.as_deref().is_some_and(|f| {
+                                f.ends_with(&sanitize_playlist_folder_name(&release.title))
+                            }));
+                    let dl_resp = ui
+                        .interact(
+                            dl_rect,
+                            Id::new("album-card-download").with(&release.playlist_id),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Download album");
+                    if dl_fetching || dl_resp.hovered() {
+                        ui.painter().add(Shape::circle_filled(
+                            dl_rect.center(),
+                            15.0,
+                            if dl_fetching {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+                            },
+                        ));
+                    }
+                    let dl_color = if dl_fetching {
+                        ACCENT
+                    } else if dl_resp.hovered() {
+                        TEXT
+                    } else {
+                        TEXT_MUTED
+                    };
+                    draw_menu_icon(
+                        ui.painter(),
+                        dl_rect.center(),
+                        MenuIcon::Download,
+                        dl_color,
+                    );
+                    if dl_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     let clicked_card = resp.clicked();
                     let clicked_plus = plus_resp.clicked();
-                    // The card opens the detail view ONLY when the corner
-                    // button did not consume this frame's click.
+                    // The card opens the detail view ONLY when a corner
+                    // button consumed this frame's click.
                     if clicked_plus {
-                        let release = release.clone();
-                        let cached = self
-                            .artist_cache
-                            .get(&self.artist_profile_name.to_lowercase())
-                            .and_then(|e| e.album_tracks.get(&release.playlist_id))
-                            .cloned();
-                        let pl_id = release.playlist_id.clone();
-                        if let Some(tracks) = cached {
-                            self.save_release_as_playlist(&release, tracks);
-                            self.album_card_saved_at.insert(pl_id, std::time::Instant::now());
-                        } else {
-                            // Fetch on a background thread; the completion
-                            // handler (poll_album_detail) sees the pending
-                            // marker and saves on arrival. The card's `+`
-                            // shows a spinner until it lands.
-                            let card_cover = release.thumbnail_url.clone();
-                            self.album_card_save_pending = Some(release);
-                            self.album_card_fetching.insert(pl_id.clone());
-                            let tx = self.album_detail_tx.clone();
-                            let artist = self.artist_profile_name.clone();
-                            std::thread::spawn(move || {
-                                let result = crate::youtube::innertube_album_tracks(
-                                    &pl_id,
-                                    &artist,
-                                    card_cover,
-                                );
-                                let _ = tx.send((pl_id, result));
-                            });
-                        }
+                        self.open_album_plus_menu(
+                            release.clone(),
+                            Pos2::new(plus_rect.left(), plus_rect.bottom() + 6.0),
+                        );
+                    } else if dl_resp.clicked() {
+                        self.start_album_download(release.clone());
                     } else if clicked_card {
                         let release = release.clone();
                         self.open_album_detail(release);
@@ -14665,7 +15152,60 @@ impl PlayerApp {
                             ACCENT,
                         );
                     } else if glass_pill_button(ui, "+ Save as Playlist", false) {
-                        self.save_album_as_playlist();
+                        // Same popup as the grid card's `+`: pick an
+                        // existing playlist or create a new one from the
+                        // album.
+                        let anchor = ui
+                            .input(|i| i.pointer.latest_pos())
+                            .unwrap_or_else(|| ui.cursor().left_bottom());
+                        self.open_album_plus_menu(release.clone(), anchor);
+                    }
+                    ui.add_space(10.0);
+                    // "⬇ Download album": icon-only glass pill, same
+                    // batch-download flow as the playlist page's
+                    // "⬇ Download Playlist" hero button.
+                    let dl_fetching = self
+                        .album_dl_fetching
+                        .contains(&release.playlist_id)
+                        || (self.pl_dl_rx.is_some()
+                            && self
+                                .pl_dl_folder
+                                .as_deref()
+                                .is_some_and(|f| {
+                                    f.ends_with(&sanitize_playlist_folder_name(&release.title))
+                                }));
+                    // Reserve the layout slot; the interaction is driven by
+                    // ui.interact below (background-safe hit-test).
+                    let (dl_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(34.0, 30.0),
+                        Sense::click(),
+                    );
+                    let dl_resp = ui
+                        .interact(
+                            dl_rect,
+                            Id::new("album-detail-download").with(&release.playlist_id),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Download album");
+                    paint_liquid_glass_card(
+                        ui.painter(),
+                        dl_rect,
+                        15,
+                        Some(Color32::from_rgb(30, 215, 96)),
+                        dl_resp.hovered() || dl_fetching,
+                    );
+                    ui.painter().text(
+                        dl_rect.center(),
+                        Align2::CENTER_CENTER,
+                        if dl_fetching { "⟳" } else { "⬇" },
+                        FontId::proportional(14.0),
+                        if dl_fetching || dl_resp.hovered() { ACCENT } else { TEXT },
+                    );
+                    if dl_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if dl_resp.clicked() {
+                        self.start_album_download(release.clone());
                     }
                 });
             });
@@ -20787,31 +21327,6 @@ fn menu_separator(ui: &mut Ui) {
     ui.add_space(4.0);
 }
 
-/// Submenu row (indented, 28px) inside the Add to Playlist card.
-/// (Unused since the context menu routes Add-to-Playlist to the picker
-/// modal; retained for potential future submenus.)
-#[allow(dead_code)]
-fn menu_item_indented(ui: &mut Ui, label: &str) -> bool {
-    const ROW_W: f32 = 200.0;
-    const ROW_H: f32 = 28.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ROW_W, ROW_H), Sense::click());
-    if resp.hovered() {
-        ui.painter().add(Shape::rect_filled(
-            rect,
-            egui::CornerRadius::same(4),
-            Color32::from_rgb(62, 62, 62),
-        ));
-    }
-    ui.painter().text(
-        Pos2::new(rect.left() + 26.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
-        Color32::from_rgb(200, 200, 200),
-    );
-    resp.clicked()
-}
-
 /// Read the current shift/ctrl modifier state from the frame input.
 fn ctx_input_modifiers(ctx: &egui::Context) -> (bool, bool) {
     ctx.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl))
@@ -20826,7 +21341,7 @@ fn rect_contains_pointer(ui: &Ui, rect: Rect) -> bool {
 #[cfg(test)]
 mod playlist_online_tests {
     use super::*;
-    use crate::library::{Library, Playlist};
+    use crate::library::Playlist;
     use crate::youtube::OnlineTrack;
 
     fn online(id: &str) -> OnlineTrack {
@@ -20928,7 +21443,7 @@ mod playlist_online_tests {
 #[cfg(test)]
 mod playlist_click_tests {
     use super::*;
-    use crate::library::{Library, Playlist};
+    use crate::library::Playlist;
     use crate::youtube::OnlineTrack;
 
     fn online(id: &str) -> OnlineTrack {
@@ -21095,7 +21610,7 @@ mod playlist_restore_tests {
 mod metadata_persistence_tests {
     use super::*;
     use crate::library::Playlist;
-    use crate::persist::{PersistedOnlineTrack, PersistedState};
+    use crate::persist::PersistedState;
 
     /// A saved playlist online track (with full metadata incl. thumbnail)
     /// must retain title/artist/duration/thumbnail across build_state ->
@@ -21670,7 +22185,7 @@ mod playlist_navigation_tests {
         let _data_dir_guard = crate::persist::TestDataDirGuard::new();
         let tracks_a = local_playlist(&mut app, "A", 2, "a");
         let _empty = local_playlist(&mut app, "Empty", 0, "e"); // 0 tracks
-        let tracks_b = local_playlist(&mut app, "B", 2, "b");
+        let _tracks_b = local_playlist(&mut app, "B", 2, "b");
         let _empty2 = local_playlist(&mut app, "Empty2", 0, "e2");
         let _tracks_c = local_playlist(&mut app, "C", 1, "c");
 

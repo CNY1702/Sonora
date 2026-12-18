@@ -83,21 +83,6 @@ fn default_playlist_color() -> String {
 }
 
 impl Playlist {
-    /// Resolve the playlist's track list against the current library, in
-    /// playlist order. Keys whose tracks were genuinely deleted from disk
-    /// resolve to nothing and are skipped for playback.
-    ///
-    /// (Playback goes through `resolve_full` + app-side queue building, so
-    /// online tracks are handled too; this local-only variant is retained
-    /// for potential external uses.)
-    #[allow(dead_code)]
-    pub fn resolve<'a>(&self, library: &'a Library) -> Vec<&'a Track> {
-        self.track_keys
-            .iter()
-            .filter_map(|key| library.track_by_key(key))
-            .collect()
-    }
-
     /// Resolve playlist keys to `Track`s, including online tracks
     /// ("yt:<id>") which materialize as pseudo-Track entries with a
     /// negative id — used by the Playlists view so newly added online
