@@ -498,6 +498,16 @@ pub struct PlayerApp {
     monitor_ctx_slot: Option<std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>>,
     /// Video ids whose full audio was prewarmed this session.
     audio_prewarmed: std::collections::HashSet<String>,
+    /// Failed-prewarm retry counters (video id -> attempts used). Cleared
+    /// on success so a later retry window gets a fresh budget.
+    audio_prewarm_retries: std::collections::HashMap<String, u32>,
+    /// A queue-next prefetch was requested while a foreground stream was
+    /// still resolving; re-run when playback starts (so queue-next work
+    /// never races the foreground resolve).
+    next_prefetch_deferred: bool,
+    /// A clicked track's metadata heal was deferred while its stream was
+    /// resolving; flushed when playback starts.
+    pending_metadata_heal: Option<(crate::youtube::CommandTemplate, String)>,
     /// Vibrant accent color per loaded thumbnail URL (dominant saturated
     /// hue bucket, brightness-boosted) - the ambient gradient source that
     /// stays rich even for mostly-black covers.
@@ -1005,6 +1015,9 @@ impl Default for PlayerApp {
             playing_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             monitor_ctx_slot: None,
             audio_prewarmed: std::collections::HashSet::new(),
+            audio_prewarm_retries: std::collections::HashMap::new(),
+            next_prefetch_deferred: false,
+            pending_metadata_heal: None,
             thumbnail_accent_color: std::collections::HashMap::new(),
             playlist_tint_cache: std::collections::HashMap::new(),
             detail_playlist: None,
@@ -2554,32 +2567,16 @@ impl PlayerApp {
                 self.player.pause();
             }
             QueueItem::Online(track) => {
-                // Seed the stream-URL cache from the previous session FIRST:
-                // a valid saved googlevideo URL (its `expire=` still >5min
-                // away) makes hitting Play instantaneous — zero yt-dlp wait.
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                if let (Some(url), Some(expires_at)) = (
-                    saved.restored_stream_url.as_ref(),
-                    saved.restored_stream_expires_at,
-                ) {
-                    if now_unix + 300 < expires_at {
-                        // googlevideo URLs are signed for ~6h, so the URL
-                        // was resolved at about (expires_at - 6h); its age
-                        // is now minus that. Seeding backdated by this age
-                        // keeps peek_fresh's remaining window honest.
-                        let age_secs =
-                            now_unix.saturating_sub(expires_at.saturating_sub(6 * 3600));
-                        self.stream_prefetch.seed(
-                            &track.id,
-                            url.clone(),
-                            crate::youtube::DESKTOP_STREAM_UA.to_owned(),
-                            age_secs,
-                        );
-                    }
-                }
+                // NOTE: the previous session's googlevideo URL is
+                // deliberately NOT seeded into the prefetch cache anymore.
+                // YouTube's signed URLs carry a per-URL byte-delivery
+                // budget (the `gir=yes` token); a URL restored from
+                // playback_state.json was already partially consumed by
+                // the last session, so playback died with HTTP 403 on the
+                // second chunk (frozen at exactly 768 KB = 256 KB probe +
+                // one 512 KB pump chunk). A URL resolved fresh on demand
+                // has a full budget and streams cleanly; the ~2.5 s
+                // resolve is the price of not hitting the wall.
                 // Suppress queue rebuild: without this, play_online_track
                 // would see the restore as a non-playlist play, CLEAR
                 // active_playlist_id and REPLACE the restored playlist
@@ -3280,7 +3277,8 @@ impl PlayerApp {
                     self.player.play_simulated(duration);
                 }
             }
-            // Local tracks count as playback started too.
+            // Local tracks count as playback started too (and flush any
+            // prefetch deferred while a foreground stream was resolving).
             self.spawn_next_stream_prefetch();
         }
     }
@@ -3843,8 +3841,19 @@ impl PlayerApp {
         // Auto-heal: playing a saved-but-stale track (placeholder title /
         // raw video id / missing duration) also repairs its metadata for
         // good — the result lands via poll_yt_metadata and is saved to disk.
+        // DEFERRED while the foreground stream resolves: a heal is a full
+        // yt-dlp invocation and would double the click's resolve latency.
+        // The heal re-arms when playback starts (see poll_yt_stream) via
+        // pending_metadata_heal.
         if let Some((heal_cmd, _)) = self.ytdlp.clone() {
-            self.spawn_metadata_heal(&heal_cmd, &video_id);
+            let needs_heal = self
+                .online_tracks
+                .get(&format!("yt:{video_id}"))
+                .map(|t| Self::track_needs_heal(t))
+                .unwrap_or(true);
+            if needs_heal {
+                self.pending_metadata_heal = Some((heal_cmd, video_id.clone()));
+            }
         }
         // Stop the previous track and zero the seek bar at once — the old
         // song's timestamp must not linger while "Loading stream..." shows.
@@ -3957,12 +3966,14 @@ impl PlayerApp {
                     &resolved.url,
                     &resolved.user_agent,
                 ) {
-                    Ok(stream) => Ok(crate::youtube::PreparedStream {
-                        decoder: stream.decoder,
-                        abort: stream.abort,
-                        url: resolved.url,
-                        user_agent: resolved.user_agent,
-                    }),
+                    Ok(stream) => {
+                        Ok(crate::youtube::PreparedStream {
+                            decoder: stream.decoder,
+                            abort: stream.abort,
+                            url: resolved.url,
+                            user_agent: resolved.user_agent,
+                        })
+                    }
                     Err(err) => {
                         eprintln!(
                             "stream: open failed ({err}); re-resolving via fallback clients"
@@ -4123,7 +4134,15 @@ impl PlayerApp {
                         // must survive the buffer-to-play transition.
                         // Playback started: resolve the next queue track's
                         // stream URL now so advancing has zero yt-dlp wait.
+                        // Also flushes any prefetch that was deferred while
+                        // this foreground stream was resolving.
                         self.spawn_next_stream_prefetch();
+                        // Flush the clicked track's deferred metadata heal
+                        // (if any) — its yt-dlp must not have raced the
+                        // foreground resolve above.
+                        if let Some((heal_cmd, heal_id)) = self.pending_metadata_heal.take() {
+                            self.spawn_metadata_heal(&heal_cmd, &heal_id);
+                        }
                     } else {
                         self.online_error = Some(
                             "Could not decode the audio stream (unsupported format?)".to_owned(),
@@ -4163,7 +4182,26 @@ impl PlayerApp {
     /// near-instantly. Accounts for shuffle mode, repeat modes, and the
     /// end-of-playlist boundary (Repeat Off chains into the next non-empty
     /// playlist, so its track 0 is the "next" track to warm up).
+    ///
+    /// DEFERRAL: while a foreground stream is still resolving/buffering
+    /// (`stream_buffering == true`), this only ARMS the deferred flag — the
+    /// queue-next URL prefetch, its audio prewarm, and any other yt-dlp
+    /// work would race the foreground click's own `resolve_stream_url_ex`
+    /// and roughly double its latency (measured: visionos 3.5s solo → 7.4s
+    /// under concurrent yt-dlp load). The deferred pass runs automatically
+    /// when playback starts (poll_yt_stream / play_track).
     fn spawn_next_stream_prefetch(&mut self) {
+        if self.stream_buffering {
+            self.next_prefetch_deferred = true;
+            return;
+        }
+        self.next_prefetch_deferred = false;
+        self.spawn_next_stream_prefetch_inner();
+    }
+
+    /// The deferred-mode worker: identical body, invoked only when nothing
+    /// foreground is loading (or when playback just started).
+    fn spawn_next_stream_prefetch_inner(&mut self) {
         let next_item: Option<QueueItem> = if self.playback_queue.is_empty() {
             None
         } else {
@@ -4238,8 +4276,10 @@ impl PlayerApp {
         }
         self.audio_prewarming.insert(video_id.clone());
         let tx = self.audio_prewarm_tx.clone();
+        let prefetch = self.stream_prefetch.clone();
         std::thread::spawn(move || {
-            let outcome = crate::youtube::prewarm_stream_audio(&cmd, &video_id);
+            let outcome =
+                crate::youtube::prewarm_stream_audio_cached(&cmd, &prefetch, &video_id);
             let _ = tx.send((video_id, outcome.is_ok()));
         });
     }
@@ -4250,7 +4290,31 @@ impl PlayerApp {
         while let Ok((video_id, ok)) = self.audio_prewarm_rx.try_recv() {
             self.audio_prewarming.remove(&video_id);
             if ok {
+                self.audio_prewarm_retries.remove(&video_id);
                 self.audio_prewarmed.insert(video_id);
+            } else {
+                // Failed prewarm (network hiccup / short chunk): retry a
+                // few times before giving up — without this, one transient
+                // failure leaves Stats showing "not prefetched" forever
+                // and the next track loses its instant-cache start.
+                let tries = self.audio_prewarm_retries.entry(video_id.clone()).or_insert(0);
+                if *tries < 2 {
+                    *tries += 1;
+                    self.audio_prewarming.insert(video_id.clone());
+                    let tx = self.audio_prewarm_tx.clone();
+                    let cmd = self.ytdlp.clone();
+                    let prefetch = self.stream_prefetch.clone();
+                    std::thread::spawn(move || {
+                        if let Some((cmd, _)) = cmd {
+                            let outcome = crate::youtube::prewarm_stream_audio_cached(
+                                &cmd, &prefetch, &video_id,
+                            );
+                            let _ = tx.send((video_id, outcome.is_ok()));
+                        }
+                    });
+                } else {
+                    self.audio_prewarm_retries.remove(&video_id.clone());
+                }
             }
         }
     }
@@ -5290,14 +5354,26 @@ impl PlayerApp {
         self.playback_queue.clear();
         self.queue_index = None;
         if playing_online {
-            for (i, t) in self.online_results.iter().enumerate() {
+            // Queue mirrors the CURRENT VIEW's online list, not stale
+            // search results: Liked Songs queues the liked tracks (so
+            // Next / Shuffle / the audio prewarmer have real targets),
+            // Search queues the results list.
+            let view_tracks: Vec<crate::youtube::OnlineTrack> = match self.page {
+                Page::Liked => self
+                    .online_liked
+                    .iter()
+                    .filter_map(|id| self.online_tracks.get(&format!("yt:{id}")).cloned())
+                    .collect(),
+                _ => self.online_results.clone(),
+            };
+            for (i, t) in view_tracks.iter().enumerate() {
                 if t.id == online_id {
                     self.queue_index = Some(i);
                 }
                 self.playback_queue.push(QueueItem::Online(t.clone()));
             }
             // The played track must be in the queue even if it came from
-            // liked songs / a playlist rather than the live results list.
+            // liked songs / a playlist rather than the view list.
             if self.queue_index.is_none() {
                 if let Some(t) = self
                     .online_tracks
@@ -12438,6 +12514,28 @@ ui.add_space(8.0);
                         TEXT_MUTED,
                     );
                     draw_pill_bar(ui.painter(), seek_rect, render_fraction, seek_resp.hovered(), 6.0);
+                    // Buffered-frontier line while an online stream is still
+                    // downloading: shows how far ahead the audio is loaded so
+                    // a drag past the grey line reads as "will clamp/soonest"
+                    // instead of mysteriously stalling. The seek itself clamps
+                    // to this frontier (see AudioPlayer::clamp_to_buffered).
+                    if self.player.streaming
+                        && !self.player.stream_buffer_finished()
+                    {
+                        let buffered = self.player.ui_telemetry().3 as usize;
+                        if buffered > 0 && !total_duration.is_zero() {
+                            // Byte-proportional estimate (the clamp uses the
+                            // same mapping); good enough for a visual hint.
+                            let total_bytes = (total_duration.as_secs_f64() * 32.0 * 1024.0) as usize;
+                            let bfrac = ((buffered as f32 / total_bytes.max(1) as f32) * render_fraction.max(0.0))
+                                .clamp(0.0, 1.0);
+                            let bx = seek_rect.left() + seek_rect.width() * bfrac;
+                            ui.painter().add(Shape::line_segment(
+                                [Pos2::new(bx, seek_rect.top() - 3.0), Pos2::new(bx, seek_rect.bottom() + 3.0)],
+                                egui::Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+                            ));
+                        }
+                    }
                     // Commit: one seek per gesture — on drag release (with
                     // the last previewed fraction) or on a plain click.
                     if seek_resp.drag_stopped() {
@@ -16851,7 +16949,11 @@ impl PlayerApp {
             .unwrap_or_else(|| "—".to_owned());
         // Buffer / lookahead for online streams (lock-free telemetry).
         let buffered = self.player.ui_telemetry().3 as usize;
-        let buffer_line = if self.player.streaming && buffered > 0 {
+        let buffer_line = if self.stream_buffering {
+            // Resolving/buffering an online track: the player isn't
+            // streaming yet, so "n/a (local playback)" here was confusing.
+            "Loading...".to_owned()
+        } else if self.player.streaming && buffered > 0 {
             match self.player.active_format.as_ref() {
                 _ => format!("{} KB buffered", buffered / 1024),
             }

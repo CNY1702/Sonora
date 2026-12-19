@@ -1121,6 +1121,15 @@ impl AudioPlayer {
         self.stream_abort.as_ref().is_some_and(|a| a.is_finished())
     }
 
+    /// Public mirror of `stream_finished` for UI hints (the seek-bar
+    /// buffered-frontier marker hides once the download is complete).
+    /// Also false when nothing is streaming.
+    pub fn stream_buffer_finished(&self) -> bool {
+        self.stream_abort
+            .as_ref()
+            .is_none_or(|a| a.is_finished())
+    }
+
     /// Bytes currently buffered in the active online stream (0 when not
     /// streaming), for the stats overlay. Superseded by `ui_telemetry`.
     #[allow(dead_code)]
@@ -1315,6 +1324,15 @@ impl AudioPlayer {
             return;
         }
         let target = self.duration.mul_f64(fraction as f64);
+        // Online stream still downloading: a seek past the buffered frontier
+        // would make rodio's Sink::try_seek BLOCK the calling thread (the
+        // egui UI thread) on its feedback channel while the audio thread's
+        // cursor read waits for bytes that haven't arrived — freezing the
+        // whole window ("Not Responding"). Clamp the target to the safely
+        // buffered range (minus a small margin so the demuxer's read-ahead
+        // around the seek point stays buffered); a fully-buffered stream
+        // (disk cache / finished download) clamps to itself, i.e. no-op.
+        let target = self.clamp_to_buffered(target);
         // Arm the end-detection grace window BEFORE seeking: a seek (most
         // visibly to 0.0) can transiently empty the sink or report position
         // 0 while the decoder re-buffers, which tick() used to read as
@@ -1378,6 +1396,64 @@ impl AudioPlayer {
         } else {
             self.sim_position = target;
         }
+    }
+
+    /// Clamp an online-stream seek target to the currently buffered byte
+    /// frontier (minus a margin so symphonia's demuxer can parse the sample
+    /// table / fragment headers AROUND the seek point without waiting on
+    /// the network). Non-streaming sources (local files, demo) and fully
+    /// buffered streams return the target unchanged. Without this, a drag
+    /// past the buffered end blocks the UI thread inside rodio's
+    /// `try_seek` → audio-thread `StreamCursor::read` → `read_at` wait.
+    fn clamp_to_buffered(&self, target: Duration) -> Duration {
+        if self.source != PlaybackSource::OnlineBytes || self.duration.is_zero() {
+            return target;
+        }
+        let Some(abort) = &self.stream_abort else {
+            return target;
+        };
+        let buffer = abort.buffer();
+        // Fully received: every offset is safe.
+        if buffer.is_finished() {
+            return target;
+        }
+        let buffered = buffer.buffered_len_try() as u64;
+        if buffered == 0 {
+            return Duration::ZERO.min(target);
+        }
+        // Byte offset for the requested position: the stream is one audio
+        // track, so bytes are roughly proportional to duration. Hold back a
+        // 128 KB margin (~4s of 256kbps audio) so the demuxer can read the
+        // fragment headers before the seek point and a little audio after
+        // it without stalling the decode thread.
+        const SEEK_MARGIN_BYTES: u64 = 128 * 1024;
+        let total = buffer
+            .final_len()
+            .map(|n| n as u64)
+            .unwrap_or_else(|| {
+                // Unknown total: estimate from duration — the clamp only
+                // needs a monotone byte↔time mapping.
+                self.duration.as_secs_f64().max(0.001) as u64 * 32 * 1024
+            });
+        let target_byte = if self.duration.as_secs_f64() > 0.0 {
+            ((target.as_secs_f64() / self.duration.as_secs_f64()).clamp(0.0, 1.0)
+                * total as f64) as u64
+        } else {
+            0
+        };
+        let max_byte = buffered.saturating_sub(SEEK_MARGIN_BYTES);
+        if target_byte <= max_byte {
+            return target;
+        }
+        // Past the frontier: clamp to the safe byte position (and at most
+        // the reported duration).
+        let clamped_frac = if total > 0 {
+            (max_byte as f64 / total as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let clamped = self.duration.mul_f64(clamped_frac);
+        clamped.min(self.duration)
     }
 
     /// Restart the active online stream at 0:00: rebuild a fresh cursor +
@@ -1487,7 +1563,7 @@ impl AudioPlayer {
         let current = self.position().as_secs_f64();
         let target = (current + delta_secs)
             .clamp(0.0, self.duration.as_secs_f64());
-        let target = Duration::from_secs_f64(target);
+        let target = self.clamp_to_buffered(Duration::from_secs_f64(target));
         // Same end-detection grace window as seek(): the re-buffer gap
         // after a jump must not read as end-of-track.
         self.last_seek_at = Some(Instant::now());

@@ -2452,7 +2452,7 @@ fn open_stream_url(video_id: &str, url: &str, user_agent: &str) -> Result<Opened
     // pumped straight into the buffer.
     let agent = stream_agent(user_agent);
     if is_googlevideo_url(url) {
-        return open_stream_url_chunked(video_id, url, &agent, buffer, cache_path);
+        return open_stream_url_chunked(video_id, url, &agent, user_agent, buffer, cache_path);
     }
 
     let response = call_get_with_403_backoff(&agent, url)?;
@@ -2575,46 +2575,66 @@ const STREAM_MAX_RESUME_ROUNDS: u32 = 5;
 /// Backoff between resume rounds (doubles per round: 500ms..8s).
 const STREAM_RESUME_BACKOFF_MS: u64 = 500;
 
-/// Fetch one bounded `&range=` chunk with retries. Returns the bytes plus
-/// a flag distinguishing "server closed the chunk early" (response read
-/// completed but short) from a transport failure. `None` after the retry
-/// budget is exhausted.
+/// Outcome of one bounded `&range=` chunk fetch.
+enum ChunkFetch {
+    /// Full or partial bytes received (`short` = server closed early).
+    Ok(usize, Vec<u8>, bool),
+    /// HTTP 403: the signed URL's token/budget is dead. No retry against
+    /// the same URL can help — the caller must re-resolve.
+    Forbidden,
+    /// Transient transport failure after the retry budget (can be healed
+    /// by resume rounds / backoff).
+    Failed,
+}
+
+/// Fetch one bounded `&range=` chunk with retries. HTTP 403 returns
+/// immediately as `Forbidden` (no point retrying a dead token); other
+/// transport errors retry `attempts` times with a short sleep.
 fn fetch_stream_chunk(
     agent: &ureq::Agent,
     chunk_url: &str,
     want: usize,
     attempts: u32,
     abort: &std::sync::atomic::AtomicBool,
-) -> Option<(usize, Vec<u8>, bool)> {
+) -> ChunkFetch {
     use std::io::Read as _;
     for attempt in 0..attempts {
         if abort.load(std::sync::atomic::Ordering::SeqCst) {
-            return None;
+            return ChunkFetch::Failed;
         }
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        if let Ok(mut res) = agent.get(chunk_url).call() {
-            let mut body = Vec::with_capacity(want);
-            // read_to_end is bounded by the agent's 15s per-read timeout
-            // and the bounded chunk size, so a stalled CDN connection
-            // errors out instead of blocking forever.
-            match res.body_mut().as_reader().read_to_end(&mut body) {
-                Ok(_) => {
-                    let short = body.len() < want;
-                    return Some((body.len(), body, short));
+        match agent.get(chunk_url).call() {
+            Ok(mut res) => {
+                let mut body = Vec::with_capacity(want);
+                // read_to_end is bounded by the agent's 15s per-read timeout
+                // and the bounded chunk size, so a stalled CDN connection
+                // errors out instead of blocking forever.
+                match res.body_mut().as_reader().read_to_end(&mut body) {
+                    Ok(_) => {
+                        let short = body.len() < want;
+                        return ChunkFetch::Ok(body.len(), body, short);
+                    }
+                    Err(_) => continue, // read stalled/errored: retry
                 }
-                Err(_) => continue, // read stalled/errored: retry
             }
+            // HTTP 403: the signed URL's token/budget is exhausted. Fail
+            // this chunk IMMEDIATELY (single attempt, no backoff) so the
+            // pump can switch to a freshly resolved URL instead of burning
+            // its resume-round budget against a dead token.
+            Err(ureq::Error::StatusCode(403)) => return ChunkFetch::Forbidden,
+            Err(_) => continue, // transient network error: retry
         }
     }
-    None
+    ChunkFetch::Failed
 }
 
 fn open_stream_url_chunked(
-    _video_id: &str,
+    video_id: &str,
     url: &str,
     agent: &ureq::Agent,
+    user_agent: &str,
     buffer: std::sync::Arc<crate::audio::StreamBuffer>,
     cache_path: std::path::PathBuf,
 ) -> Result<OpenedStream, String> {
@@ -2644,15 +2664,27 @@ fn open_stream_url_chunked(
     // Pump the rest: one bounded GET per chunk, pushing into the shared
     // buffer as data arrives (each push wakes the decoder). A dropped or
     // stalled CDN connection resumes with a fresh `&range=<offset>-` GET
-    // (capped rounds + backoff) instead of stalling the track forever.
+    // (capped rounds + backoff) instead of stalling the track forever; a
+    // HTTP 403 (dead URL token) switches to a freshly resolved URL.
     let buffer_for_pump = buffer.clone();
     let url = url.to_owned();
     let agent = agent.clone();
+    let video_id = video_id.to_owned();
+    let user_agent = user_agent.to_owned();
     std::thread::spawn(move || {
         let aborted = std::sync::atomic::AtomicBool::new(false);
         let mut offset = received;
         let mut complete = false;
         let mut rounds_left = STREAM_MAX_RESUME_ROUNDS;
+        // HTTP 403 means the signed URL's token/budget is dead. Retrying
+        // can't help — instead re-resolve a FRESH URL (full byte budget)
+        // and continue from the exact current offset. Capped so a track
+        // whose resolves all fail still ends cleanly. The live URL/UA/agent
+        // triple is mutable: a re-resolve swaps all three together (the CDN
+        // validates the UA family against the client that signed the URL).
+        let mut url = url;
+        let mut agent = agent;
+        let mut re_resolves_left = STREAM_MAX_RE_RESOLVES;
         'pump: loop {
             if buffer_for_pump.is_aborted() {
                 aborted.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2672,13 +2704,13 @@ fn open_stream_url_chunked(
             match fetch_stream_chunk(&agent, &chunk_url, want, 5, &aborted) {
                 // EOF only when clen is known (we've hit `t`); with
                 // unknown clen, a short/empty chunk is the end.
-                Some((0, _, _)) => {
+                ChunkFetch::Ok(0, _, _) => {
                     if total.is_some() {
                         complete = offset >= total.unwrap();
                     }
                     break;
                 }
-                Some((n, body, short)) => {
+                ChunkFetch::Ok(n, body, short) => {
                     buffer_for_pump.push(body);
                     offset += n as u64;
                     if total.is_some_and(|t| offset >= t) {
@@ -2702,11 +2734,43 @@ fn open_stream_url_chunked(
                         continue 'pump;
                     }
                 }
+                ChunkFetch::Forbidden => {
+                    // Dead URL token (expired or byte budget spent). Burn
+                    // ZERO backoff: re-resolve a fresh URL right away and
+                    // continue from the exact current offset — the fresh
+                    // URL's ranged GETs start anywhere.
+                    if re_resolves_left == 0 {
+                        eprintln!("stream: 403 and re-resolve budget exhausted at offset {offset}");
+                        break;
+                    }
+                    re_resolves_left -= 1;
+                    eprintln!(
+                        "stream: 403 at offset {offset}; re-resolving fresh URL ({re_resolves_left} left)"
+                    );
+                    match resolve_stream_url_for_pump(&video_id, &user_agent) {
+                        Some((new_url, new_ua)) => {
+                            url = new_url;
+                            // The new URL is signed for a possibly different
+                            // UA family; rebuild the agent so the CDN's
+                            // UA check stays consistent.
+                            agent = stream_agent(&new_ua);
+                            continue 'pump;
+                        }
+                        None => {
+                            // Re-resolve failed: brief backoff, then try
+                            // again next loop (while budget remains).
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                STREAM_RESUME_BACKOFF_MS,
+                            ));
+                            continue 'pump;
+                        }
+                    }
+                }
                 // All in-chunk retries failed: the connection is gone.
                 // Resume rounds still available? One fresh ranged GET
                 // round; otherwise end the stream cleanly (the decoder
                 // hits EOF at the buffered end instead of hanging).
-                None => {
+                ChunkFetch::Failed => {
                     if rounds_left == 0 {
                         break;
                     }
@@ -2766,6 +2830,32 @@ fn call_get_with_403_backoff(
 /// Size of each `&range=`-chunked GET for googlevideo streams: plain
 /// open-ended GETs on YouTube's CDN are throttled to ~27 KB/s, whereas a
 /// bounded `&range=` query URL downloads at ~2.4 MB/s.
+/// Max re-resolves the playback pump may do when the CDN answers 403
+/// (dead URL token). Fresh URLs start with a full byte budget, so one or
+/// two heals cover a whole track; beyond that the resolves themselves are
+/// failing and the stream ends cleanly.
+const STREAM_MAX_RE_RESOLVES: u32 = 2;
+
+/// Re-resolve a fresh stream URL for the pump after a 403. Runs its own
+/// yt-dlp invocation (background thread only, CREATE_NO_WINDOW applied by
+/// the CommandTemplate). Returns (url, user_agent) or None on failure.
+fn resolve_stream_url_for_pump(video_id: &str, fallback_ua: &str) -> Option<(String, String)> {
+    let (cmd, _) = locate_ytdlp()?;
+    match resolve_stream_url(&cmd, video_id) {
+        Ok(resolved) => {
+            if is_hls_stream_url(&resolved.url) {
+                return None;
+            }
+            Some((resolved.url, resolved.user_agent))
+        }
+        Err(err) => {
+            eprintln!("stream: pump re-resolve failed ({err}); keeping current URL");
+            let _ = fallback_ua;
+            None
+        }
+    }
+}
+
 const GOOGLEVIDEO_CHUNK: u64 = 512 * 1024;
 
 /// Append `range={start}-{end}` to a googlevideo URL as a query parameter
@@ -2828,14 +2918,19 @@ pub fn has_cached_audio(video_id: &str) -> bool {
 /// `open_stream_url`'s cache short-circuit — no yt-dlp wait, no network wait.
 /// Blocks: background threads only. Returns the cached byte count, or skips
 /// instantly when the audio is already cached.
-pub fn prewarm_stream_audio(
+/// Cache-sharing prewarm: the URL resolve goes through the app's
+/// `PrefetchCache` so a prewarm never duplicates an already-in-flight (or
+/// already-fresh) resolve for the same video id — it waits on the shared
+/// worker instead. Returns the cached byte count.
+pub fn prewarm_stream_audio_cached(
     cmd: &CommandTemplate,
+    prefetch: &PrefetchCache,
     video_id: &str,
 ) -> Result<u64, String> {
     if has_cached_audio(video_id) {
         return Ok(0);
     }
-    let resolved = resolve_stream_url(cmd, video_id)?;
+    let resolved = prefetch.resolve(cmd, video_id, std::time::Duration::from_secs(60))?;
     download_to_cache(video_id, &resolved)
 }
 
@@ -3410,32 +3505,6 @@ impl PrefetchCache {
         );
     }
 
-    /// Seed the cache with a stream URL saved from a previous session
-    /// (playback_state.json). `age_secs` is how long ago the URL was
-    /// resolved: if it is still inside the 4h freshness window, hitting
-    /// Play resolves instantly with zero yt-dlp delay.
-    pub fn seed(&self, video_id: &str, url: String, user_agent: String, age_secs: u64) {
-        if age_secs >= PREFETCH_FRESH.as_secs() {
-            return;
-        }
-        let mut states = self.inner.states.lock().unwrap();
-        // Only seed when there is nothing newer in the cache.
-        let already_fresh = matches!(
-            states.get(video_id),
-            Some(PrefetchState::Ready(Ok(_), at)) if at.elapsed() < PREFETCH_FRESH
-        );
-        if already_fresh {
-            return;
-        }
-        // Backdate the entry's timestamp by its age so `peek_fresh`'s
-        // remaining freshness reflects the saved expiry.
-        let age = std::time::Duration::from_secs(age_secs);
-        let at = std::time::Instant::now().checked_sub(age).unwrap_or_else(std::time::Instant::now);
-        states.insert(
-            video_id.to_owned(),
-            PrefetchState::Ready(Ok(ResolvedStream { url, user_agent }), at),
-        );
-    }
 
     /// Drop the cached entry (its URL failed at open time, so the next
     /// resolve spawns a fresh worker).
@@ -3545,35 +3614,136 @@ fn resolve_stream_url_ex(
     }
     attempts.push(build_attempt(cookies_path.as_ref(), FORMAT_BESTAUDIO_M4A, None));
 
+    // Race every attempt CONCURRENTLY instead of sequentially. Each attempt
+    // is a separate yt-dlp.exe process costing ~2.5s (interpreter startup +
+    // player-JS solve); four sequential fallbacks were the 5–10s startup
+    // delay on an uncached, unprefetched track. Measured finish times per
+    // child: 3.5s / 9.5s / 9.8s — a wait_with_output loop blocks until the
+    // SLOWEST child exits. Now: each child is reaped on its own thread and
+    // the FIRST usable result returns immediately; remaining children are
+    // KILLED (process-tree, so PyInstaller's Python/QuickJS children die
+    // too) and reaped on a detached thread so they can neither block play
+    // start nor leak.
     let mut last_err = String::from("unknown yt-dlp error");
-    for args in &attempts {
+    let mut pending: Vec<(usize, std::process::Child, Vec<String>)> = Vec::new();
+    for (idx, args) in attempts.into_iter().enumerate() {
         let mut command = cmd.command();
-        for arg in args {
+        for arg in &args {
             command.arg(arg);
         }
-        let output = command
-            .output()
-            .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
-            last_err = clean_stream_error(first_line);
-            continue;
+        match command.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => pending.push((idx, child, args)),
+            Err(e) => last_err = format!("cannot run yt-dlp: {e}"),
         }
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let Some(resolved) = stdout.lines().last().and_then(parse_resolved_stream_line) else {
-            last_err = "yt-dlp returned no stream URL".to_owned();
-            continue;
-        };
-        // HLS manifests can't be played by the progressive pipeline: reject
-        // them here so the next attempt runs instead of failing at open time.
-        if is_hls_stream_url(&resolved.url) {
-            last_err = "resolved stream is an HLS manifest".to_owned();
-            continue;
-        }
-        return Ok(resolved);
     }
-    Err(last_err)
+    // Reap each child on its own thread: parse its output the moment it
+    // exits and deliver (attempt_index, result) over the channel. The
+    // children live in an Arc so the post-win killer thread can reach the
+    // losers' handles after the reapers took the Vec apart. A still-running
+    // loser's handle is tree-killed there; an exited child's kill/wait is a
+    // harmless no-op.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<ResolvedStream, String>)>();
+    let children: std::sync::Arc<
+        std::sync::Mutex<Vec<(usize, Option<std::process::Child>)>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(
+        pending
+            .drain(..)
+            .map(|(i, c, _)| (i, Some(c)))
+            .collect(),
+    ));
+    {
+        let children = children.clone();
+        let mut entries = children.lock().unwrap();
+        for (idx, slot) in entries.iter_mut() {
+            let tx = tx.clone();
+            let idx = *idx;
+            let child = slot.take().expect("each reaper takes exactly one child");
+            std::thread::spawn(move || {
+                let result = match child.wait_with_output() {
+                    Err(e) => Err(format!("cannot run yt-dlp: {e}")),
+                    Ok(output) => {
+                        if !output.status.success() {
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            let first_line =
+                                stderr.lines().next().unwrap_or("unknown yt-dlp error");
+                            Err(clean_stream_error(first_line))
+                        } else {
+                            let stdout =
+                                String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                            match stdout.lines().last().and_then(parse_resolved_stream_line) {
+                                None => Err("yt-dlp returned no stream URL".to_owned()),
+                                Some(resolved) if is_hls_stream_url(&resolved.url) => {
+                                    // HLS manifests can't be played by the
+                                    // progressive pipeline.
+                                    Err("resolved stream is an HLS manifest".to_owned())
+                                }
+                                Some(resolved) => Ok(resolved),
+                            }
+                        }
+                    }
+                };
+                let _ = tx.send((idx, result));
+            });
+        }
+    }
+    drop(tx);
+    // First USABLE result wins — returned the instant its process exits.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut first_err: Option<String> = None;
+    let resolved_now = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            Ok((_, Ok(resolved))) => break Some(resolved),
+            Ok((_, Err(err))) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+    };
+    // Kill + reap whatever is still running on a detached thread: losers
+    // must neither block this return nor leak (a plain kill leaves
+    // PyInstaller's Python/QuickJS children alive ~18s on Windows).
+    {
+        let children = children.clone();
+        std::thread::spawn(move || {
+            let mut entries = children.lock().unwrap();
+            for (_, slot) in entries.iter_mut() {
+                if let Some(mut child) = slot.take() {
+                    kill_process_tree(&mut child);
+                }
+            }
+        });
+    }
+    match resolved_now {
+        Some(resolved) => Ok(resolved),
+        None => Err(first_err.unwrap_or_else(|| last_err.clone())),
+    }
+}
+
+/// Kill a yt-dlp process TREE on Windows. `Child::kill()` terminates only
+/// the PyInstaller parent, leaving the unpacked Python/QuickJS child
+/// running for ~18 s and competing with the next foreground click's
+/// resolve. `taskkill /T /F` terminates the whole tree immediately
+/// (CREATE_NO_WINDOW so no console flashes); a plain `kill()` fallback
+/// covers taskkill-launch failures. The trailing `wait()` reaps the
+/// parent in every case.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let mut taskkill = std::process::Command::new("taskkill");
+        taskkill.arg("/T").arg("/F").arg("/PID").arg(child.id().to_string());
+        use std::os::windows::process::CommandExt;
+        taskkill.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let _ = taskkill.output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// HTTP agent for direct googlevideo downloads. IPv4-only, matching
@@ -4693,11 +4863,41 @@ pub fn innertube_album_tracks(
     // (some album page layouts omit the parseable subtitle).
     let album_artist = value
         .pointer("/header/musicDetailHeaderRenderer/subtitle/runs")
+        .or_else(|| {
+            // THIRD layout (e.g. Backstreet Boys "Millennium", Ed Sheeran
+            // "x"): no top-level /header at all — the
+            // musicResponsiveHeaderRenderer lives inside the two-column
+            // tabs' first sectionListRenderer. Prefer straplineTextOne
+            // (the REAL artist); subtitle there is "Album • 2014" whose
+            // first run is the release TYPE, never an artist.
+            value
+                .pointer(
+                    "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer/straplineTextOne/runs",
+                )
+                .filter(|v| !v.as_array().unwrap_or(&vec![]).is_empty())
+                .or_else(|| {
+                    value.pointer(
+                        "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer/subtitle/runs",
+                    )
+                })
+                .filter(|v| !v.as_array().unwrap_or(&vec![]).is_empty())
+        })
         .and_then(|v| v.as_array())
         .and_then(|runs| {
             runs.iter()
                 .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
-                .next()
+                // Reject release-type words and bare years: YouTube Music
+                // album headers put "Album" / "Single" / "EP" in subtitle
+                // runs[0]. The FIRST NON-TYPE run is the artist.
+                .find(|text| {
+                    let t = text.trim();
+                    let low = t.to_lowercase();
+                    !matches!(
+                        low.as_str(),
+                        "album" | "single" | "ep" | "song" | "video" | "playlist"
+                    ) && !(t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
+                        && !t.is_empty()
+                })
                 .map(clean_topic_artist)
         })
         .filter(|a| !a.is_empty())
@@ -4709,10 +4909,18 @@ pub fn innertube_album_tracks(
     // header first, then microformat — without this the album title came
     // back empty (killing the ATV resolution pass) and the cover None
     // (leaving hqdefault video frames on every row).
+    // THIRD layout probe: header inside the two-column tabs' first
+    // sectionListRenderer (Backstreet Boys "Millennium", Ed Sheeran "x").
+    const TABS_HEADER_BASE: &str = "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer";
     let mut album_cover = value
         .pointer("/header/musicDetailHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
         .or_else(|| {
             value.pointer("/header/musicResponsiveHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        })
+        .or_else(|| {
+            value.pointer(&format!(
+                "{TABS_HEADER_BASE}/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"
+            ))
         })
         .and_then(|v| v.as_array())
         .and_then(|list| list.last())
@@ -4722,6 +4930,7 @@ pub fn innertube_album_tracks(
     let mut album_title = value
         .pointer("/header/musicDetailHeaderRenderer/title/runs/0/text")
         .or_else(|| value.pointer("/header/musicResponsiveHeaderRenderer/title/runs/0/text"))
+        .or_else(|| value.pointer(&format!("{TABS_HEADER_BASE}/title/runs/0/text")))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
@@ -4835,26 +5044,47 @@ pub fn innertube_album_tracks(
         if album_title.is_empty() {
             return Ok(out);
         }
-        let album_query = if !album_artist.is_empty() {
-            format!("{album_artist} {album_title}")
+        let artist_for_query = if !album_artist.is_empty() {
+            album_artist.clone()
         } else {
-            format!("{} {album_title}", fallback_artist)
+            fallback_artist.to_owned()
         };
-        let search_body = serde_json::json!({
-            "context": innertube_client_context(),
-            "query": album_query,
-            "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
-        });
-        if let Ok(search_value) = innertube_post(
-            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
-            search_body,
-        ) {
-            // ATV candidates: (normalized title, videoId, thumb, duration,
-            // channel). Only rows whose channel matches the album artist
-            // qualify — a title-only match once picked "The New Boy Sound
-            // Machine - Topic" (a tribute) for Backstreet Boys.
-            let artist_norm = normalize_artist_match(&album_artist);
-            let mut atv: Vec<(String, String, Option<String>, u32, String)> = Vec::new();
+        // Query 1: "<artist> <album title>" (the album's own name).
+        // Query 2 (supplementary): "<artist> <first token of the title>" —
+        // albums with edition suffixes ("x (Deluxe Edition)") return
+        // incomplete Songs shelves for the full title, while the bare
+        // title token covers more of the tracklist (measured for Ed
+        // Sheeran's "x": 3/16 vs 7/16 rows matched; "Photograph" only
+        // appears under the short query). Both result sets are merged;
+        // the duration-closest candidate still wins per row.
+        let short_title = album_title
+            .split_whitespace()
+            .next()
+            .unwrap_or(&album_title)
+            .to_owned();
+        let queries = [
+            format!("{artist_for_query} {album_title}"),
+            if short_title.eq_ignore_ascii_case(&album_title) {
+                String::new()
+            } else {
+                format!("{artist_for_query} {short_title}")
+            },
+        ];
+        let artist_norm = normalize_artist_match(&album_artist);
+        let mut atv: Vec<(String, String, Option<String>, u32, String)> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for album_query in queries.iter().filter(|q| !q.is_empty()) {
+            let search_body = serde_json::json!({
+                "context": innertube_client_context(),
+                "query": album_query,
+                "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
+            });
+            let Ok(search_value) = innertube_post(
+                "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+                search_body,
+            ) else {
+                continue;
+            };
             let mut atv_rows: Vec<serde_json::Value> = Vec::new();
             if let Some(sections) = search_value
                 .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
@@ -4894,6 +5124,9 @@ pub fn innertube_album_tracks(
                 if !channel_ok {
                     continue;
                 }
+                if !seen_ids.insert(t.id.clone()) {
+                    continue;
+                }
                 let thumb = t
                     .thumbnail_url
                     .clone()
@@ -4906,54 +5139,54 @@ pub fn innertube_album_tracks(
                     t.channel.clone(),
                 ));
             }
-            // Resolve each OMV row to its ATV twin.
-            for row in out.iter_mut() {
-                let norm = row.title.to_lowercase();
-                let dur = row.duration_secs;
-                let candidates: Vec<&(String, String, Option<String>, u32, String)> = atv
+        }
+        // Resolve each OMV row to its ATV twin.
+        for row in out.iter_mut() {
+            let norm = row.title.to_lowercase();
+            let dur = row.duration_secs;
+            let candidates: Vec<&(String, String, Option<String>, u32, String)> = atv
+                .iter()
+                .filter(|(t, _, _, _, _)| *t == norm)
+                .collect();
+            if candidates.is_empty() {
+                // Unmatched row: album cover only — never an hqdefault
+                // video frame. If no cover was resolved at all, keep
+                // None (the row falls back to a monogram rather than a
+                // music-video frame).
+                row.thumbnail_url = album_cover.clone();
+                continue;
+            }
+            // Closest duration wins when multiple ATV entries share the
+            // title (radios/remixes filtered above by the ATV gate).
+            let best = if dur > 0 {
+                candidates
                     .iter()
-                    .filter(|(t, _, _, _, _)| *t == norm)
-                    .collect();
-                if candidates.is_empty() {
-                    // Unmatched row: album cover only — never an hqdefault
-                    // video frame. If no cover was resolved at all, keep
-                    // None (the row falls back to a monogram rather than a
-                    // music-video frame).
-                    row.thumbnail_url = album_cover.clone();
-                    continue;
-                }
-                // Closest duration wins when multiple ATV entries share the
-                // title (radios/remixes filtered above by the ATV gate).
-                let best = if dur > 0 {
-                    candidates
-                        .iter()
-                        .min_by_key(|(_, _, _, d, _)| {
-                            (i64::from(*d) - i64::from(dur)).abs()
-                        })
-                        .copied()
-                } else {
-                    candidates.first().copied()
-                };
-                if let Some((_, id, thumb, atv_dur, _ch)) = best {
-                    row.id = id.clone();
-                    // ATV rows carry a clean square googleusercontent cover;
-                    // use it (falls back to the album cover when absent).
-                    row.thumbnail_url = Some(
-                        thumb
-                            .clone()
-                            .unwrap_or_else(|| {
-                                album_cover
-                                    .clone()
-                                    .unwrap_or_else(|| {
-                                        format!(
-                                            "https://i.ytimg.com/vi/{id}/hqdefault.jpg",
-                                        )
-                                    })
-                            }),
-                    );
-                    if row.duration_secs == 0 && *atv_dur > 0 {
-                        row.duration_secs = *atv_dur;
-                    }
+                    .min_by_key(|(_, _, _, d, _)| {
+                        (i64::from(*d) - i64::from(dur)).abs()
+                    })
+                    .copied()
+            } else {
+                candidates.first().copied()
+            };
+            if let Some((_, id, thumb, atv_dur, _ch)) = best {
+                row.id = id.clone();
+                // ATV rows carry a clean square googleusercontent cover;
+                // use it (falls back to the album cover when absent).
+                row.thumbnail_url = Some(
+                    thumb
+                        .clone()
+                        .unwrap_or_else(|| {
+                            album_cover
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "https://i.ytimg.com/vi/{id}/hqdefault.jpg",
+                                    )
+                                })
+                        }),
+                );
+                if row.duration_secs == 0 && *atv_dur > 0 {
+                    row.duration_secs = *atv_dur;
                 }
             }
         }
