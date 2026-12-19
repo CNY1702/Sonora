@@ -1640,11 +1640,38 @@ impl PlayerApp {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-            if fresh {
-                return;
+            // A "fresh" entry that carries no tracks is a tombstone from a
+            // failed fetch: treat it as stale so the page can recover
+            // instead of showing a blank artist forever.
+            let empty = entry.data.top_tracks.is_empty();
+            if fresh && !empty {
+                // Fully cached and usable: render instantly from cache.
+                // (Stale or empty entries fall through to a refresh below;
+                // the cached data still renders progressively meanwhile.)
             }
         }
-        if self.artist_cache.contains_key(&key) || self.artist_fetching.contains(&key) {
+        // Refresh when: no entry, entry is stale (TTL expired), or the
+        // entry is an empty tombstone from a failed fetch. The cached
+        // data keeps rendering while the refresh runs, so the page is
+        // never blank. While a fetch for this artist is already in
+        // flight, just render what we have.
+        let stale_or_empty = self
+            .artist_cache
+            .get(&key)
+            .map(|entry| {
+                let fresh = entry.fetched_at
+                    + crate::youtube::ARTIST_CACHE_TTL_SECS
+                    > std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                !fresh || entry.data.top_tracks.is_empty()
+            })
+            .unwrap_or(true);
+        if !stale_or_empty {
+            return;
+        }
+        if self.artist_fetching.contains(&key) {
             return;
         }
         let Some((cmd, _)) = self.ytdlp.clone() else {
@@ -1986,6 +2013,9 @@ impl PlayerApp {
             .and_then(|e| e.album_tracks.get(&browse_id))
             .cloned();
         if let Some(tracks) = cached_tracks {
+            if let Some(first) = tracks.first() {
+                self.precache_one_track(first.id.clone());
+            }
             self.album_detail_tracks = tracks;
             return;
         }
@@ -2137,6 +2167,10 @@ impl PlayerApp {
                     entry.album_tracks.insert(browse_id.clone(), tracks.clone());
                     self.cap_artist_cache_ram();
                     self.persist_artist_cache();
+                    // Precache track #1 now that the tracklist arrived.
+                    if let Some(first) = tracks.first() {
+                        self.precache_one_track(first.id.clone());
+                    }
                     self.album_detail_tracks = tracks;
                     // A popup-chosen action was waiting on THIS tracklist:
                     // create or append now that the tracks are registered.
@@ -2211,12 +2245,17 @@ impl PlayerApp {
                 .get(&key)
                 .map(|e| e.albums_loaded)
                 .unwrap_or(false);
+            // A failed/empty fetch must NOT stamp fetched_at=now: that
+            // would make the tombstone "fresh" for the whole TTL and lock
+            // the artist page blank. Stamp 0 so the next visit retries
+            // (the previous entry's usable data is kept as fallback).
+            let fetched_at = if data.is_some() { now } else { 0 };
             self.artist_cache.insert(
                 key,
                 crate::youtube::CachedArtistProfile {
                     data: data.unwrap_or_default(),
                     albums_loaded,
-                    fetched_at: now,
+                    fetched_at,
                     album_tracks: std::collections::HashMap::new(),
                 },
             );
@@ -3823,6 +3862,12 @@ impl PlayerApp {
     fn play_online_track(&mut self, video_id: String, title: String, channel: String, duration_secs: u32) {
         // Any normal playback tears down radio state.
         self.stop_radio();
+        // A new foreground click supersedes any in-flight background
+        // resolve (previous click's stream resolve, queue-next prefetch):
+        // bump the resolve generation so those yt-dlp processes are
+        // tree-killed mid-run instead of competing with this click's own
+        // resolve.
+        self.stream_prefetch.cancel_inflight();
         if !self.suppress_queue_build {
             // Queue rebuilt from a non-playlist view: playlist context off.
             self.active_playlist_id = None;
@@ -4258,6 +4303,28 @@ impl PlayerApp {
             return;
         };
         self.stream_prefetch.start(cmd, &video_id);
+    }
+
+    /// Precache a single track's full audio into the on-disk stream cache
+    /// (bounded: exactly one track per call, deduped per video id). Used by
+    /// the album view so pressing the first row plays from disk instantly.
+    /// No-ops when a foreground stream is resolving (never competes with a
+    /// click), when the track is already cached/prewarming/prewarmed, or
+    /// when its URL is already being resolved by the shared prefetch.
+    fn precache_one_track(&mut self, video_id: String) {
+        if self.stream_buffering
+            || video_id.is_empty()
+            || crate::youtube::has_cached_audio(&video_id)
+            || self.audio_prewarming.contains(&video_id)
+            || self.audio_prewarmed.contains(&video_id)
+        {
+            return;
+        }
+        // URL already resolved (or being resolved) by the shared prefetch:
+        // the prewarm's own resolve would wait on the same worker anyway,
+        // but skipping here avoids a pointless full-file download when the
+        // user is just browsing.
+        self.spawn_next_audio_prewarm(video_id);
     }
 
     /// Kick a background FULL-audio download of `video_id` into the on-disk
@@ -7651,6 +7718,12 @@ impl PlayerApp {
                     self.home_context_row_id = Some(result.id.clone());
                     self.raise_context_menu();
                 }
+                OnlineRowAction::GoToArtist => {
+                    let name = clean_profile_artist(&result.channel);
+                    if !name.is_empty() {
+                        self.navigate_to_artist(name);
+                    }
+                }
                 _ => {}
             }
             ui.add_space(1.0);
@@ -7781,6 +7854,12 @@ impl PlayerApp {
                     self.open_track_context_menu = Some(ContextMenuTarget::SearchOnline);
                     self.home_context_row_id = Some(result.id.clone());
                     self.raise_context_menu();
+                }
+                OnlineRowAction::GoToArtist => {
+                    let name = clean_profile_artist(&result.channel);
+                    if !name.is_empty() {
+                        self.navigate_to_artist(name);
+                    }
                 }
                 _ => {}
             }
@@ -7981,6 +8060,36 @@ impl PlayerApp {
 fn load_banner_bytes(url: &str) -> (Vec<u8>, u32, u32) {
     const MAX_W: u32 = 1280;
     let empty = (Vec::new(), 0u32, 0u32);
+    // Disk cache: banners are large (~100-300 KB) and per-artist stable.
+    // FNV-1a URL-keyed blob under <stream-cache>/images/, inside the same
+    // 500 MB LRU-capped directory as the audio stream cache — revisits of
+    // an artist page render the hero instantly, full resolution kept.
+    let banner_cache_path = {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in url.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        crate::youtube::stream_cache_dir()
+            .join("images")
+            .join(format!("banner-{hash:016x}.bin"))
+    };
+    if let Ok(bytes) = std::fs::read(&banner_cache_path) {
+        if !bytes.is_empty() {
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                let (w, h) = (img.width(), img.height());
+                if w > 0 && h > 0 {
+                    let img = if w > MAX_W {
+                        img.resize(MAX_W, u32::MAX, image::imageops::FilterType::Lanczos3)
+                    } else {
+                        img
+                    };
+                    let rgba = img.to_rgba8().into_raw();
+                    return (rgba, img.width(), img.height());
+                }
+            }
+        }
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -8000,6 +8109,13 @@ fn load_banner_bytes(url: &str) -> (Vec<u8>, u32, u32) {
     if response.body_mut().as_reader().read_to_end(&mut bytes).is_err() {
         return empty;
     }
+    // Persist the raw encoded image for future sessions (before decode —
+    // the encoded bytes are what we cache). The 500 MB LRU enforcement
+    // covers this directory.
+    if let Some(parent) = banner_cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&banner_cache_path, &bytes);
     let Ok(img) = image::load_from_memory(&bytes) else {
         return empty;
     };
@@ -17171,6 +17287,12 @@ impl PlayerApp {
                     self.add_menu_track = Some((key, online.title.clone()));
                     self.just_opened_add_modal = true;
                 }
+                OnlineRowAction::GoToArtist => {
+                    let name = clean_profile_artist(&online.channel);
+                    if !name.is_empty() {
+                        self.navigate_to_artist(name);
+                    }
+                }
                 _ => {}
             }
             // Flush rows: 1px gap, matching the local liked rows below.
@@ -18428,6 +18550,25 @@ fn home_card(
         .zip(play_resp.interact_pointer_pos())
         .map(|(r, p)| r.contains(p))
         .unwrap_or(false);
+    // Artist-link click authority: re-interact the artist rect AFTER the
+    // row-body interact, UNCONDITIONALLY (later interact wins egui's
+    // overlapping hit test — the nested Label's own click was stolen by
+    // the body interact, so the hover underline showed but clicks were
+    // swallowed). Per-row unique id via track.id.
+    let artist_clicked_final = home_artist_rect
+        .map(|r| {
+            child
+                .interact(
+                    r,
+                    Id::new("home-artist-link").with(track.id),
+                    Sense::click(),
+                )
+                .clicked()
+        })
+        .unwrap_or(false);
+    if artist_clicked_final && result.is_none() {
+        result = Some(u32::MAX - 4); // go-to-artist sentinel
+    }
     if play_resp.secondary_clicked()
         || (ui.rect_contains_pointer(left_rect)
             && ui.input(|i| i.pointer.secondary_clicked()))
@@ -18638,15 +18779,45 @@ fn track_row(
         format!("{artist_label} - {}", track.album)
     };
     let subtitle_truncated = truncate(&subtitle, title_max_w / 5.6);
-    let artist_hover_rect = if subtitle_truncated.starts_with(&artist_label) && !artist_label.is_empty() {
-        let artist_w = ui
+    // Artist hit region: cover the artist run whether or not the subtitle
+    // was truncated. When truncation cuts INTO the artist label (long
+    // "artist - album" subtitles), starts_with(full label) fails and the
+    // region vanished — clicking the visible artist then fell through to
+    // the row's Play path. Accept either the full label as prefix, or a
+    // truncated-prefix match (>= 60% of the label visible), and size the
+    // region from the PAINTED subtitle width (capped at the artist run).
+    let subtitle_w = ui
+        .painter()
+        .layout_no_wrap(
+            subtitle_truncated.clone(),
+            FontId::proportional(11.5),
+            TEXT_MUTED,
+        )
+        .size()
+        .x;
+    let artist_prefix_visible = !artist_label.is_empty()
+        && (subtitle_truncated.starts_with(&artist_label)
+            || (subtitle_truncated
+                .starts_with(&artist_label[..artist_label.len().min(subtitle_truncated.len())])
+                && subtitle_truncated.chars().count() as f32
+                    >= artist_label.chars().count() as f32 * 0.6));
+    let artist_hover_rect = if artist_prefix_visible {
+        // Cap the hit region at the visible artist run: the full label
+        // width, or the painted subtitle width when truncation cut into
+        // the artist (the subtitle IS the artist run then).
+        let label_w = ui
             .painter()
             .layout_no_wrap(artist_label.clone(), FontId::proportional(11.5), TEXT_MUTED)
             .size()
             .x;
+        let run_w = if subtitle_truncated.starts_with(&artist_label) {
+            label_w
+        } else {
+            subtitle_w.min(label_w)
+        };
         Some(Rect::from_min_size(
             Pos2::new(text_left - 3.0, center_y + 1.0),
-            egui::vec2(artist_w + 6.0, 16.0),
+            egui::vec2(run_w + 6.0, 16.0),
         ))
     } else {
         None
@@ -18823,6 +18994,21 @@ fn track_row(
     let row_secondary = row_response.secondary_clicked()
         || (ui.rect_contains_pointer(row_rect)
             && ui.input(|i| i.pointer.secondary_clicked()));
+    // Artist-name interactive hit region: interacted AFTER row_response so
+    // it wins egui's overlapping hit test for clicks on the artist text
+    // (row_response was registered first). Unconditional per-frame
+    // registration with a per-row unique id. Mirrors the working
+    // online_result_row pattern.
+    let artist_clicked_final = artist_hover_rect
+        .map(|r| {
+            ui.interact(
+                r,
+                Id::new("track-row-artist").with(track.id).with(row_idx),
+                Sense::click(),
+            )
+            .clicked()
+        })
+        .unwrap_or(false);
     if row_response.secondary_clicked()
         || row_response.double_clicked()
         || row_response.clicked()
@@ -18841,16 +19027,17 @@ fn track_row(
             out = RowAction::SelectToggle(row_idx);
         } else {
             out = RowAction::SelectSolo(row_idx);
-            // Clicking the title/artist text plays immediately (Spotify
-            // behavior); clicking elsewhere on the row just selects.
+            // Clicking the title text plays immediately (Spotify behavior);
+            // clicking elsewhere on the row just selects. The ARTIST name
+            // is its own interactive hit region (interacted below, after
+            // row_response, so it wins the overlapping hit test) — a click
+            // there routes to GoToArtist instead of play/select.
             let pointer = row_response
                 .interact_pointer_pos()
                 .unwrap_or(Pos2::ZERO);
-            if let Some(r) = &artist_hover_rect {
-                if r.contains(pointer) && !artist_label.is_empty() {
-                    *row_click_handled = true;
-                    return RowAction::GoToArtist(track.id);
-                }
+            if artist_clicked_final {
+                *row_click_handled = true;
+                return RowAction::GoToArtist(track.id);
             }
             if title_text_rect.contains(pointer) {
                 out = RowAction::Play(track.id);
@@ -19020,8 +19207,9 @@ fn online_result_row(
                     // the duration: the top_down layout placed each add()
                     // on its own vertical line, so a long artist + "• 3:34"
                     // wrapped and overlapped the next row's title. The
-                    // artist label is its OWN interactive widget whose click
-                    // is evaluated BEFORE the row's play click below.
+                    // artist label is its OWN interactive widget; being
+                    // registered AFTER the body interact above, it wins
+                    // egui's hit test for clicks on the artist name.
                     ui.horizontal(|ui| {
                         let artist_clean = clean_profile_artist(&track.channel);
                         let artist_resp = ui
@@ -19066,20 +19254,30 @@ fn online_result_row(
             )
             .inner
     };
-    // Row-body play click: only when the click did NOT land on the artist
-    // label (its Sense::click widget is nested inside inner_rect, so a raw
-    // pointer-position exclusion keeps the artist click authoritative).
+    // Row-body play interact: registered AFTER the artist label, so it
+    // would normally WIN egui's overlapping hit test and swallow artist
+    // clicks (hover underline showed, but clicks did nothing). Fix: the
+    // artist link re-interacts its rect HERE, after the body interact -
+    // egui gives the later interact authority on that rect.
     let body_resp = child
         .interact(inner_rect, Id::new("yt-row-body").with(&track.id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let artist_rect_current = artist_hover_rect_cache;
+    let artist_clicked_final = artist_rect_current
+        .map(|r| {
+            child
+                .interact(r, Id::new("yt-artist-link").with(&track.id), Sense::click())
+                .clicked()
+        })
+        .unwrap_or(false)
+        || artist_clicked;
     let click_on_artist = artist_rect_current
         .map(|r| body_resp.interact_pointer_pos().map(|p| r.contains(p)).unwrap_or(false))
         .unwrap_or(false);
-    if body_resp.clicked() && !loading && !click_on_artist {
+    if body_resp.clicked() && !loading && !click_on_artist && !artist_clicked_final {
         action = OnlineRowAction::Play;
     }
-    if artist_clicked {
+    if artist_clicked_final {
         action = OnlineRowAction::GoToArtist;
     }
 

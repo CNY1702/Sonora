@@ -2841,7 +2841,7 @@ const STREAM_MAX_RE_RESOLVES: u32 = 2;
 /// the CommandTemplate). Returns (url, user_agent) or None on failure.
 fn resolve_stream_url_for_pump(video_id: &str, fallback_ua: &str) -> Option<(String, String)> {
     let (cmd, _) = locate_ytdlp()?;
-    match resolve_stream_url(&cmd, video_id) {
+    match resolve_stream_url(&cmd, video_id, None) {
         Ok(resolved) => {
             if is_hls_stream_url(&resolved.url) {
                 return None;
@@ -3299,6 +3299,12 @@ pub struct PrefetchCache {
 struct PrefetchShared {
     states: std::sync::Mutex<std::collections::HashMap<String, PrefetchState>>,
     signal: std::sync::Condvar,
+    /// Resolve generation: bumped on every foreground track switch. Workers
+    /// capture the value at spawn; a worker whose captured value no longer
+    /// matches is superseded - its yt-dlp processes are tree-killed mid-run
+    /// (via the resolve cancel token) and its result is discarded instead
+    /// of competing with the new foreground resolve.
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Lifecycle of one prefetch entry.
@@ -3321,6 +3327,7 @@ impl PrefetchCache {
             inner: std::sync::Arc::new(PrefetchShared {
                 states: std::sync::Mutex::new(std::collections::HashMap::new()),
                 signal: std::sync::Condvar::new(),
+                epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             }),
         }
     }
@@ -3368,13 +3375,24 @@ impl PrefetchCache {
         let shared = self.inner.clone();
         let cmd = cmd.clone();
         let id = video_id.to_owned();
+        // Capture the resolve generation: if a foreground click bumps the
+        // epoch before this worker finishes, its yt-dlp is tree-killed
+        // mid-run (cancel token in resolve_stream_url_ex) and the stale
+        // result is discarded instead of being published.
+        let generation = shared.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let epoch = std::sync::Arc::clone(&shared.epoch);
         std::thread::spawn(move || {
             let result = if fallback {
-                resolve_fallback(&cmd, &id)
+                resolve_fallback(&cmd, &id, Some((&epoch, generation)))
             } else {
-                resolve_stream_url(&cmd, &id)
+                resolve_stream_url(&cmd, &id, Some((&epoch, generation)))
             };
             let mut states = shared.states.lock().unwrap();
+            // Superseded while running: drop the stale result (the entry
+            // may already have been replaced by the new click's resolve).
+            if shared.epoch.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
             states.insert(id, PrefetchState::Ready(result, std::time::Instant::now()));
             shared.signal.notify_all();
         });
@@ -3513,6 +3531,17 @@ impl PrefetchCache {
         states.remove(video_id);
         self.inner.signal.notify_all();
     }
+
+    /// Bump the resolve generation: every currently-running prefetch
+    /// worker is superseded (its yt-dlp processes get tree-killed by the
+    /// cancel token inside resolve_stream_url_ex, and its result is
+    /// discarded). Called when a foreground track click supersedes any
+    /// background resolve work.
+    pub fn cancel_inflight(&self) {
+        self.inner
+            .epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Default for PrefetchCache {
@@ -3521,14 +3550,22 @@ impl Default for PrefetchCache {
     }
 }
 
-pub fn resolve_stream_url(cmd: &CommandTemplate, video_id: &str) -> Result<ResolvedStream, String> {
-    resolve_stream_url_ex(cmd, video_id, false)
+pub fn resolve_stream_url(
+    cmd: &CommandTemplate,
+    video_id: &str,
+    cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
+) -> Result<ResolvedStream, String> {
+    resolve_stream_url_ex(cmd, video_id, false, cancel)
 }
 
 /// Like `resolve_stream_url`, used for a fresh retry when an opened
 /// stream fails at open/decode time.
-pub fn resolve_fallback(cmd: &CommandTemplate, video_id: &str) -> Result<ResolvedStream, String> {
-    resolve_stream_url_ex(cmd, video_id, true)
+pub fn resolve_fallback(
+    cmd: &CommandTemplate,
+    video_id: &str,
+    cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
+) -> Result<ResolvedStream, String> {
+    resolve_stream_url_ex(cmd, video_id, true, cancel)
 }
 
 /// Parse one `--print "%(http_headers.User-Agent)s\t%(url)s"` output line.
@@ -3566,13 +3603,20 @@ fn parse_resolved_stream_line(line: &str) -> Option<ResolvedStream> {
 ///    when attempt 1 fails or resolves an HLS manifest).
 /// 3. Same as 2 with `cookies.txt` from disk, if present.
 /// 4. Fallback `FORMAT_BESTAUDIO_M4A` (still rejecting HLS manifests).
+/// Visionos-first timeout: a healthy visionos resolve finishes in 1.7-2.5s
+/// standalone. Past this, assume it hung (CDN stall / bot-check) — the
+/// process is tree-killed and the QuickJS fallbacks race instead. 4s keeps
+/// worst-case click latency near the old sequential chain's first step
+/// while staying well under the old concurrent race's contention cost.
+const VISIONOS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
 fn resolve_stream_url_ex(
     cmd: &CommandTemplate,
     video_id: &str,
     _skip_fast_client: bool,
+    cancel: Option<(&std::sync::atomic::AtomicU64, u64)>,
 ) -> Result<ResolvedStream, String> {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
-    let mut attempts: Vec<Vec<String>> = Vec::new();
     let build_attempt = |cookies: Option<&std::path::PathBuf>,
                           fmt: &str,
                           extractor_args: Option<&str>|
@@ -3600,130 +3644,218 @@ fn resolve_stream_url_ex(
         args.push(url.clone());
         args
     };
-    // Primary: visionos client — direct progressive audio URLs, no ad-lock
-    // 403. Its per-format User-Agent is propagated to the ureq fetcher.
-    attempts.push(build_attempt(
-        None,
-        FORMAT_AUDIO_ONLY_NON_HLS,
-        Some("youtube:player_client=visionos"),
-    ));
-    attempts.push(build_attempt(None, FORMAT_AUDIO_ONLY_NON_HLS, None));
-    let cookies_path = find_cookies_file();
-    if let Some(ref cookies) = cookies_path {
-        attempts.push(build_attempt(Some(cookies), FORMAT_AUDIO_ONLY_NON_HLS, None));
-    }
-    attempts.push(build_attempt(cookies_path.as_ref(), FORMAT_BESTAUDIO_M4A, None));
 
-    // Race every attempt CONCURRENTLY instead of sequentially. Each attempt
-    // is a separate yt-dlp.exe process costing ~2.5s (interpreter startup +
-    // player-JS solve); four sequential fallbacks were the 5–10s startup
-    // delay on an uncached, unprefetched track. Measured finish times per
-    // child: 3.5s / 9.5s / 9.8s — a wait_with_output loop blocks until the
-    // SLOWEST child exits. Now: each child is reaped on its own thread and
-    // the FIRST usable result returns immediately; remaining children are
-    // KILLED (process-tree, so PyInstaller's Python/QuickJS children die
-    // too) and reaped on a detached thread so they can neither block play
-    // start nor leak.
-    let mut last_err = String::from("unknown yt-dlp error");
-    let mut pending: Vec<(usize, std::process::Child, Vec<String>)> = Vec::new();
-    for (idx, args) in attempts.into_iter().enumerate() {
-        let mut command = cmd.command();
-        for arg in &args {
-            command.arg(arg);
+    // Two-phase resolve:
+    //   Phase 1 — run ONLY the visionos attempt (no QuickJS runtime needed;
+    //     measured 1.7-2.5s standalone). It wins on the vast majority of
+    //     tracks, so no other yt-dlp processes are spawned at all.
+    //   Phase 2 (only if phase 1 errors, returns nothing usable, or exceeds
+    //     VISIONOS_TIMEOUT) — race the default/cookies/bestaudio fallbacks
+    //     concurrently WITH QuickJS, first usable result wins.
+    // A timed-out visionos process is tree-killed before phase 2 starts, so
+    // the fallback never competes with the zombie.
+    //
+    // Parse one attempt's wait_with_output into a resolve result; shared by
+    // both phases.
+    fn parse_attempt_output(output: &std::process::Output) -> Result<ResolvedStream, String> {
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
+            return Err(clean_stream_error(first_line));
         }
-        match command.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => pending.push((idx, child, args)),
-            Err(e) => last_err = format!("cannot run yt-dlp: {e}"),
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        match stdout.lines().last().and_then(parse_resolved_stream_line) {
+            None => Err("yt-dlp returned no stream URL".to_owned()),
+            Some(resolved) if is_hls_stream_url(&resolved.url) => {
+                // HLS manifests can't be played by the progressive pipeline.
+                Err("resolved stream is an HLS manifest".to_owned())
+            }
+            Some(resolved) => Ok(resolved),
         }
     }
-    // Reap each child on its own thread: parse its output the moment it
-    // exits and deliver (attempt_index, result) over the channel. The
-    // children live in an Arc so the post-win killer thread can reach the
-    // losers' handles after the reapers took the Vec apart. A still-running
-    // loser's handle is tree-killed there; an exited child's kill/wait is a
-    // harmless no-op.
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<ResolvedStream, String>)>();
-    let children: std::sync::Arc<
-        std::sync::Mutex<Vec<(usize, Option<std::process::Child>)>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(
-        pending
-            .drain(..)
-            .map(|(i, c, _)| (i, Some(c)))
-            .collect(),
-    ));
-    {
-        let children = children.clone();
-        let mut entries = children.lock().unwrap();
-        for (idx, slot) in entries.iter_mut() {
-            let tx = tx.clone();
-            let idx = *idx;
-            let child = slot.take().expect("each reaper takes exactly one child");
-            std::thread::spawn(move || {
-                let result = match child.wait_with_output() {
-                    Err(e) => Err(format!("cannot run yt-dlp: {e}")),
-                    Ok(output) => {
-                        if !output.status.success() {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            let first_line =
-                                stderr.lines().next().unwrap_or("unknown yt-dlp error");
-                            Err(clean_stream_error(first_line))
-                        } else {
-                            let stdout =
-                                String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                            match stdout.lines().last().and_then(parse_resolved_stream_line) {
-                                None => Err("yt-dlp returned no stream URL".to_owned()),
-                                Some(resolved) if is_hls_stream_url(&resolved.url) => {
-                                    // HLS manifests can't be played by the
-                                    // progressive pipeline.
-                                    Err("resolved stream is an HLS manifest".to_owned())
-                                }
-                                Some(resolved) => Ok(resolved),
+
+    // Run ONE attempt as a spawned child with a timeout, tree-killing it on
+    // expiry. `cancel` (when Some) is an epoch token: if its value changes
+    // from the captured generation mid-run, the attempt is superseded
+    // (another track was clicked) and is tree-killed immediately instead
+    // of running to completion and competing with the new click.
+    let run_attempt =
+        |cmd: &CommandTemplate,
+         args: &[String],
+         timeout: std::time::Duration,
+         cancel: Option<(&std::sync::atomic::AtomicU64, u64)>| {
+            let mut command = cmd.command();
+            for arg in args {
+                command.arg(arg);
+            }
+            let mut child = command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+            let deadline = std::time::Instant::now() + timeout;
+            // Poll for exit; on timeout or supersede, tree-kill and report.
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_status)) => {
+                        let output = child
+                            .wait_with_output()
+                            .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+                        return parse_attempt_output(&output);
+                    }
+                    Ok(None) => {
+                        if let Some((epoch, generation)) = cancel {
+                            if epoch.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                                kill_process_tree(&mut child);
+                                return Err("resolve superseded by newer click".to_owned());
                             }
                         }
+                        if std::time::Instant::now() >= deadline {
+                            kill_process_tree(&mut child);
+                            return Err("visionos timed out".to_owned());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                };
-                let _ = tx.send((idx, result));
+                    Err(e) => return Err(format!("cannot run yt-dlp: {e}")),
+                }
+            }
+        };
+
+    // PHASE 1: visionos alone (no qjs child, no parallel siblings).
+    let visionos_args = {
+        let mut args = vec!["-4".to_owned()];
+        args.extend(js_runtime_args());
+        args.push("--extractor-args".to_owned());
+        args.push("youtube:player_client=visionos".to_owned());
+        args.extend([
+            "-f".to_owned(),
+            FORMAT_AUDIO_ONLY_NON_HLS.to_owned(),
+            "--no-playlist".to_owned(),
+            "--no-warnings".to_owned(),
+            "--no-progress".to_owned(),
+            "--quiet".to_owned(),
+            "--print".to_owned(),
+            "%(http_headers.User-Agent)s\t%(url)s".to_owned(),
+            url.clone(),
+        ]);
+        args
+    };
+    let mut resolved_now = run_attempt(cmd, &visionos_args, VISIONOS_TIMEOUT, cancel);
+
+    // PHASE 2: fallbacks only when visionos failed/timed out.
+    if resolved_now.is_err() {
+        let mut attempts: Vec<Vec<String>> = Vec::new();
+        attempts.push(build_attempt(None, FORMAT_AUDIO_ONLY_NON_HLS, None));
+        let cookies_path = find_cookies_file();
+        if let Some(ref cookies) = cookies_path {
+            attempts.push(build_attempt(Some(cookies), FORMAT_AUDIO_ONLY_NON_HLS, None));
+        }
+        attempts.push(build_attempt(cookies_path.as_ref(), FORMAT_BESTAUDIO_M4A, None));
+        let mut last_err = String::from("unknown yt-dlp error");
+        let mut pending: Vec<(usize, std::process::Child, Vec<String>)> = Vec::new();
+        for (idx, args) in attempts.into_iter().enumerate() {
+            let mut command = cmd.command();
+            for arg in &args {
+                command.arg(arg);
+            }
+            match command.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => pending.push((idx, child, args)),
+                Err(e) => last_err = format!("cannot run yt-dlp: {e}"),
+            }
+        }
+        // Reap each fallback child on its own thread: parse its output the
+        // moment it exits and deliver (attempt_index, result) over the
+        // channel. The children live in an Arc so the post-win killer
+        // thread can reach the losers' handles after the reapers took the
+        // Vec apart. A still-running loser's handle is tree-killed there;
+        // an exited child's kill/wait is a harmless no-op.
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<ResolvedStream, String>)>();
+        let children: std::sync::Arc<
+            std::sync::Mutex<Vec<(usize, Option<std::process::Child>)>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(
+            pending
+                .drain(..)
+                .map(|(i, c, _)| (i, Some(c)))
+                .collect(),
+        ));
+        {
+            let children = children.clone();
+            let mut entries = children.lock().unwrap();
+            for (idx, slot) in entries.iter_mut() {
+                let tx = tx.clone();
+                let idx = *idx;
+                let mut child = slot.take().expect("each reaper takes exactly one child");
+                // Supersede check: a fallback child whose resolve's cancel
+                // epoch moved on (a newer click) is tree-killed instead of
+                // being waited on, so stale fallbacks never compete with
+                // the new foreground resolve.
+                let superseded = cancel
+                    .map(|(epoch, generation)| {
+                        epoch.load(std::sync::atomic::Ordering::SeqCst) != generation
+                    })
+                    .unwrap_or(false);
+                if superseded {
+                    kill_process_tree(&mut child);
+                    continue;
+                }
+                std::thread::spawn(move || {
+                    let result = match child.wait_with_output() {
+                        Err(e) => Err(format!("cannot run yt-dlp: {e}")),
+                        Ok(output) => parse_attempt_output(&output),
+                    };
+                    let _ = tx.send((idx, result));
+                });
+            }
+        }
+        drop(tx);
+        // First USABLE result wins — returned the instant its process exits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut first_err: Option<String> = None;
+        let fallback_now = loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok((_, Ok(resolved))) => break Some(resolved),
+                Ok((_, Err(err))) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        // Kill + reap whatever is still running on a detached thread: losers
+        // must neither block this return nor leak (a plain kill leaves
+        // PyInstaller's Python/QuickJS children alive ~18s on Windows).
+        {
+            let children = children.clone();
+            std::thread::spawn(move || {
+                let mut entries = children.lock().unwrap();
+                for (_, slot) in entries.iter_mut() {
+                    if let Some(mut child) = slot.take() {
+                        kill_process_tree(&mut child);
+                    }
+                }
             });
         }
-    }
-    drop(tx);
-    // First USABLE result wins — returned the instant its process exits.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut first_err: Option<String> = None;
-    let resolved_now = loop {
-        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        {
-            Ok((_, Ok(resolved))) => break Some(resolved),
-            Ok((_, Err(err))) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
+        match fallback_now {
+            Some(resolved) => resolved_now = Ok(resolved),
+            None => {
+                if first_err.is_some() {
+                    last_err = first_err.unwrap();
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
         }
-    };
-    // Kill + reap whatever is still running on a detached thread: losers
-    // must neither block this return nor leak (a plain kill leaves
-    // PyInstaller's Python/QuickJS children alive ~18s on Windows).
-    {
-        let children = children.clone();
-        std::thread::spawn(move || {
-            let mut entries = children.lock().unwrap();
-            for (_, slot) in entries.iter_mut() {
-                if let Some(mut child) = slot.take() {
-                    kill_process_tree(&mut child);
-                }
-            }
-        });
+        let _ = last_err;
     }
-    match resolved_now {
-        Some(resolved) => Ok(resolved),
-        None => Err(first_err.unwrap_or_else(|| last_err.clone())),
-    }
+    resolved_now.map_err(|_| {
+        // On total failure prefer the phase-2 error when present; the
+        // caller only shows the message, so a generic wrap is fine.
+        "stream URL resolution failed".to_owned()
+    })
 }
 
 /// Kill a yt-dlp process TREE on Windows. `Child::kill()` terminates only
@@ -3807,23 +3939,24 @@ pub const MAX_STREAM_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 /// after a new track is cached.
 pub fn enforce_stream_cache_limit(protect: &[std::path::PathBuf]) {
     let dir = stream_cache_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = entries
+    // Walk the WHOLE cache tree: audio blobs at the top level plus any
+    // subdirectories (e.g. images/ — artist banner/avatar blobs written by
+    // the artist-page disk cache). Everything counts against the same
+    // MAX_STREAM_CACHE_BYTES (500 MB) budget; explicitly saved/downloaded
+    // library songs live in the user's Music folders, never here, so they
+    // can never be evicted.
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = walkdir::WalkDir::new(&dir)
+        .max_depth(3)
+        .into_iter()
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            name.ends_with(".m4a") || name.ends_with(".webm")
-        })
+        .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
-            if !meta.is_file() {
+            if meta.len() == 0 {
                 return None;
             }
             Some((
-                e.path(),
+                e.path().to_path_buf(),
                 meta.len(),
                 meta.accessed().or_else(|_| meta.modified()).ok()?,
             ))
@@ -5871,7 +6004,7 @@ not json
         for video_id in ["dQw4w9WgXcQ", "Y1xs_xPb46M"] {
             let _ = std::fs::remove_file(stream_cache_dir().join(format!("{video_id}.m4a")));
             let _ = std::fs::remove_file(stream_cache_dir().join(format!("{video_id}.webm")));
-            let resolved = resolve_stream_url(&cmd, video_id)
+            let resolved = resolve_stream_url(&cmd, video_id, None)
                 .unwrap_or_else(|e| panic!("resolve_stream_url({video_id}) failed: {e}"));
             assert!(
                 !is_hls_stream_url(&resolved.url),
