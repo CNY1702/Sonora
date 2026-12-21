@@ -4750,6 +4750,14 @@ fn innertube_artist_browse(
             }
         }
         if let Some((_, url)) = best_banner {
+            // Keep the RAW API banner URL: it carries YouTube's own banner
+            // crop params (fcrop64 / pre-framed variants) that already
+            // frame the artist's heads near the top with full chins
+            // visible. Forcing the flat =w1600-h660-l90-rj resample here
+            // throws that framing away and re-introduces the source
+            // image's empty headroom (top-anchored UV then cuts the chins
+            // instead). Disk cache keys on the URL, so the raw variant is
+            // cached under <stream-cache>/images/ as before.
             data.banner_url = Some(url);
         }
         // Subscriber count.
@@ -5082,6 +5090,9 @@ fn innertube_artist_browse(
 fn hero_banner_url(url: &str) -> Option<String> {
     if url.contains("googleusercontent.com") {
         let base = url.split('=').next().unwrap_or(url);
+        // Full 1600x660 hero resample: no CDN smart-crop (-p), so the
+        // banner's own headroom stays intact and the top-anchor UV crop
+        // never slices the artist's head.
         Some(format!("{base}=w1600-h660-l90-rj"))
     } else {
         Some(url.to_owned())
@@ -5216,6 +5227,7 @@ pub fn innertube_album_tracks(
                 .unwrap_or("")
                 .to_owned();
         }
+        let _ = &album_title;
     }
     let mut out: Vec<OnlineTrack> = Vec::new();
     // Album tracklists live in one of TWO container shapes depending on the
@@ -5290,26 +5302,48 @@ pub fn innertube_album_tracks(
     }
 
     // ===== ATV studio-audio resolution =====
-    // The album /browse shelf rows carry OMV (Official Music Video) ids
-    // with video thumbnails (e.g. Ed Sheeran's "Old Phone" →
-    // rj5dxoMY-dE, an hqdefault letterboxed frame) while the Songs-filter
-    // search carries the ATV (studio audio) ids with clean square covers
-    // (GZ-raN0P9zY). One Songs-filter search for "<artist> <album title>"
-    // resolves every OMV row to its ATV twin: matched by normalized
-    // title, with the closest duration as tiebreak. Unmatched rows keep
-    // their OMV row (with the album cover) so nothing is lost.
-    if !out.is_empty() {
-        // Songs-filter query: "<artist> <album title>" returns the full ATV
-        // tracklist. album_title/album_artist include the microformat
-        // fallbacks above.
-        if album_title.is_empty() {
-            return Ok(out);
-        }
-        let artist_for_query = if !album_artist.is_empty() {
-            album_artist.clone()
-        } else {
-            fallback_artist.to_owned()
-        };
+    // MOVED to `resolve_album_atv_twins` (called in the background by the
+    // app AFTER the browse rows render — the album click shows the
+    // tracklist immediately; the ATV swaps then update each row's video_id
+    // in place). `innertube_album_tracks` returns browse rows only.
+    Ok(out)
+}
+
+/// Resolve every album row's OMV (Official Music Video) id to its ATV
+/// (studio audio) twin via YouTube Music Songs-filter searches, updating
+/// the tracks IN PLACE. Same exact matcher as before (exact + bilingual
+/// left-half title match, artist-verified channel gate, closest-duration
+/// tiebreak, per-row fallback search, ATV-authoritative duration) — only
+/// the scheduling changed: the app calls this on a background thread so
+/// the tracklist renders without waiting for 2..N sequential search
+/// round-trips.
+/// Safety rule: the app must resolve a row's ATV twin right before
+/// playback if the user clicks before this finishes (see
+/// `resolve_one_track_atv`).
+pub fn resolve_album_atv_twins(
+    tracks: &mut [OnlineTrack],
+    album_title: &str,
+    album_artist: &str,
+    fallback_artist: &str,
+    fallback_cover: Option<String>,
+) {
+    let album_cover = fallback_cover;
+    if tracks.is_empty() {
+        return;
+    }
+    // A title-less album skips the pass only when it is a real album-size
+    // list (the per-row fallback below would fire N searches). A 1-row
+    // slice (the resolve_one_track_atv click-safety path) always runs —
+    // its per-row query is the row's own "<artist> <title>" search.
+    if album_title.is_empty() && tracks.len() > 2 {
+        return;
+    }
+    let out = &mut *tracks;
+    let artist_for_query = if !album_artist.is_empty() {
+        album_artist.to_owned()
+    } else {
+        fallback_artist.to_owned()
+    };
         // Query 1: "<artist> <album title>" (the album's own name).
         // Query 2 (supplementary): "<artist> <first token of the title>" —
         // albums with edition suffixes ("x (Deluxe Edition)") return
@@ -5462,11 +5496,12 @@ pub fn innertube_album_tracks(
                 .filter(|(t, _, _, _, _)| *t == norm_full || *t == norm_left)
                 .collect();
             if candidates.is_empty() {
-                // Unmatched row: album cover only — never an hqdefault
-                // video frame. If no cover was resolved at all, keep
-                // None (the row falls back to a monogram rather than a
-                // music-video frame).
-                row.thumbnail_url = album_cover.clone();
+                // Unmatched row: keep the browse-provided album cover when
+                // the row already has one; only fill from the album cover
+                // fallback otherwise (never an hqdefault video frame).
+                if row.thumbnail_url.is_none() {
+                    row.thumbnail_url = album_cover.clone();
+                }
                 continue;
             }
             // Closest duration wins when multiple ATV entries share the
@@ -5509,8 +5544,46 @@ pub fn innertube_album_tracks(
                 }
             }
         }
+}
+
+/// Resolve ONE track's ATV twin right before playback (the app's safety
+/// rule when the user clicks before the background album-wide ATV pass
+/// finishes): one Songs-filter search for "<artist> <row title>", pick the
+/// artist-verified ATV candidate closest to the row's duration. Returns
+/// Some((video_id, duration)) when an ATV twin was found; the OMV id must
+/// then never be played. Cheap (one HTTPS POST, no yt-dlp).
+/// Resolve ONE track's ATV twin right before playback (the app's click-
+/// safety rule): runs the EXACT full album ATV matcher (dual album query
+/// skipped, bilingual left-half match, MUSIC_VIDEO_TYPE_ATV gate, artist
+/// channel verification, closest duration, ATV-authoritative duration)
+/// on a one-row slice — one or two HTTPS POSTs, no yt-dlp. Returns
+/// Some((video_id, duration)) when an ATV twin was found; the OMV id must
+/// then never be played.
+pub fn resolve_one_track_atv(
+    row_title: &str,
+    row_duration: u32,
+    artist: &str,
+) -> Option<(String, u32)> {
+    let mut row = OnlineTrack {
+        id: String::new(),
+        title: row_title.to_owned(),
+        channel: artist.to_owned(),
+        raw_channel: artist.to_owned(),
+        duration_secs: row_duration,
+        thumbnail_url: None,
+    };
+    resolve_album_atv_twins(
+        std::slice::from_mut(&mut row),
+        "",
+        artist,
+        artist,
+        None,
+    );
+    // Unresolved (id still the empty placeholder): no ATV twin found.
+    if row.id.is_empty() {
+        return None;
     }
-    Ok(out)
+    Some((row.id, row.duration_secs))
 }
 
 pub fn fetch_artist_profile(cmd: &CommandTemplate, artist_name: &str) -> ArtistProfileData {
@@ -5898,6 +5971,14 @@ pub struct CachedArtistProfile {
     /// reopening any album's detail view is instant (no network at all).
     #[serde(default)]
     pub album_tracks: std::collections::HashMap<String, Vec<OnlineTrack>>,
+    /// Per-album ATV resolution flag: true only when the tracklist's rows
+    /// have been through the ATV studio-audio swap (OMV -> ATV). A cached
+    /// tracklist without this flag holds RAW browse rows (possibly OMV
+    /// ids) and must be re-resolved before any playback/commit; opening
+    /// the album still renders the raw rows immediately for browsing.
+    #[serde(default)]
+    pub atv_resolved:
+        std::collections::HashMap<String, bool>,
 }
 
 /// Cache lifetime: 7 days. Artist discographies move slowly; a week-old
@@ -5912,7 +5993,11 @@ pub const ARTIST_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// queries missed ("Photograph" on "x (Deluxe Edition)" played the 4:34
 /// MV instead of the 4:19 studio audio) — re-fetch with the per-row
 /// fallback resolver.
-pub const ARTIST_CACHE_VERSION: u32 = 14;
+/// v15: the background-ATV speed pass made some cache writers store raw
+/// browse rows (hover prefetch) — entries now carry per-album
+/// `atv_resolved` flags; anything without the flag is treated as
+/// unresolved and re-resolved on open.
+pub const ARTIST_CACHE_VERSION: u32 = 15;
 
 /// Cache file path: same data-dir convention as persist.rs
 /// (%APPDATA%\Sonorartist_cache.json or the portable fallback).

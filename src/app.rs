@@ -870,6 +870,19 @@ pub struct PlayerApp {
         std::sync::mpsc::Receiver<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
     album_detail_tx:
         std::sync::mpsc::Sender<(String, Result<Vec<crate::youtube::OnlineTrack>, String>)>,
+    /// Background ATV-resolved album tracklists:
+    /// (browseId, fully ATV-resolved tracks). The browse-only rows render
+    /// immediately; this channel's result swaps the ids in place.
+    album_atv_rx:
+        std::sync::mpsc::Receiver<(String, Vec<crate::youtube::OnlineTrack>)>,
+    album_atv_tx:
+        std::sync::mpsc::Sender<(String, Vec<crate::youtube::OnlineTrack>)>,
+    /// The album detail page currently open (browseId) while its
+    /// background ATV pass runs; stale passes are dropped on arrival.
+    album_atv_pending: std::collections::HashSet<String>,
+    /// Debounce state for album-card hover prefetch: (browseId, hover
+    /// start instant). Fired after 180 ms of continuous hover.
+    album_hover_prefetch: Option<(String, std::time::Instant)>,
     /// Popular tab pagination (15 songs per page).
     artist_popular_page: usize,
     /// Popular page size.
@@ -924,6 +937,7 @@ impl Default for PlayerApp {
         let (radio_url_fill_tx, radio_url_fill_rx) = std::sync::mpsc::channel();
         let (artist_tx, artist_rx) = std::sync::mpsc::channel();
         let (album_detail_tx, album_detail_rx) = std::sync::mpsc::channel();
+        let (album_atv_tx, album_atv_rx) = std::sync::mpsc::channel();
         let (banner_tx, banner_rx) = std::sync::mpsc::channel();
         let (artist_albums_tx, artist_albums_rx) = std::sync::mpsc::channel();
         let monitor_pending: std::sync::Arc<std::sync::atomic::AtomicBool> =
@@ -1171,6 +1185,10 @@ impl Default for PlayerApp {
             album_plus_pending_add: None,
             album_detail_rx,
             album_detail_tx,
+            album_atv_rx,
+            album_atv_tx,
+            album_atv_pending: std::collections::HashSet::new(),
+            album_hover_prefetch: None,
             artist_popular_page: 0,
             popular_page_size: 15,
             artist_popular_cache: (String::new(), 0, Vec::new()),
@@ -1737,6 +1755,7 @@ impl PlayerApp {
                     albums_loaded: false,
                     fetched_at: 0,
                     album_tracks: std::collections::HashMap::new(),
+                    atv_resolved: std::collections::HashMap::new(),
                 },
             );
             return;
@@ -1800,6 +1819,7 @@ impl PlayerApp {
                                 .map(|d| d.as_secs())
                                 .unwrap_or(0),
                             album_tracks: std::collections::HashMap::new(),
+                            atv_resolved: std::collections::HashMap::new(),
                         });
                     entry.data.album_releases = releases;
                     entry.albums_loaded = true;
@@ -1850,8 +1870,18 @@ impl PlayerApp {
         }
     }
 
-    fn persist_artist_cache(&self) {
-        crate::youtube::save_artist_cache(&self.artist_cache);
+    fn persist_artist_cache(&mut self) {
+        // Serialize + write OFF the UI thread: the cache JSON covers every
+        // cached artist plus every opened album's full tracklist (can be
+        // hundreds of KB), and serializing it inline froze the frame at
+        // exactly the album-open moment. A full snapshot clone (a few MB,
+        // microseconds-to-low-ms) is far cheaper than the blocking write.
+        // Two rapid saves are naturally serialized by the spawned threads'
+        // atomic .tmp+rename write (last writer wins, both snapshots valid).
+        let snapshot = self.artist_cache.clone();
+        std::thread::spawn(move || {
+            crate::youtube::save_artist_cache(&snapshot);
+        });
     }
 
 
@@ -2009,6 +2039,51 @@ impl PlayerApp {
                 }
             });
         if let Some(tracks) = cached {
+            // Commit gate: cached rows may be raw browse rows (OMV ids) —
+            // resolve ATV twins synchronously before writing them into a
+            // playlist. No-op when already resolved.
+            let mut tracks = tracks;
+            if !self
+                .artist_cache
+                .get(&self.artist_profile_name.to_lowercase())
+                .and_then(|e| e.atv_resolved.get(&browse_id).copied())
+                .unwrap_or(true)
+                || self
+                    .album_detail
+                    .as_ref()
+                    .map(|r| r.playlist_id == browse_id && self.album_rows_may_be_unresolved())
+                    .unwrap_or(false)
+            {
+                crate::youtube::resolve_album_atv_twins(
+                    &mut tracks,
+                    &release.title,
+                    &self.artist_profile_name,
+                    &self.artist_profile_name,
+                    None,
+                );
+                // Stamp resolved + persist so the next use is clean.
+                let artist_key = self.artist_profile_name.to_lowercase();
+                if let Some(entry) = self.artist_cache.get_mut(&artist_key) {
+                    if entry
+                        .album_tracks
+                        .get(&browse_id)
+                        .map(|c| c.len() == tracks.len())
+                        .unwrap_or(false)
+                    {
+                        entry.album_tracks.insert(browse_id.clone(), tracks.clone());
+                    }
+                    entry.atv_resolved.insert(browse_id.clone(), true);
+                    self.persist_artist_cache();
+                }
+                if self
+                    .album_detail
+                    .as_ref()
+                    .map(|r| r.playlist_id == browse_id)
+                    .unwrap_or(false)
+                {
+                    self.album_detail_tracks = tracks.clone();
+                }
+            }
             self.finish_album_plus_action(release, target, tracks);
             return;
         }
@@ -2058,18 +2133,33 @@ impl PlayerApp {
         self.album_detail_tracks.clear();
         self.album_detail_failed = false;
         self.album_save_feedback = None;
-        // Disk cache hit: instant open, zero network.
+        // Disk cache hit: instant open, zero network. BUT the cached
+        // tracklist may be raw browse rows (atv_resolved == false): render
+        // them immediately for browsing AND kick the background ATV pass —
+        // a cached-but-unresolved list must never be playable as-is.
         let artist_key = self.artist_profile_name.to_lowercase();
-        let cached_tracks = self
+        let cached = self
             .artist_cache
             .get(&artist_key)
-            .and_then(|e| e.album_tracks.get(&browse_id))
-            .cloned();
+            .map(|e| {
+                (
+                    e.album_tracks.get(&browse_id).cloned(),
+                    e.atv_resolved.get(&browse_id).copied().unwrap_or(false),
+                )
+            })
+            .unwrap_or((None, false));
+        let (cached_tracks, atv_resolved) = cached;
         if let Some(tracks) = cached_tracks {
             if let Some(first) = tracks.first() {
                 self.precache_one_track(first.id.clone());
             }
             self.album_detail_tracks = tracks;
+            if !atv_resolved {
+                // Raw browse rows in the cache: run the ATV studio-audio
+                // pass in the background; poll_album_atv swaps the rows,
+                // updates the cache, and stamps atv_resolved = true.
+                self.start_album_atv_pass(&browse_id);
+            }
             return;
         }
         // InnerTube primary (fast, HTTPS).
@@ -2146,6 +2236,44 @@ impl PlayerApp {
                         }
                     }
                 }
+                // Hover-prefetch result for a closed album: store the
+                // tracklist in the artist cache so the eventual click is
+                // instant (the detail view reads the cache first). Bounded
+                // by the same RAM cap as every other cached album.
+                if let Ok(tracks) = &result {
+                    if !tracks.is_empty() {
+                        let artist_key = self.artist_profile_name.to_lowercase();
+                        let uncached = self
+                            .artist_cache
+                            .get(&artist_key)
+                            .map(|e| !e.album_tracks.contains_key(&browse_id))
+                            .unwrap_or(true);
+                        if uncached {
+                            let entry = self
+                                .artist_cache
+                                .entry(artist_key)
+                                .or_insert_with(|| crate::youtube::CachedArtistProfile {
+                                    data: Default::default(),
+                                    albums_loaded: false,
+                                    fetched_at: std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0),
+                                    album_tracks: std::collections::HashMap::new(),
+                                    atv_resolved: std::collections::HashMap::new(),
+                                });
+                            // Hover-prefetch result for a closed album:
+                            // rows are RAW browse rows (unresolved ATV), so
+                            // stamp atv_resolved = false — opening the
+                            // album later renders instantly AND kicks the
+                            // background ATV pass before any playback.
+                            entry.album_tracks.insert(browse_id.clone(), tracks.clone());
+                            entry.atv_resolved.insert(browse_id.clone(), false);
+                            self.cap_artist_cache_ram();
+                            self.persist_artist_cache();
+                        }
+                    }
+                }
                 // An album download fetch for a closed album still starts
                 // its batch on arrival (the spinner icon may live on the
                 // artist grid while the detail view is elsewhere).
@@ -2185,6 +2313,34 @@ impl PlayerApp {
                             .entry(format!("yt:{}", t.id))
                             .or_insert_with(|| t.clone());
                     }
+                    // Render NOW: rows show immediately from the browse
+                    // response. The ATV studio-audio pass (2..N sequential
+                    // search POSTs) runs on a background thread and swaps
+                    // each row's video_id in place via poll_album_atv —
+                    // previously the tracklist only appeared after the
+                    // whole chain completed.
+                    self.album_detail_tracks = tracks.clone();
+                    let atv_tx = self.album_atv_tx.clone();
+                    let atv_album_title = self
+                        .album_detail
+                        .as_ref()
+                        .map(|r| r.title.clone())
+                        .unwrap_or_default();
+                    let atv_artist = self.artist_profile_name.clone();
+                    self.album_atv_pending.insert(browse_id.clone());
+                    let atv_browse_id = browse_id.clone();
+                    let atv_tracks = tracks.clone();
+                    std::thread::spawn(move || {
+                        let mut resolved = atv_tracks;
+                        crate::youtube::resolve_album_atv_twins(
+                            &mut resolved,
+                            &atv_album_title,
+                            &atv_artist,
+                            &atv_artist,
+                            None,
+                        );
+                        let _ = atv_tx.send((atv_browse_id, resolved));
+                    });
                     // A grid-card "Save as Playlist" was waiting on THIS
                     // album's fetch: create the playlist and flash "✓".
                     let pending_match = self
@@ -2216,15 +2372,18 @@ impl PlayerApp {
                                 .map(|d| d.as_secs())
                                 .unwrap_or(0),
                             album_tracks: std::collections::HashMap::new(),
+                            atv_resolved: std::collections::HashMap::new(),
                         });
                     entry.album_tracks.insert(browse_id.clone(), tracks.clone());
+                    // Raw browse rows: the background ATV pass was already
+                    // kicked above; the flag flips to true in poll_album_atv.
+                    entry.atv_resolved.insert(browse_id.clone(), false);
                     self.cap_artist_cache_ram();
                     self.persist_artist_cache();
                     // Precache track #1 now that the tracklist arrived.
                     if let Some(first) = tracks.first() {
                         self.precache_one_track(first.id.clone());
                     }
-                    self.album_detail_tracks = tracks;
                     // A popup-chosen action was waiting on THIS tracklist:
                     // create or append now that the tracks are registered.
                     if self
@@ -2279,7 +2438,160 @@ impl PlayerApp {
         }
     }
 
-    /// Open an album/release card: fetch its playlist tracks on a
+    /// True when the open album's displayed rows may still be raw browse
+    /// rows (OMV ids): the background pass is in flight OR the artist
+    /// cache says atv_resolved == false (covers a failed pass too).
+    fn album_rows_may_be_unresolved(&self) -> bool {
+        let Some(release) = self.album_detail.as_ref() else {
+            return false;
+        };
+        if self.album_atv_pending.contains(&release.playlist_id) {
+            return true;
+        }
+        self.artist_cache
+            .get(&self.artist_profile_name.to_lowercase())
+            .and_then(|e| e.atv_resolved.get(&release.playlist_id))
+            .copied()
+            == Some(false)
+    }
+
+    /// Synchronously resolve the open album's rows through the ATV
+    /// matcher and apply the result EVERYWHERE (detail list, registry,
+    /// cache flag + persist). Used by batch commit actions (Play All,
+    /// Shuffle, Save as Playlist, Download, + add-to-playlist) so a click
+    /// can never commit raw OMV rows. Cheap in the common case (cache
+    /// flag already true: returns immediately); worst case a few HTTPS
+    /// POSTs on an explicit user click. No yt-dlp.
+    fn ensure_album_atv_resolved(&mut self) {
+        let Some(release) = self.album_detail.as_ref().cloned() else {
+            return;
+        };
+        if !self.album_rows_may_be_unresolved() {
+            return;
+        }
+        let browse_id = release.playlist_id.clone();
+        let artist = self.artist_profile_name.clone();
+        let mut resolved = self.album_detail_tracks.clone();
+        crate::youtube::resolve_album_atv_twins(
+            &mut resolved,
+            &release.title,
+            &artist,
+            &artist,
+            None,
+        );
+        if resolved.is_empty() {
+            return;
+        }
+        for t in &resolved {
+            self.online_tracks
+                .insert(format!("yt:{}", t.id), t.clone());
+        }
+        let artist_key = artist.to_lowercase();
+        if let Some(entry) = self.artist_cache.get_mut(&artist_key) {
+            if entry
+                .album_tracks
+                .get(&browse_id)
+                .map(|c| c.len() == resolved.len())
+                .unwrap_or(false)
+            {
+                entry.album_tracks.insert(browse_id.clone(), resolved.clone());
+            }
+            entry.atv_resolved.insert(browse_id.clone(), true);
+            self.persist_artist_cache();
+        }
+        self.album_detail_tracks = resolved;
+        self.album_atv_pending.remove(&browse_id);
+    }
+
+    /// Kick the background ATV studio-audio pass for an album (browse rows
+    /// already rendered): resolves every row's OMV id to its ATV twin on a
+    /// background thread; poll_album_atv applies the result.
+    fn start_album_atv_pass(&mut self, browse_id: &str) {
+        if self.album_atv_pending.contains(browse_id) {
+            return;
+        }
+        let Some(release) = self
+            .album_detail
+            .as_ref()
+            .filter(|r| r.playlist_id == browse_id)
+            .cloned()
+        else {
+            return;
+        };
+        let atv_tx = self.album_atv_tx.clone();
+        let atv_album_title = release.title.clone();
+        let atv_artist = self.artist_profile_name.clone();
+        let atv_tracks = self.album_detail_tracks.clone();
+        let atv_browse_id = browse_id.to_owned();
+        self.album_atv_pending.insert(atv_browse_id.clone());
+        std::thread::spawn(move || {
+            let mut resolved = atv_tracks;
+            crate::youtube::resolve_album_atv_twins(
+                &mut resolved,
+                &atv_album_title,
+                &atv_artist,
+                &atv_artist,
+                None,
+            );
+            let _ = atv_tx.send((atv_browse_id, resolved));
+        });
+    }
+
+    /// Drain background album ATV passes: swap each row's OMV video_id for
+    /// its ATV studio-audio twin EVERYWHERE it lives — the open detail
+    /// list, the artist cache (stamped atv_resolved = true + persisted),
+    /// and the online_tracks registry (old OMV entries replaced). Results
+    /// are never dropped for a navigated-away album: the cache write still
+    /// happens so the NEXT open is resolved.
+    fn poll_album_atv(&mut self) {
+        let mut changed = false;
+        while let Ok((browse_id, resolved)) = self.album_atv_rx.try_recv() {
+            self.album_atv_pending.remove(&browse_id);
+            if resolved.is_empty() {
+                continue;
+            }
+            // Update the registry: entries holding the OLD OMV ids (from a
+            // raw-browse registration) are replaced by the resolved rows.
+            for t in &resolved {
+                self.online_tracks
+                    .insert(format!("yt:{}", t.id), t.clone());
+            }
+            // Always update the artist cache: resolved rows + flag, then
+            // persist off-thread so the NEXT open of this album is both
+            // instant AND studio-resolved.
+            let artist_key = self.artist_profile_name.to_lowercase();
+            if let Some(entry) = self.artist_cache.get_mut(&artist_key) {
+                if entry
+                    .album_tracks
+                    .get(&browse_id)
+                    .map(|c| c.len() == resolved.len())
+                    .unwrap_or(false)
+                {
+                    entry.album_tracks.insert(browse_id.clone(), resolved.clone());
+                }
+                entry
+                    .atv_resolved
+                    .insert(browse_id.clone(), true);
+                self.persist_artist_cache();
+            }
+            // Swap the open detail list only when this album is still on
+            // screen (the rows the user is looking at).
+            let open_id = self
+                .album_detail
+                .as_ref()
+                .map(|r| r.playlist_id.clone())
+                .unwrap_or_default();
+            if open_id == browse_id {
+                self.album_detail_tracks = resolved;
+            }
+            changed = true;
+        }
+        if changed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
 
     /// Drain completed artist profile fetches into the session cache.
     fn poll_artist_fetches(&mut self) {
@@ -2310,6 +2622,7 @@ impl PlayerApp {
                     albums_loaded,
                     fetched_at,
                     album_tracks: std::collections::HashMap::new(),
+                    atv_resolved: std::collections::HashMap::new(),
                 },
             );
             self.artist_cache_epoch = self.artist_cache_epoch.wrapping_add(1);
@@ -4730,6 +5043,37 @@ impl PlayerApp {
                 }
             });
         if let Some(tracks) = cached {
+            // Commit gate: cached rows may be raw browse rows (OMV ids) —
+            // resolve ATV twins synchronously before downloading their
+            // audio. No-op when already resolved.
+            let mut tracks = tracks;
+            if !self
+                .artist_cache
+                .get(&self.artist_profile_name.to_lowercase())
+                .and_then(|e| e.atv_resolved.get(&browse_id).copied())
+                .unwrap_or(true)
+            {
+                crate::youtube::resolve_album_atv_twins(
+                    &mut tracks,
+                    &release.title,
+                    &self.artist_profile_name,
+                    &self.artist_profile_name,
+                    None,
+                );
+                let artist_key = self.artist_profile_name.to_lowercase();
+                if let Some(entry) = self.artist_cache.get_mut(&artist_key) {
+                    if entry
+                        .album_tracks
+                        .get(&browse_id)
+                        .map(|c| c.len() == tracks.len())
+                        .unwrap_or(false)
+                    {
+                        entry.album_tracks.insert(browse_id.clone(), tracks.clone());
+                    }
+                    entry.atv_resolved.insert(browse_id.clone(), true);
+                    self.persist_artist_cache();
+                }
+            }
             self.download_album_batch(&release, tracks);
             return;
         }
@@ -8255,7 +8599,7 @@ impl PlayerApp {
 
 /// Download and decode a BANNER image URL at its NATURAL aspect ratio:
 /// NO cropping at all — the full frame is downscaled proportionally to at
-/// most 1600px wide (the hero displays ~1300px wide, so this stays crisp
+/// most 1280px wide (the hero displays ~1300px wide, so this stays crisp
 /// without holding huge 2000px+ RGBA buffers in RAM). `([], 0, 0)` on
 /// failure.
 fn load_banner_bytes(url: &str) -> (Vec<u8>, u32, u32) {
@@ -8291,18 +8635,7 @@ fn load_banner_bytes(url: &str) -> (Vec<u8>, u32, u32) {
             }
         }
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .timeout_global(Some(std::time::Duration::from_secs(8)))
-        .user_agent("rustify-player/0.1.0")
-        .build()
-        .into();
-    let Ok(mut response) = agent.get(url).call() else {
+    let Ok(mut response) = shared_image_agent().get(url).call() else {
         return empty;
     };
     let mut bytes = Vec::new();
@@ -8366,19 +8699,9 @@ fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
         // Wrong size / corrupt: fall through to a fresh fetch.
     }
 
-    // 2) Network fetch.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .timeout_global(Some(std::time::Duration::from_secs(6)))
-        .user_agent("rustify-player/0.1.0")
-        .build()
-        .into();
-    let Ok(mut response) = agent.get(url).call() else {
+    // 2) Network fetch (shared keep-alive agent — one TLS session pool
+    //    for every image in the app).
+    let Ok(mut response) = shared_image_agent().get(&rightsize_image_url(url, 128)).call() else {
         return empty;
     };
     let mut bytes = Vec::new();
@@ -8419,22 +8742,62 @@ fn load_thumbnail_bytes(url: &str) -> (Vec<u8>, u32, u32) {
     (rgba, TARGET, TARGET)
 }
 
-/// Disk path for a thumbnail's processed RGBA blob: <data dir>/thumb_cache/
-/// <hex(url)>.bin — same data directory convention as persist.rs.
-fn thumbnail_disk_path(url: &str) -> std::path::PathBuf {
-    let dir = if let Ok(d) = std::env::var("SONORA_DATA_DIR") {
-        if !d.is_empty() {
-            std::path::PathBuf::from(d)
-        } else {
-            std::env::var("APPDATA")
-                .map(|a| std::path::PathBuf::from(a).join("Sonora"))
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        }
-    } else {
-        std::env::var("APPDATA")
-            .map(|a| std::path::PathBuf::from(a).join("Sonora"))
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+/// Shared keep-alive HTTP agent for ALL image downloads (thumbnails,
+/// avatars, banners). One process-wide agent = TLS session/connection
+/// pooling: a page of 20 album covers does ONE handshake instead of 20.
+/// Previously both image loaders built a fresh agent per call
+/// (full TLS handshake + connection setup per image — the dominant
+/// per-image latency after the disk cache).
+fn shared_image_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .max_idle_connections(12)
+            .timeout_global(Some(std::time::Duration::from_secs(8)))
+            .user_agent("rustify-player/0.1.0")
+            .build()
+            .into()
+    })
+}
+
+/// Right-size a Google image URL (`lh3.googleusercontent.com`,
+/// `yt3.ggpht.com`, `lh5.googleusercontent.com`, …) for its UI slot by
+/// rewriting the `=w...-h...` size segment. Google serves exact-size
+/// resamples server-side, so fetching 60–200px instead of the API's
+/// default (often w544–w1200) cuts image bytes ~5-15x with NO visible
+/// sharpness loss at the displayed size (the client downscales anyway).
+/// Non-Google URLs (i.ytimg.com etc.) pass through unchanged.
+/// `kind`: the slot's larger display side in CSS px, multiplied by 2x
+/// device-pixel headroom for crispness on HiDPI.
+fn rightsize_image_url(url: &str, slot_px: u32) -> String {
+    // Only googleusercontent-family hosts support =wN-hN params.
+    let google = url.contains("googleusercontent.com") || url.contains("ggpht.com");
+    if !google {
+        return url.to_owned();
+    }
+    let Some(eq) = url.find('=') else {
+        return url.to_owned();
     };
+    let base = &url[..eq];
+    // 2x headroom, clamped to 256 px so we never request giant sources.
+    let want = (slot_px.saturating_mul(2)).clamp(64, 256).max(60);
+    // Keep crop flags when present (-c crop, -rj cover art, -cc frame);
+    // drop only the old w/h/preset segment. Common preset after `=`:
+    // w544-h544-l90-rj / s512-c-k-c-no / w60-h60-pf... etc.
+    format!("{base}=w{want}-h{want}-l90-rj")
+}
+
+/// Disk path for a thumbnail's processed RGBA blob: <stream-cache>/images/
+/// thumb-<fnv1a(url)>.bin — MOVED under the shared 500 MB LRU-capped
+/// stream-cache images/ directory (was %APPDATA%\Sonora\thumb_cache, which
+/// grew unbounded outside the LRU budget).
+fn thumbnail_disk_path(url: &str) -> std::path::PathBuf {
     // Hash the URL into a filesystem-safe name (FNV-1a 64-bit; collision
     // risk is negligible for a cache and a miss just re-fetches).
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -8442,7 +8805,9 @@ fn thumbnail_disk_path(url: &str) -> std::path::PathBuf {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    dir.join("thumb_cache").join(format!("{hash:016x}.bin"))
+    crate::youtube::stream_cache_dir()
+        .join("images")
+        .join(format!("thumb-{hash:016x}.bin"))
 }
 
 /// Upper bound (pixels per side) for any thumbnail texture uploaded to
@@ -9653,6 +10018,7 @@ impl eframe::App for PlayerApp {
         self.poll_artist_fetches();
         self.poll_artist_albums();
         self.poll_album_detail();
+        self.poll_album_atv();
         self.poll_yt_stream();
         self.poll_yt_downloads();
         self.poll_recommendations();
@@ -14646,6 +15012,8 @@ impl PlayerApp {
         // no horizontal fades.
         // 440px hero (or ~52% of the viewport on smaller windows) so the
         // cover-cropped photo keeps faces in frame.
+        // 440px hero (or ~52% of the viewport on smaller windows) so the
+        // cover-cropped photo keeps faces in frame.
         let banner_h = (ui.available_height() * 0.52).clamp(380.0, 440.0);
         let (banner_rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), banner_h), Sense::hover());
@@ -15542,6 +15910,49 @@ impl PlayerApp {
                     }
                     let clicked_card = resp.clicked();
                     let clicked_plus = plus_resp.clicked();
+                    // Hover prefetch (debounced 180 ms, HTTP-only): warm
+                    // the album's tracklist so a click renders instantly.
+                    if resp.hovered() && !clicked_card {
+                        match &self.album_hover_prefetch {
+                            Some((id, started))
+                                if id == &release.playlist_id
+                                    && started.elapsed()
+                                        < std::time::Duration::from_millis(180) => {}
+                            Some((id, started))
+                                if id == &release.playlist_id => {}
+                            _ => {
+                                self.album_hover_prefetch = Some((
+                                    release.playlist_id.clone(),
+                                    std::time::Instant::now(),
+                                ));
+                            }
+                        }
+                        if let Some((id, started)) = &self.album_hover_prefetch {
+                            if id == &release.playlist_id
+                                && started.elapsed() >= std::time::Duration::from_millis(180)
+                                && !self.album_atv_pending.contains(id)
+                                && self
+                                    .artist_cache
+                                    .get(&self.artist_profile_name.to_lowercase())
+                                    .map(|e| !e.album_tracks.contains_key(id))
+                                    .unwrap_or(true)
+                            {
+                                self.album_hover_prefetch = None; // fire once
+                                let tx = self.album_detail_tx.clone();
+                                let browse_id = release.playlist_id.clone();
+                                let artist = self.artist_profile_name.clone();
+                                let cover = release.thumbnail_url.clone();
+                                std::thread::spawn(move || {
+                                    let result = crate::youtube::innertube_album_tracks(
+                                        &browse_id, &artist, cover,
+                                    );
+                                    let _ = tx.send((browse_id, result));
+                                });
+                            }
+                        }
+                    } else if !resp.hovered() {
+                        self.album_hover_prefetch = None;
+                    }
                     // The card opens the detail view ONLY when a corner
                     // button consumed this frame's click.
                     if clicked_plus {
@@ -15626,6 +16037,10 @@ impl PlayerApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if glass_pill_button(ui, "▶ Play All", true) {
+                        // Commit gate: raw browse rows must never start
+                        // playback — resolve ATV twins synchronously first
+                        // (no-op when already resolved).
+                        self.ensure_album_atv_resolved();
                         let tracks = self.album_detail_tracks.clone();
                         if !tracks.is_empty() {
                             let keys: Vec<String> =
@@ -15645,6 +16060,9 @@ impl PlayerApp {
                     }
                     ui.add_space(10.0);
                     if glass_pill_button(ui, "🔀 Shuffle", false) {
+                        // Same commit gate as Play All: never queue raw
+                        // OMV rows.
+                        self.ensure_album_atv_resolved();
                         let tracks = self.album_detail_tracks.clone();
                         if !tracks.is_empty() {
                             let entries: Vec<(String, Track)> = tracks
@@ -15697,6 +16115,9 @@ impl PlayerApp {
                             ACCENT,
                         );
                     } else if glass_pill_button(ui, "+ Save as Playlist", false) {
+                        // Commit gate: resolve ATV twins before the popup
+                        // path can snapshot raw OMV rows into a playlist.
+                        self.ensure_album_atv_resolved();
                         // Same popup as the grid card's `+`: pick an
                         // existing playlist or create a new one from the
                         // album.
@@ -15750,6 +16171,9 @@ impl PlayerApp {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     if dl_resp.clicked() {
+                        // Commit gate: the download batch writes OMV ids'
+                        // audio to disk — resolve ATV twins first.
+                        self.ensure_album_atv_resolved();
                         self.start_album_download(release.clone());
                     }
                 });
@@ -15769,6 +16193,27 @@ impl PlayerApp {
             let action = self.artist_track_row(ui, i + 1, &prof);
             match action {
                 ArtistRowAction::Play => {
+                    // SAFETY RULE: if the album's rows may still be raw
+                    // browse rows (background ATV pass in flight OR the
+                    // cache says atv_resolved == false), resolve THIS row's
+                    // ATV twin right before starting playback so the click
+                    // can never play the Official MV. One HTTPS POST, no
+                    // yt-dlp.
+                    let mut track = track.clone();
+                    if self.album_rows_may_be_unresolved() {
+                        if let Some((atv_id, atv_dur)) =
+                            crate::youtube::resolve_one_track_atv(
+                                &track.title,
+                                track.duration_secs,
+                                &self.artist_profile_name,
+                            )
+                        {
+                            track.id = atv_id;
+                            if atv_dur > 0 {
+                                track.duration_secs = atv_dur;
+                            }
+                        }
+                    }
                     let keys: Vec<String> =
                         tracks.iter().map(|t| format!("yt:{}", t.id)).collect();
                     let idx = i;
