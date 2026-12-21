@@ -913,7 +913,10 @@ pub struct OnlineLyricsCache {
 }
 
 /// Maximum cached lyric entries per key table (a lyric entry is a few KB).
-const MAX_LYRICS_CACHE_ENTRIES: usize = 120;
+/// Cap per lyrics-cache table (a synced entry is a few KB). 40 x ~4 KB
+/// x 2 tables = ~320 KB — lyrics re-fetch from disk (state.json) is
+/// instant, so a larger resident set buys nothing.
+const MAX_LYRICS_CACHE_ENTRIES: usize = 40;
 
 impl Default for OnlineLyricsCache {
     fn default() -> Self {

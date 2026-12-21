@@ -14,6 +14,42 @@ mod youtube;
 use eframe::egui;
 use egui::{Color32, Pos2, Rect, Shape};
 
+/// Windows "Lines to scroll at a time" (Mouse属性 wheel setting), read
+/// once at startup via SPI_GETWHEELSCROLLLINES. Values:
+/// - default 3 when the API fails
+/// - `u32::MAX` (-1) = "one page per notch" -> handled by the caller as a
+///   full-viewport scroll (egui's Page unit is driven through
+///   line_scroll_speed too, so we resolve it to the viewport height here).
+#[cfg(windows)]
+fn windows_wheel_scroll_lines() -> f32 {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWHEELSCROLLLINES,
+    };
+    let mut lines: u32 = 3;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&mut lines as *mut u32).cast()),
+            windows::Win32::UI::WindowsAndMessaging::SPIF_UPDATEINIFILE,
+        )
+    };
+    if !ok.is_ok() {
+        return 3.0;
+    }
+    // -1 (u32::MAX) means "scroll one page per notch". egui applies the
+    // line multiplier to raw notches; a page is ~viewport height. We
+    // don't know the viewport here, so approximate it with the app's
+    // typical track-list viewport (~700 px) — far better than 40 px.
+    if lines == u32::MAX {
+        return 700.0 / 40.0 * 3.0; // ~3x the default notch distance
+    }
+    if lines == 0 {
+        return 3.0;
+    }
+    lines as f32
+}
+
 fn main() -> eframe::Result {
     // Restore the last window geometry saved in playback_state.json so
     // Sonora reopens at the size/position the user left it (1280x800
@@ -71,6 +107,21 @@ fn main() -> eframe::Result {
             });
             install_fonts(&cc.egui_ctx);
             app::PlayerApp::configure_style(&cc.egui_ctx);
+            // Match mouse-wheel scroll speed to the OS "Lines to scroll at
+            // a time" setting. winit delivers RAW notches as LineDelta
+            // (it does NOT apply SPI_GETWHEELSCROLLLINES — verified in
+            // winit-0.30.13 event_loop.rs), and egui multiplies each notch
+            // by line_scroll_speed (default 40 px/line for all platforms).
+            // One Windows "line" at Sonora's track-row height (56 px, see
+            // playlist_detail_track_row) = the configured lines × 56, so:
+            //   lines=3  -> 168 px/notch
+            //   lines=6  -> 336 px/notch
+            // No double-multiplication: we REPLACE egui's fixed 40, not
+            // add to it. Persisted as a style/input option once here.
+            let lines = windows_wheel_scroll_lines();
+            cc.egui_ctx.memory_mut(|m| {
+                m.options.input_options.line_scroll_speed = lines * 56.0;
+            });
             Ok(Box::new(app::PlayerApp::new()))
         }),
     )
@@ -235,19 +286,29 @@ fn install_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\malgun.ttf", // Malgun Gothic (standard Korean)
         r"C:\Windows\Fonts\gulim.ttc",  // Gulim (older Korean fallback)
     ];
-    const JAPANESE_CANDIDATES: [&str; 2] = [
-        r"C:\Windows\Fonts\YuGothR.ttc", // Yu Gothic
-        r"C:\Windows\Fonts\meiryo.ttc",  // Meiryo
-    ];
+
+    // RAM NOTE: egui holds the FontDefinitions (and therefore every
+    // FontData) alive for the whole process, and epaint's
+    // ab_glyph_font_from_font_data CLONES the bytes when building the
+    // ab_glyph font for the `Cow::Owned` path — doubling every font file
+    // in RAM (msyh.ttc alone is 18 MB -> 36 MB). Leaking the bytes to
+    // &'static and using FontData::from_static takes the Cow::Borrowed
+    // path, which ab_glyph borrows WITHOUT cloning: exactly one copy per
+    // font, alive for the process lifetime (which the fonts are anyway).
+    fn read_font_static(path: &str) -> Option<&'static [u8]> {
+        let bytes = std::fs::read(path).ok()?;
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        Some(leaked)
+    }
 
     let mut fonts = egui::FontDefinitions::default();
     let mut installed = Vec::new();
 
     // --- Segoe UI as proportional primary (index 0) ---
-    if let Ok(bytes) = std::fs::read(SEGOE_UI) {
+    if let Some(bytes) = read_font_static(SEGOE_UI) {
         fonts.font_data.insert(
             "segoe_ui".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
         );
         fonts
             .families
@@ -263,7 +324,6 @@ fn install_fonts(ctx: &egui::Context) {
     for (key, candidates) in [
         ("cjk_fallback", &CHINESE_CANDIDATES[..]),
         ("korean_fallback", &KOREAN_CANDIDATES[..]),
-        ("japanese_fallback", &JAPANESE_CANDIDATES[..]),
     ] {
         let Some(path) = candidates
             .iter()
@@ -271,13 +331,13 @@ fn install_fonts(ctx: &egui::Context) {
         else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(path) else {
+        let Some(bytes) = read_font_static(path) else {
             eprintln!("fonts: cannot read {path}");
             continue;
         };
         fonts.font_data.insert(
             key.to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
         );
         // .ttc files are font collections; egui reads face index 0 by default.
         for family in [
@@ -292,6 +352,11 @@ fn install_fonts(ctx: &egui::Context) {
         }
         installed.push(path);
     }
+    // NOTE: the separate Japanese fallback font was removed — the Chinese
+    // CJK font (MS YaHei / SimSun) already covers hiragana/katakana, so
+    // the extra ~14-25 MB font file duplicated the coverage for this
+    // app's use cases. (The msgothic.ttc entry in CHINESE_CANDIDATES
+    // still covers a no-Chinese-font system.)
 
     ctx.set_fonts(fonts);
     if installed.is_empty() {

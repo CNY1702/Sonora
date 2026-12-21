@@ -19,14 +19,22 @@ use crate::sources::{placeholder_sources, Source};
 
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0, 0, 0); // #000000
 /// Cap on cached thumbnail TextureHandles; oldest entries are evicted so
-/// egui frees unused texture memory.
-const MAX_THUMBNAIL_TEXTURES: usize = 120;
+/// egui frees unused texture memory. MUST comfortably exceed the largest
+/// simultaneously-visible set (Home playlist collages draw 4 covers per
+/// card x 10+ cards, plus sidebar rows and the playing-bar art - 150+
+/// unique thumbnails on one screen); a cap below that causes an infinite
+/// evict -> monogram flash -> re-decode loop every frame. 160 x 64 KB =
+/// ~10 MB, and the disk cache under the stream-cache images dir makes
+/// re-showing an evicted cover instant.
+const MAX_THUMBNAIL_TEXTURES: usize = 160;
 /// Cap for the per-cover accent-color map; evicted alongside texture
 /// evictions so it can never grow without bound across a long session.
-const MAX_THUMBNAIL_ACCENTS: usize = 240;
+const MAX_THUMBNAIL_ACCENTS: usize = 320;
 /// Cap on RAM-resident artist profiles; the full cache (with per-album
 /// tracklists) lives on disk and is reloaded on demand for evicted artists.
-const MAX_ARTIST_CACHE_RAM: usize = 12;
+/// 3 = the active artist plus the two most recently viewed; each profile
+/// with several cached album tracklists can reach ~1-2 MB.
+const MAX_ARTIST_CACHE_RAM: usize = 3;
 const MAIN_BG: Color32 = Color32::from_rgb(18, 18, 18); // #121212
 const CARD_BG: Color32 = Color32::from_rgb(24, 24, 24); // #181818
 const CARD_HOVER: Color32 = Color32::from_rgb(40, 40, 40); // #282828
@@ -340,6 +348,14 @@ pub struct PlayerApp {
     thumbnail_cache: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     /// Insertion order of thumbnail_cache keys for eviction.
     thumbnail_cache_order: Vec<String>,
+    /// URLs requested during the CURRENT frame. The LRU never evicts
+    /// these: a dense screen (Home collages = 150+ unique covers) that
+    /// exceeds the cache cap would otherwise evict entries the same frame
+    /// re-requested, producing an infinite evict -> monogram flash ->
+    /// re-decode -> re-upload loop at 100% CPU (observed as a 2.5 GB RAM
+    /// hang with caps below the visible-set size). Cleared at the top of
+    /// each update().
+    thumbnail_requested_this_frame: std::collections::HashSet<String>,
     /// Incoming loaded thumbnails: (url, rgba bytes, width, height).
     thumbnail_rx: std::sync::mpsc::Receiver<(String, Vec<u8>, u32, u32)>,
     thumbnail_tx: std::sync::mpsc::Sender<(String, Vec<u8>, u32, u32)>,
@@ -779,6 +795,14 @@ pub struct PlayerApp {
     /// Followed artists (clean names) persisted to state.json. `Vec` keeps
     /// follow order for the Followed Artists page.
     followed_artists: Vec<String>,
+    /// Lightweight avatar-URL map for followed artists: `clean name ->
+    /// avatar URL`. Exists so the Followed Artists grid can render every
+    /// card's photo WITHOUT keeping the artist's full profile in
+    /// `artist_cache` (capped at MAX_ARTIST_CACHE_RAM): profiles evict,
+    /// these few-byte URLs persist for ALL followed artists. Seeded from
+    /// artist fetch results and from `state.json` restore; URLs are also
+    /// resolvable from the disk artist_cache when a stale entry exists.
+    followed_avatar_urls: std::collections::HashMap<String, String>,
     /// Artist profile cache keyed by lowercase clean name — session memory
     /// AND persisted to %APPDATA%\Sonora\artist_cache.json, so revisiting
     /// an artist opens instantaneously with zero CPU spike.
@@ -1025,6 +1049,7 @@ impl Default for PlayerApp {
             yt_radio_tx,
             thumbnail_cache: std::collections::HashMap::new(),
             thumbnail_cache_order: Vec::new(),
+            thumbnail_requested_this_frame: std::collections::HashSet::new(),
             thumbnail_rx,
             thumbnail_tx,
             last_rescan: None,
@@ -1168,6 +1193,7 @@ impl Default for PlayerApp {
             saved_window_maximized: saved_window_maximized,
             artist_profile_name: String::new(),
             followed_artists: Vec::new(),
+            followed_avatar_urls: std::collections::HashMap::new(),
             artist_cache: std::collections::HashMap::new(),
             artist_fetching: std::collections::HashSet::new(),
             artist_albums_fetching: std::collections::HashSet::new(),
@@ -1534,6 +1560,11 @@ impl PlayerApp {
             lyrics,
             lyrics_cache_version: crate::persist::LYRICS_CACHE_VERSION,
             followed_artists: self.followed_artists.clone(),
+            followed_avatar_urls: self
+                .followed_avatar_urls
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         }
     }
 
@@ -1623,8 +1654,20 @@ impl PlayerApp {
             .position(|a| a == &clean)
         {
             self.followed_artists.remove(pos);
+            // Unfollow: drop the avatar URL too (keeps the map ==
+            // exactly the followed set).
+            self.followed_avatar_urls.remove(&clean.to_lowercase());
         } else {
             self.followed_artists.push(clean.clone());
+            // Seed the avatar URL immediately from the in-RAM cache if
+            // this artist's profile is resident (the fetch result will
+            // also refresh it when it lands).
+            if let Some(entry) = self.artist_cache.get(&clean.to_lowercase()) {
+                if let Some(u) = &entry.data.avatar_url {
+                    self.followed_avatar_urls
+                        .insert(clean.to_lowercase(), u.clone());
+                }
+            }
         }
         self.save_state();
     }
@@ -1713,12 +1756,37 @@ impl PlayerApp {
             return;
         }
         let key = clean.to_lowercase();
-        // One-time disk hydration per session.
+        // One-time disk hydration per session. Also seeds the
+        // followed-artist avatar URL map from whatever the disk cache
+        // holds — the map must cover ALL followed artists so the
+        // Followed Artists grid never falls back to monograms just
+        // because profiles were evicted from RAM.
         if !self.artist_cache_loaded {
             self.artist_cache_loaded = true;
             if self.artist_cache.is_empty() {
                 if let Some(disk) = crate::youtube::load_artist_cache() {
+                    for name in &self.followed_artists {
+                        if let Some(entry) = disk.get(&name.to_lowercase()) {
+                            if let Some(u) = &entry.data.avatar_url {
+                                self.followed_avatar_urls
+                                    .entry(name.clone())
+                                    .or_insert_with(|| u.clone());
+                            }
+                        }
+                    }
                     self.artist_cache = disk;
+                }
+            }
+        }
+        // Seed any followed artist the map still lacks from the (possibly
+        // in-RAM) cache — cheap lookup, no fetch.
+        for name in &self.followed_artists {
+            let k = name.to_lowercase();
+            if !self.followed_avatar_urls.contains_key(&k) {
+                if let Some(entry) = self.artist_cache.get(&k) {
+                    if let Some(u) = &entry.data.avatar_url {
+                        self.followed_avatar_urls.insert(k, u.clone());
+                    }
                 }
             }
         }
@@ -1895,7 +1963,17 @@ impl PlayerApp {
         victims.sort_by_key(|(at, _)| *at);
         let excess = self.artist_cache.len() - MAX_ARTIST_CACHE_RAM;
         for (_, key) in victims.into_iter().take(excess) {
-            self.artist_cache.remove(&key);
+            if let Some(mut removed) = self.artist_cache.remove(&key) {
+                // Return the profile's album-tracklist storage to the
+                // allocator immediately instead of leaving capacity
+                // behind in re-used HashMap buckets.
+                removed.album_tracks.clear();
+                removed.album_tracks.shrink_to_fit();
+                removed.data.top_tracks.clear();
+                removed.data.top_tracks.shrink_to_fit();
+                removed.data.album_releases.clear();
+                removed.data.album_releases.shrink_to_fit();
+            }
         }
     }
 
@@ -2708,6 +2786,15 @@ impl PlayerApp {
             // the artist page blank. Stamp 0 so the next visit retries
             // (the previous entry's usable data is kept as fallback).
             let fetched_at = if data.is_some() { now } else { 0 };
+            // Seed the followed-artists avatar map: a successful profile
+            // fetch gives us the avatar URL to remember for the Followed
+            // Artists grid even after this profile is evicted from
+            // artist_cache by the RAM cap.
+            if let Some(d) = &data {
+                if let Some(url) = &d.avatar_url {
+                    self.followed_avatar_urls.insert(key.clone(), url.clone());
+                }
+            }
             self.artist_cache.insert(
                 key,
                 crate::youtube::CachedArtistProfile {
@@ -3225,6 +3312,14 @@ impl PlayerApp {
             .iter()
             .map(|name| name.strip_suffix(" - Topic").unwrap_or(name).trim().to_owned())
             .filter(|name| !name.is_empty())
+            .collect();
+        // Followed-artist avatar URLs: restore so the Followed Artists
+        // grid renders every card's photo without needing the artist's
+        // full profile in artist_cache (RAM-capped at 3).
+        self.followed_avatar_urls = saved
+            .followed_avatar_urls
+            .iter()
+            .cloned()
             .collect();
         // Restore the saved output device BEFORE the playback session so the
         // saved track (and any stream dispatch) lands on the user's chosen
@@ -7456,6 +7551,9 @@ impl PlayerApp {
         url: &str,
         fallback_seed: &str,
     ) -> Option<egui::TextureHandle> {
+        // Record that THIS frame needs this thumbnail: the LRU will never
+        // evict it this frame (anti-thrash guard).
+        self.thumbnail_requested_this_frame.insert(url.to_owned());
         if let Some(cached) = self.thumbnail_cache.get(url) {
             return cached.clone();
         }
@@ -7536,11 +7634,19 @@ impl PlayerApp {
             self.thumbnail_cache_order.push(url.clone());
         }
         self.thumbnail_cache.insert(url, handle);
+        // LRU eviction. ANTI-THRASH: entries requested during the current
+        // frame are never evicted — the frame is still drawing and will
+        // re-request them, which would loop evict -> miss -> re-decode.
+        // If every live entry is protected (a screen denser than the
+        // cap), the cache temporarily overflows rather than thrashing;
+        // the overflow resolves on the next page switch.
         while self.thumbnail_cache.len() > MAX_THUMBNAIL_TEXTURES {
-            let Some(oldest) = self.thumbnail_cache_order.first().cloned() else {
+            let Some(pos) = self.thumbnail_cache_order.iter().position(|k| {
+                !self.thumbnail_requested_this_frame.contains(k)
+            }) else {
                 break;
             };
-            self.thumbnail_cache_order.remove(0);
+            let oldest = self.thumbnail_cache_order.remove(pos);
             self.thumbnail_cache.remove(&oldest);
         }
     }
@@ -8959,8 +9065,11 @@ fn thumbnail_disk_path(url: &str) -> std::path::PathBuf {
 /// downscaled here so cover art never occupies more than
 /// 128x128x4 = 64 KB of GPU/RAM.
 const THUMBNAIL_MAX_SIDE: u32 = 128;
-/// Upper bound on cached wide-banner textures (~512KB each).
-const MAX_BANNER_TEXTURES: usize = 8;
+/// Upper bound on cached wide-banner textures (~700 KB each at 1280px
+/// wide RGBA): 2 covers the active artist + the last-viewed one; a page
+/// switch to a third artist evicts the oldest and re-loads from the
+/// disk cache under the stream-cache images dir in milliseconds.
+const MAX_BANNER_TEXTURES: usize = 2;
 
 /// Draw a track's artwork: the loaded thumbnail texture (rounded corners)
 /// when available, else the colored monogram badge fallback.
@@ -9544,6 +9653,9 @@ impl eframe::App for PlayerApp {
         // initial dark-frame swap have both completed by then — so Windows
         // never shows a white 1-frame flash at the wrong size on launch.
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        // New frame: reset the set of thumbnail URLs the previous frame
+        // asked for (the anti-thrash eviction guard is per-frame).
+        self.thumbnail_requested_this_frame.clear();
         self.startup_frames_rendered = self.startup_frames_rendered.saturating_add(1);
         if self.startup_frames_rendered == 4 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -10261,16 +10373,19 @@ impl PlayerApp {
         let is_error = message.contains("Couldn't")
             || message.contains("failed")
             || message.contains("offline");
-        let (icon, icon_color, fill, border) = if is_error {
+        // Success icon: vector check (paint_check), NOT the `✓` glyph —
+        // U+2713 has no coverage in msyh.ttc / malgun.ttf and renders as
+        // tofu. The warning glyph `⚠` stays text: it exists in the CJK
+        // font.
+        let is_success_icon = !is_error;
+        let (icon_color, fill, border) = if is_error {
             (
-                "⚠",
                 Color32::from_rgb(230, 170, 60),
                 Color32::from_rgb(44, 36, 18),
                 Color32::from_rgb(230, 170, 60),
             )
         } else {
             (
-                "✓",
                 ACCENT,
                 Color32::from_rgb(24, 42, 30),
                 ACCENT,
@@ -10305,10 +10420,19 @@ impl PlayerApp {
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add(
-                            egui::Label::new(RichText::new(icon).color(icon_color).size(14.5))
+                        if is_success_icon {
+                            // Vector green check at the same visual height
+                            // as the old 14.5px glyph.
+                            paint_check(ui, ui.cursor().left_top() + egui::vec2(7.0, 9.0), 5.5, ACCENT);
+                            ui.allocate_exact_size(egui::vec2(17.0, 16.0), Sense::hover());
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("⚠").color(icon_color).size(14.5),
+                                )
                                 .wrap_mode(egui::TextWrapMode::Extend),
-                        );
+                            );
+                        }
                         ui.add(
                             egui::Label::new(RichText::new(message).color(TEXT).size(13.5))
                                 .wrap_mode(egui::TextWrapMode::Extend),
@@ -10364,29 +10488,15 @@ impl PlayerApp {
                     self.last_auto_searched_query.clear();
                 }
             }
-            // Subtle fullscreen toggle pinned to the right end of the bar:
-            // square-outline icon, dims to a filled square while fullscreen.
+            // Fullscreen toggle pinned to the right end of the bar:
+            // standard 4-corner-bracket vector icon (enter: outward
+            // brackets; exit: inverted inward brackets). F11 unchanged.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let entering = !self.fullscreen_active;
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
                 let hovered = resp.hovered();
                 let color = if hovered { TEXT } else { TEXT_MUTED };
-                let stroke = egui::Stroke::new(1.6_f32, color);
-                let icon_rect = rect.shrink(8.0);
-                ui.painter().add(Shape::rect_stroke(
-                    icon_rect,
-                    egui::CornerRadius::same(3),
-                    stroke,
-                    egui::StrokeKind::Inside,
-                ));
-                if !entering {
-                    // Filled center while fullscreen (exit hint).
-                    ui.painter().add(Shape::rect_filled(
-                        icon_rect.shrink(3.0),
-                        egui::CornerRadius::same(2),
-                        color,
-                    ));
-                }
+                paint_fullscreen(ui, rect.center(), 6.5, !entering, color);
                 resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
                 if hovered {
                     resp.clone().on_hover_text(if entering {
@@ -11983,11 +12093,18 @@ ui.add_space(8.0);
                                 let already =
                                     playlist_tracks.contains(&track.stable_key());
                                 if already {
+                                    // Vector check: `✓` glyph is tofu.
                                     ui.painter().text(
-                                        btn_rect.center(),
+                                        Pos2::new(btn_rect.center().x + 10.0, btn_rect.center().y),
                                         Align2::CENTER_CENTER,
-                                        "✓ Added",
+                                        "Added",
                                         FontId::proportional(13.0),
+                                        ACCENT,
+                                    );
+                                    paint_check(
+                                        ui,
+                                        Pos2::new(btn_rect.center().x - 21.0, btn_rect.center().y),
+                                        4.5,
                                         ACCENT,
                                     );
                                 } else {
@@ -12121,8 +12238,17 @@ ui.add_space(8.0);
                                         ui.painter().text(
                                             btn_rect.center(),
                                             Align2::CENTER_CENTER,
-                                            "✓ Added",
+                                            "Added",
                                             FontId::proportional(13.0),
+                                            ACCENT,
+                                        );
+                                        paint_check(
+                                            ui,
+                                            Pos2::new(
+                                                btn_rect.center().x - 22.0,
+                                                btn_rect.center().y,
+                                            ),
+                                            4.5,
                                             ACCENT,
                                         );
                                     } else {
@@ -14369,6 +14495,7 @@ impl PlayerApp {
                 egui::Layout::top_down(egui::Align::TOP),
                 |ui| {
                     egui::ScrollArea::vertical()
+                        .id_salt("playlist_detail_tracks")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let pointer_pos = ui.input(|i| i.pointer.interact_pos());
@@ -14543,6 +14670,13 @@ impl PlayerApp {
                                     }
                                 }
                             }
+                            // Bottom breathing room inside the scroll
+                            // content: the last row must be able to scroll
+                            // fully into view above the bottom edge (and
+                            // clear of the bottom bar's overlap), instead
+                            // of the scrollbar bottoming out while the
+                            // final row is still half-clipped.
+                            ui.add_space(24.0);
                         });
                 },
             );
@@ -15341,7 +15475,7 @@ impl PlayerApp {
             );
             cursor_x += 116.0;
             // Following (persisted toggle).
-            let follow_label = if following { "✓ Following" } else { "+ Follow" };
+            let follow_label = if following { "Following" } else { "+ Follow" };
             let fw = if following { 130.0 } else { 118.0 };
             let follow_rect = Rect::from_min_size(
                 Pos2::new(cursor_x, pill_y - pill_h),
@@ -15372,13 +15506,27 @@ impl PlayerApp {
                 ),
                 egui::StrokeKind::Inside,
             ));
+            // Vector check prefix when following (`✓` glyph = tofu).
+            let follow_text_x = if following {
+                follow_rect.center().x + 9.0
+            } else {
+                follow_rect.center().x
+            };
             ui.painter().text(
-                follow_rect.center(),
+                Pos2::new(follow_text_x, follow_rect.center().y),
                 Align2::CENTER_CENTER,
                 follow_label,
                 FontId::proportional(13.5),
                 if following { ACCENT } else { TEXT },
             );
+            if following {
+                paint_check(
+                    ui,
+                    Pos2::new(follow_rect.center().x - 38.0, follow_rect.center().y),
+                    4.5,
+                    ACCENT,
+                );
+            }
             // Click handling for all three pills.
             if sresp.clicked() {
                 self.play_artist_shuffle();
@@ -15756,13 +15904,7 @@ impl PlayerApp {
             TEXT_FAINT
         };
         if in_playlist {
-            ui.painter().text(
-                plus_center,
-                Align2::CENTER_CENTER,
-                "✓",
-                FontId::proportional(15.0),
-                plus_color,
-            );
+            paint_check(ui, plus_center, 5.5, plus_color);
         } else {
             let arm = 5.5;
             ui.painter().add(Shape::rect_filled(
@@ -16002,13 +16144,7 @@ impl PlayerApp {
                     // the card's ⬇ icon; fetching state is shown by the
                     // accent-colored circle behind the glyph).
                     if saved_recently {
-                        ui.painter().text(
-                            plus_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "✓",
-                            FontId::proportional(15.0),
-                            plus_color,
-                        );
+                        paint_check(ui, plus_rect.center(), 5.5, plus_color);
                     } else {
                         draw_menu_icon(
                             ui.painter(),
@@ -16263,11 +16399,18 @@ impl PlayerApp {
                             ),
                             egui::StrokeKind::Inside,
                         ));
+                        // Vector check + text (`✓` glyph = tofu).
                         ui.painter().text(
-                            rect.center(),
+                            Pos2::new(rect.center().x + 7.0, rect.center().y),
                             Align2::CENTER_CENTER,
-                            "✓ Saved",
+                            "Saved",
                             FontId::proportional(12.5),
+                            ACCENT,
+                        );
+                        paint_check(
+                            ui,
+                            Pos2::new(rect.center().x - 27.0, rect.center().y),
+                            4.5,
                             ACCENT,
                         );
                     } else if glass_pill_button(ui, "+ Save as Playlist", false) {
@@ -16587,13 +16730,7 @@ impl PlayerApp {
                 TEXT_FAINT
             };
             if lib_in_playlist {
-                ui.painter().text(
-                    plus_center,
-                    Align2::CENTER_CENTER,
-                    "✓",
-                    FontId::proportional(15.0),
-                    plus_color,
-                );
+                paint_check(ui, plus_center, 5.5, plus_color);
             } else {
                 let arm = 5.5;
                 ui.painter().add(Shape::rect_filled(
@@ -16810,11 +16947,24 @@ impl PlayerApp {
         if hovered {
             self.followed_hover_artist = Some(name.to_owned());
         }
-        let data = self
-            .artist_cache
+        // Avatar URL: the lightweight followed_avatar_urls map FIRST —
+        // it covers every followed artist regardless of which profiles
+        // are currently resident in artist_cache (RAM-capped at 3).
+        // Falling back to the full profile only when the map lacks the
+        // entry (e.g. a follow made before the map existed and the
+        // profile happens to still be cached).
+        let avatar_url = self
+            .followed_avatar_urls
             .get(&name.to_lowercase())
-            .map(|e| e.data.clone());
-        // Lazy background fetch so avatars fill in as you browse.
+            .cloned()
+            .or_else(|| {
+                self.artist_cache
+                    .get(&name.to_lowercase())
+                    .and_then(|e| e.data.avatar_url.clone())
+            });
+        // Lazy background fetch: only useful for refreshing the profile
+        // itself; the avatar map means cards no longer churn re-fetches
+        // just to render their photo.
         self.ensure_artist_fetch(name);
         // Hover lift + glow: the card shifts up 2px and gains a bright
         // emerald accent rim (Apple Liquid Glass hover language).
@@ -16837,13 +16987,10 @@ impl PlayerApp {
             Pos2::new(draw_rect.center().x, draw_rect.top() + 52.0),
             Vec2::splat(76.0),
         );
-        let avatar_tex = data
-            .as_ref()
-            .and_then(|d| d.avatar_url.clone())
-            .and_then(|url| {
-                let ctx = self.egui_ctx.clone()?;
-                self.thumbnail_texture(&ctx, &url, name)
-            });
+        let avatar_tex = avatar_url.and_then(|url| {
+            let ctx = self.egui_ctx.clone()?;
+            self.thumbnail_texture(&ctx, &url, name)
+        });
         draw_circular_avatar(ui.painter(), avatar_rect, name, avatar_tex.as_ref());
         // Bold name + subtle subtitle.
         ui.painter().text(
@@ -17124,13 +17271,26 @@ impl PlayerApp {
             ),
             egui::StrokeKind::Inside,
         ));
+        let follow_text_x = if following {
+            follow_rect.center().x + 9.0
+        } else {
+            follow_rect.center().x
+        };
         ui.painter().text(
-            follow_rect.center(),
+            Pos2::new(follow_text_x, follow_rect.center().y),
             Align2::CENTER_CENTER,
-            if following { "✓ Following" } else { "+ Follow" },
+            if following { "Following" } else { "+ Follow" },
             FontId::proportional(12.5),
             if following { ACCENT } else { TEXT },
         );
+        if following {
+            paint_check(
+                ui,
+                Pos2::new(follow_rect.center().x - 38.0, follow_rect.center().y),
+                4.5,
+                ACCENT,
+            );
+        }
         if fresp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -17696,10 +17856,14 @@ impl PlayerApp {
                                 .map(|p| p.contains_key(k))
                                 .unwrap_or(false)
                         });
+                        // Plain ASCII markers: `✓`/`＋` are risky glyphs
+                        // (no Dingbats coverage after the Japanese font
+                        // fallback was dropped). `[in]` reads as "in
+                        // playlist" in every font.
                         let label = if already {
-                            format!("✓  {name}")
+                            format!("[in]  {name}")
                         } else {
-                            format!("＋  {name}")
+                            format!("+  {name}")
                         };
                         if ui
                             .button(RichText::new(label).color(if already {
@@ -17867,9 +18031,9 @@ impl PlayerApp {
                         for pl in self.library.playlists.iter_mut() {
                             let already = pl.contains_key(&key);
                             let label = if already {
-                                format!("✓  {}", pl.name)
+                                format!("[in]  {}", pl.name)
                             } else {
-                                format!("＋  {}", pl.name)
+                                format!("+  {}", pl.name)
                             };
                             if ui
                                 .button(RichText::new(label).color(if already {
@@ -20254,13 +20418,7 @@ fn online_result_row(
         TEXT_MUTED
     };
     if in_any_playlist {
-        actions.painter().text(
-            plus_center,
-            Align2::CENTER_CENTER,
-            "✓",
-            FontId::proportional(16.0),
-            plus_color,
-        );
+        paint_check(&actions, plus_center, 6.0, plus_color);
     } else {
         let arm = 6.0;
         actions.painter().add(Shape::rect_filled(
@@ -20653,9 +20811,17 @@ fn playlist_grid_card(
     // Truncate the title to the full column width: the pills ALWAYS live
     // on their own row below the subtitle (stacked header), so a long
     // playlist name never pushes them past the card border.
+    // PIXEL-measured truncation (truncate_px lays out with the SAME 16px
+    // font via painter.layout_no_wrap): the old char-count budget
+    // (avail/8.0) assumed ~8px per glyph, but full-width CJK glyphs run
+    // ~2x that, so "側田演唱會熱身精選 - Justin P..." overflowed BOTH
+    // card edges. 4px safety margin keeps the ellipsis clear of the rim;
+    // painting is additionally clipped to the card rect below.
+    let title_font = FontId::proportional(16.0);
+    let title_max_w = (avail - 4.0).max(40.0);
     let title_galley = ui.painter().layout(
-        truncate(&playlist.name, (avail / 8.0).max(6.0)),
-        FontId::proportional(16.0),
+        truncate_px(ui, &playlist.name, title_max_w, title_font.clone()),
+        title_font.clone(),
         TEXT,
         f32::INFINITY,
     );
@@ -20821,7 +20987,14 @@ fn playlist_grid_card(
         title_pos,
         Vec2::new(title_galley.size().x + 8.0, title_galley.size().y),
     );
-    ui.painter().galley(title_pos, title_galley, TEXT);
+    // Clip to the card's inner text column: even if a future title edit
+    // path mis-measures, the galley can never paint outside the card.
+    ui.painter()
+        .with_clip_rect(Rect::from_min_max(
+            Pos2::new(rect.left() + inner_left - 2.0, rect.top()),
+            Pos2::new(rect.left() + header_right + 2.0, rect.bottom()),
+        ))
+        .galley(title_pos, title_galley, TEXT);
     let title_resp = ui
         .interact(title_rect, Id::new("pl-title").with(&playlist.name), Sense::click())
         .on_hover_text("Rename playlist");
@@ -21599,12 +21772,38 @@ fn playlist_showcase_card(
     paint_playlist_collage(ui.painter(), art_rect, playlist, thumbnails, RADIUS);
 
     // Centered playlist name (bold white, single line, ellipsized).
+    // NATIVE LayoutJob truncation: egui measures the real CJK + Latin
+    // glyph advances itself (the old char-count `truncate(..., /8.5)`
+    // under-counted wide CJK glyphs ~2x, so a bilingual title overflowed
+    // BOTH card edges symmetrically from the centered anchor).
+    // inner_w = card width minus 16px horizontal padding, clamped >= 0.
+    let title_font = FontId::proportional(17.0);
+    let inner_w = (card_rect.width() - 16.0).max(0.0);
+    let mut title_job = egui::text::LayoutJob::simple(
+        playlist.name.clone(),
+        title_font.clone(),
+        Color32::WHITE,
+        inner_w,
+    );
+    title_job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+    let title_galley = ui.painter().layout_job(title_job);
     let title_y = art_rect.bottom() + 18.0;
-    ui.painter().text(
-        Pos2::new(card_rect.center().x, title_y),
-        Align2::CENTER_CENTER,
-        truncate(&playlist.name, (CARD_W - 16.0) / 8.5),
-        FontId::proportional(17.0),
+    // Left-anchored inside a centered galley window, and HARD-CLIPPED to
+    // the card's inner rect: physically impossible to paint outside the
+    // card border, whatever egui decides to elide.
+    let title_center_x = card_rect.center().x;
+    let clipped_title = ui
+        .painter()
+        .with_clip_rect(Rect::from_min_size(
+            Pos2::new(card_rect.left() + 8.0, card_rect.top()),
+            Vec2::new(card_rect.width() - 16.0, card_rect.height()),
+        ));
+    clipped_title.galley(
+        Pos2::new(
+            title_center_x - title_galley.size().x / 2.0,
+            title_y - title_galley.size().y / 2.0,
+        ),
+        title_galley,
         Color32::WHITE,
     );
 
@@ -22364,6 +22563,63 @@ fn paint_x(ui: &Ui, center: Pos2, arm: f32, color: Color32) {
         ],
         Stroke::new(2.0_f32, color),
     );
+}
+
+/// Vector checkmark drawn with two painter strokes — NEVER a font glyph.
+/// The `✓` (U+2713) glyph vanished from the UI when the Japanese fallback
+/// font (Yu Gothic / Meiryo) was dropped from FontDefinitions: msyh.ttc
+/// and malgun.ttf have no Dingbats coverage, so the glyph rendered as a
+/// tofu box. Zero RAM cost, crisp at any scale, matches the `✓` visual
+/// proportions (short down-stroke, long up-stroke).
+pub fn paint_check(ui: &Ui, center: Pos2, size: f32, color: Color32) {
+    // size = half-height of the mark (≈ the `arm` used by paint_x).
+    // Short stroke: from upper-left down to the bottom vertex.
+    ui.painter().line_segment(
+        [
+            Pos2::new(center.x - size * 0.9, center.y - size * 0.1),
+            Pos2::new(center.x - size * 0.1, center.y + size * 0.8),
+        ],
+        Stroke::new(2.0_f32, color),
+    );
+    // Long stroke: bottom vertex up to the upper-right tip.
+    ui.painter().line_segment(
+        [
+            Pos2::new(center.x - size * 0.1, center.y + size * 0.8),
+            Pos2::new(center.x + size, center.y - size * 0.7),
+        ],
+        Stroke::new(2.0_f32, color),
+    );
+}
+
+/// Standard 4-corner-bracket fullscreen icon drawn with painter strokes
+/// (zero RAM, crisp at any scale). `is_fullscreen == false` draws the
+/// familiar ENTER icon: four outward corner brackets (┌ ┐ └ ┘) with open
+/// gaps along each edge; `true` draws EXIT: the same brackets inverted,
+/// pointing toward the center.
+pub fn paint_fullscreen(
+    ui: &Ui,
+    center: Pos2,
+    size: f32,
+    is_fullscreen: bool,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.7_f32, color);
+    // Bracket arm length; `gap` reserves the open middle of each edge.
+    let a = size;
+    let gap = if is_fullscreen { a * 0.35 } else { a * 0.55 };
+    let p = |dx: f32, dy: f32| Pos2::new(center.x + dx, center.y + dy);
+    // Top-left: horizontal then vertical arm.
+    ui.painter().line_segment([p(-a, -a + gap), p(-a, -a)], stroke);
+    ui.painter().line_segment([p(-a, -a), p(-a + gap, -a)], stroke);
+    // Top-right.
+    ui.painter().line_segment([p(a - gap, -a), p(a, -a)], stroke);
+    ui.painter().line_segment([p(a, -a), p(a, -a + gap)], stroke);
+    // Bottom-right.
+    ui.painter().line_segment([p(a, a - gap), p(a, a)], stroke);
+    ui.painter().line_segment([p(a, a), p(a - gap, a)], stroke);
+    // Bottom-left.
+    ui.painter().line_segment([p(-a + gap, a), p(-a, a)], stroke);
+    ui.painter().line_segment([p(-a, a), p(-a, a - gap)], stroke);
 }
 
 /// Whether the pointer currently sits inside `rect` — closure-friendly

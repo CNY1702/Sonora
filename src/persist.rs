@@ -75,6 +75,12 @@ pub struct PersistedState {
     /// with an empty list — zero data loss.
     #[serde(default)]
     pub followed_artists: Vec<String>,
+    /// Followed artist avatar URLs as (clean name, url) pairs — lets the
+    /// Followed Artists grid render every card's photo without keeping
+    /// full artist profiles in RAM. `#[serde(default)]` so older
+    /// state.json files load with an empty list.
+    #[serde(default)]
+    pub followed_avatar_urls: Vec<(String, String)>,
 }
 
 fn default_ui_scale() -> f32 {

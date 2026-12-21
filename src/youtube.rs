@@ -3447,7 +3447,9 @@ pub enum PrefetchState {
 /// URLs expire after ~6h; refresh at 4h to stay safe).
 const PREFETCH_FRESH: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
 /// Entry cap: evict the oldest Ready entries beyond this.
-const MAX_PREFETCH_ENTRIES: usize = 128;
+/// Cap on resolved-URL cache entries (each holds a signed googlevideo
+/// URL + UA, ~200 bytes) — 32 far exceeds any realistic queue depth.
+const MAX_PREFETCH_ENTRIES: usize = 32;
 
 impl PrefetchCache {
     pub fn new() -> Self {
