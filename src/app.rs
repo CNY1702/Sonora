@@ -803,6 +803,20 @@ pub struct PlayerApp {
         std::sync::mpsc::Receiver<(String, Result<crate::youtube::ArtistProfileData, String>)>,
     artist_tx:
         std::sync::mpsc::Sender<(String, Result<crate::youtube::ArtistProfileData, String>)>,
+    /// STAGE-1 artist headers: (clean name, header-only profile) sent the
+    /// moment the channel browse completes — banner URL, avatar, subscriber
+    /// count, and the ~5-row Popular preview — so the hero renders while
+    /// the full-songs continuation still runs in the background.
+    artist_header_rx:
+        std::sync::mpsc::Receiver<(String, u64, crate::youtube::ArtistProfileData)>,
+    artist_header_tx:
+        std::sync::mpsc::Sender<(String, u64, crate::youtube::ArtistProfileData)>,
+    /// Monotonic generation for artist navigations: each
+    /// `navigate_to_artist` bumps it, and every in-flight fetch carries the
+    /// generation it was started with. A stage-1 header message from a
+    /// generation older than the current one is dropped (the user already
+    /// clicked a different artist).
+    artist_fetch_generation: u64,
     /// Artist profile tabs: 0 Popular, 1 Albums, 2 In Your Library.
     artist_profile_tab: usize,
     /// Open inline Album Detail view inside the Albums tab: the release
@@ -936,6 +950,7 @@ impl Default for PlayerApp {
         let (radio_icy_tx, radio_icy_rx) = std::sync::mpsc::channel();
         let (radio_url_fill_tx, radio_url_fill_rx) = std::sync::mpsc::channel();
         let (artist_tx, artist_rx) = std::sync::mpsc::channel();
+        let (artist_header_tx, artist_header_rx) = std::sync::mpsc::channel();
         let (album_detail_tx, album_detail_rx) = std::sync::mpsc::channel();
         let (album_atv_tx, album_atv_rx) = std::sync::mpsc::channel();
         let (banner_tx, banner_rx) = std::sync::mpsc::channel();
@@ -1162,6 +1177,9 @@ impl Default for PlayerApp {
             artist_cache_loaded: false,
             artist_rx,
             artist_tx,
+            artist_header_rx,
+            artist_header_tx,
+            artist_fetch_generation: 0,
             artist_profile_tab: 0,
             album_detail: None,
             album_detail_tracks: Vec::new(),
@@ -1762,8 +1780,19 @@ impl PlayerApp {
         };
         self.artist_fetching.insert(key.clone());
         let tx = self.artist_tx.clone();
+        let header_tx = self.artist_header_tx.clone();
+        // Staleness token: the header message carries the fetch generation;
+        // poll_artist_headers drops it when the user navigated away.
+        let generation = self.artist_fetch_generation;
         std::thread::spawn(move || {
-            let data = crate::youtube::fetch_artist_profile(&cmd, &clean);
+            // Stage 1: the closure fires the moment the channel browse
+            // completes (banner / avatar / subscribers / Popular preview)
+            // — BEFORE the sequential full-songs continuation. The header
+            // is keyed with (artist, generation) for stale-drop.
+            let mut on_header = |header: crate::youtube::ArtistProfileData| {
+                let _ = header_tx.send((key.clone(), generation, header));
+            };
+            let data = crate::youtube::fetch_artist_profile_staged(&cmd, &clean, Some(&mut on_header));
             let _ = tx.send((key, Ok(data)));
         });
     }
@@ -2593,6 +2622,70 @@ impl PlayerApp {
         }
     }
 
+    /// Drain STAGE-1 artist headers: the moment a channel browse completes,
+    /// paint the banner URL / avatar / subscriber count / Popular preview
+    /// rows into the artist cache so the hero renders while the full-songs
+    /// continuation still runs in the background. Banner/avatar/thumbnail
+    /// downloads start immediately here and overlap with stage 2.
+    /// Staleness: a header whose (name, generation) doesn't match the
+    /// CURRENT artist page + generation is dropped — the user already
+    /// clicked a different artist before this fetch finished step 3.
+    /// NOTE: header entries are stamped fetched_at = 0 (tombstone-style):
+    /// poll_artist_fetches overwrites with the COMPLETE profile when stage
+    /// 2 lands, and the tombstone is never treated as a finished cache
+    /// entry (its data still renders in the meantime).
+    fn poll_artist_headers(&mut self) {
+        let mut changed = false;
+        while let Ok((name, generation, header)) = self.artist_header_rx.try_recv() {
+            let current_gen = self.artist_fetch_generation;
+            let current_key = self.artist_profile_name.to_lowercase();
+            if name.to_lowercase() != current_key || generation != current_gen {
+                // Stale: the user navigated to a different artist before
+                // this header arrived. Drop silently.
+                continue;
+            }
+            let key = name.to_lowercase();
+            // A header message must NEVER become a finished cache entry:
+            // a brand-new entry is stamped fetched_at = 0 (tombstone) so
+            // the next visit re-fetches if the user closes before stage 2
+            // lands. An existing entry keeps its own stamp (and its
+            // complete data) — only the hero fields refresh.
+            let is_new = !self.artist_cache.contains_key(&key);
+            let entry = self
+                .artist_cache
+                .entry(key)
+                .or_insert_with(|| crate::youtube::CachedArtistProfile {
+                    data: Default::default(),
+                    albums_loaded: false,
+                    fetched_at: 0,
+                    album_tracks: std::collections::HashMap::new(),
+                    atv_resolved: std::collections::HashMap::new(),
+                });
+            // Merge the header data in: keep any already-known albums (a
+            // previous session's cache may hold them) but refresh the
+            // hero fields and Popular preview.
+            entry.data.artist = header.artist.clone();
+            entry.data.avatar_url = header.avatar_url.clone();
+            entry.data.banner_url = header.banner_url.clone();
+            entry.data.subscribers = header.subscribers.clone();
+            if entry.data.top_tracks.len() < header.top_tracks.len() {
+                entry.data.top_tracks = header.top_tracks.clone();
+            }
+            // A tombstone entry stays a tombstone: poll_artist_fetches
+            // stamps the real fetched_at when the COMPLETE profile lands.
+            if is_new {
+                entry.fetched_at = 0;
+            }
+            self.artist_cache_epoch = self.artist_cache_epoch.wrapping_add(1);
+            changed = true;
+        }
+        if changed {
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Drain completed artist profile fetches into the session cache.
     fn poll_artist_fetches(&mut self) {
         let mut changed = false;
@@ -3017,6 +3110,35 @@ impl PlayerApp {
                 self.pending_parked_restart = true;
                 self.online_now_playing = Some(track.clone());
                 self.active_track_key = Some(format!("yt:{}", track.id));
+                // Load ALREADY-CACHED lyrics for the restored paused track:
+                // a pure memory lookup over the disk-hydrated lyrics cache
+                // (restore_state loaded every persisted entry above) — zero
+                // network, zero yt-dlp, fully allowed while paused. Without
+                // this, the paused restore showed "No synced lyrics found"
+                // until Play because the Playing-only gate correctly blocks
+                // live fetches at launch.
+                let stable_key = format!("yt:{}", track.id);
+                if let Some(cached) = self
+                    .online_lyrics
+                    .get_key(&stable_key)
+                    .filter(|l| {
+                        !matches!(l, crate::lyrics::Lyrics::None)
+                    })
+                {
+                    self.current_lyrics = cached.clone();
+                    // Cached: the fetch is consumed — the per-frame gate
+                    // must not re-arm it when playback starts.
+                    self.lyrics_fetched_key = Some(Self::lyrics_dedup_key(
+                        &track.title,
+                        &track.channel,
+                    ));
+                } else {
+                    // Not cached yet: keep the panel honest — a fetch will
+                    // run only after the user presses Play (the
+                    // Playing-only gate); until then show "Press Play to
+                    // load lyrics" instead of a false "No lyrics found".
+                    self.current_lyrics = crate::lyrics::Lyrics::Searching;
+                }
                 self.end_queue_navigation();
             }
         }
@@ -3662,6 +3784,11 @@ impl PlayerApp {
         self.artist_profile_tab = 0;
         self.artist_popular_page = 0;
         self.clear_album_detail();
+        // New navigation: bump the generation so in-flight stage-1 header
+        // messages for the PREVIOUS artist are dropped by
+        // poll_artist_headers (never paint artist A's banner onto artist
+        // B's page because A's fetch finished late).
+        self.artist_fetch_generation = self.artist_fetch_generation.wrapping_add(1);
         let state = NavState::Artist(self.artist_profile_name.clone());
         if self.nav_history.last() == Some(&state) && self.nav_index == self.nav_history.len() - 1
         {
@@ -3909,6 +4036,17 @@ impl PlayerApp {
                         if let Some(key) = self.library.track(track_id).map(|t| t.stable_key()) {
                             self.online_lyrics.insert_key(key, lyrics);
                         }
+                    } else {
+                        // ONLINE fetch: persist under the SAME "yt:<id>"
+                        // key restore looks up. Before this, online-track
+                        // lyrics lived only in `current_lyrics` (RAM) —
+                        // the persisted lyrics table never got them, so a
+                        // paused reopen always showed "Press Play to load
+                        // lyrics" for a track whose lyrics had already
+                        // loaded before the app closed.
+                        if let Some(key) = self.lyrics_fetch_key.clone() {
+                            self.online_lyrics.insert_key(key, lyrics);
+                        }
                     }
                     changed = true;
                 }
@@ -3920,6 +4058,11 @@ impl PlayerApp {
                     if !is_online_fetch {
                         self.online_lyrics.insert(track_id, lyrics.clone());
                         if let Some(key) = self.library.track(track_id).map(|t| t.stable_key()) {
+                            self.online_lyrics.insert_key(key, lyrics);
+                        }
+                    } else {
+                        // Same "yt:<id>" persistence as the Found arm.
+                        if let Some(key) = self.lyrics_fetch_key.clone() {
                             self.online_lyrics.insert_key(key, lyrics);
                         }
                     }
@@ -10016,6 +10159,7 @@ impl eframe::App for PlayerApp {
         self.poll_banners(ctx);
         self.poll_yt_search();
         self.poll_artist_fetches();
+        self.poll_artist_headers();
         self.poll_artist_albums();
         self.poll_album_detail();
         self.poll_album_atv();
@@ -12252,10 +12396,22 @@ ui.add_space(8.0);
                         );
                     }
                     crate::lyrics::Lyrics::Searching => {
-                        ui.label(
-                            RichText::new("Searching online lyrics...")
-                                .color(TEXT_MUTED),
-                        );
+                        // "Searching" while the transport is NOT playing
+                        // means the fetch is held by the Playing-only
+                        // gate (paused restore) — nothing is actually
+                        // running, so don't claim otherwise.
+                        let paused_pending = self.player.transport != Transport::Playing;
+                        if paused_pending {
+                            ui.label(
+                                RichText::new("Press Play to load lyrics")
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Searching online lyrics...")
+                                    .color(TEXT_MUTED),
+                            );
+                        }
                     }
                     crate::lyrics::Lyrics::Error(err) => {
                         ui.label(RichText::new(err).small().color(TEXT_MUTED));

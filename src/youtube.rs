@@ -4381,7 +4381,7 @@ pub fn fetch_artist_albums(
     // videos/mixes, which is why Charlie Puth previously showed "No albums
     // found".
     if let Ok((browse_id, _avatar)) = innertube_artist_browse_id(&artist) {
-        if let Ok(data) = innertube_artist_browse(&browse_id, &artist, None) {
+        if let Ok(data) = innertube_artist_browse(&browse_id, &artist, None, None) {
             if !data.album_releases.is_empty() {
                 return Ok(data.album_releases);
             }
@@ -4635,6 +4635,7 @@ fn innertube_artist_browse(
     browse_id: &str,
     artist: &str,
     search_avatar_url: Option<String>,
+    mut on_header: Option<&mut dyn FnMut(ArtistProfileData)>,
 ) -> Result<ArtistProfileData, String> {
     const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
     let body = serde_json::json!({
@@ -4928,6 +4929,17 @@ fn innertube_artist_browse(
     // pull the complete official songs list (50-100+ tracks). No bottom
     // endpoint (or too few rows) -> fall back to one InnerTube
     // Songs-filter search.
+    //
+    // STAGED LOAD: the header (banner / avatar / subscribers) and the
+    // Popular preview rows are ALREADY parsed at this point. When
+    // `on_header` is Some, it is called HERE — before the sequential
+    // continuation POST — so the UI can render the hero and preview rows
+    // while stage 2 runs in the background. When None, behavior is
+    // identical to the old monolithic fetch (used by tests / other
+    // callers).
+    if let Some(on_header) = &mut on_header {
+        on_header(data.clone());
+    }
     if songs_full.is_some() || data.top_tracks.len() < 15 {
         const BROWSE_ENDPOINT: &str =
             "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
@@ -5586,13 +5598,30 @@ pub fn resolve_one_track_atv(
     Some((row.id, row.duration_secs))
 }
 
-pub fn fetch_artist_profile(cmd: &CommandTemplate, artist_name: &str) -> ArtistProfileData {
+/// Staged artist profile fetch: identical to `fetch_artist_profile`, but
+/// when `on_header` is Some it is invoked the moment the channel browse
+/// (step 3) completes — carrying banner URL, avatar, subscriber count, and
+/// the ~5-row Popular preview — BEFORE the sequential full-songs
+/// continuation (step 4) starts. The UI renders the hero immediately and
+/// downloads banner/avatar images in parallel with stage 2. The returned
+/// `ArtistProfileData` is always the COMPLETE profile (never persist a
+/// preview-only entry as finished).
+pub fn fetch_artist_profile_staged(
+    cmd: &CommandTemplate,
+    artist_name: &str,
+    mut on_header: Option<&mut dyn FnMut(ArtistProfileData)>,
+) -> ArtistProfileData {
     let artist = clean_topic_artist(artist_name);
+    // Take the callback out of the Option by value so it can move into the
+    // browse call (avoids reborrow lifetime issues with early returns).
+    let on_header = on_header.take();
     // PRIMARY: InnerTube artist browse (HTTPS, no yt-dlp) — avatar, banner,
     // subscriber count, official Songs shelf (zero MVs / fan uploads) and
     // Albums / Singles & EPs shelves in two fast POSTs.
     if let Ok((browse_id, search_avatar)) = innertube_artist_browse_id(&artist) {
-        if let Ok(mut data) = innertube_artist_browse(&browse_id, &artist, search_avatar.clone()) {
+        if let Ok(mut data) =
+            innertube_artist_browse(&browse_id, &artist, search_avatar.clone(), on_header)
+        {
             if data.avatar_url.is_none() {
                 data.avatar_url = search_avatar;
             }
