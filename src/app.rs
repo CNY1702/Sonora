@@ -2992,8 +2992,27 @@ impl PlayerApp {
         if self.fullscreen_active {
             return;
         }
+        // MINIMIZED GUARD: on Windows a minimized window reports an inner
+        // size of 0x0 (winit signals minimize via a zero-size Resized).
+        // Without this check the geometry tracker happily persisted
+        // width=0/height=0 to playback_state.json; the restore clamps
+        // those to min 820x560, but the saved position can point off-screen
+        // — and with the .max() clamps fighting a 0-size + the DWM restore
+        // path, the next launch could come up in a broken frame. The user
+        // experienced reopen "closing" from this corrupted geometry.
+        // Skip while minimized (or any degenerate size) and keep the last
+        // good values.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized {
+            return;
+        }
         let vp = ctx.input(|i| i.viewport().clone());
         let size = ctx.content_rect().size();
+        // Degenerate-size guard (belt and braces): 0/near-zero content
+        // means the window is in a transient/minimized state — never save.
+        if size.x < 100.0 || size.y < 100.0 {
+            return;
+        }
         let maximized = vp.maximized.unwrap_or(false);
         let (x, y) = match vp.outer_rect {
             Some(rect) => (rect.left(), rect.top()),
@@ -10630,6 +10649,18 @@ impl PlayerApp {
                 // momentarily collapse the container height. One id per
                 // page keeps each page's offset independent and stable.
                 let scroll_id = format!("page_scroll_{:?}", self.page);
+                // PLAYLIST DETAIL DE-NESTING: when a playlist's two-column
+                // detail view is open, the OUTER page ScrollArea must not
+                // own a scrollbar — its tracklist barely overflows, so its
+                // thumb renders nearly full-height on the shared right
+                // edge, and hovering that edge grabbed the OUTER bar
+                // instead of the inner track-list scrollbar (making it
+                // impossible to drag the list to the bottom). The detail
+                // view renders its own full-height inner ScrollArea (see
+                // playlist_detail_page), so for this page the outer area
+                // becomes a plain non-scrolling container (scroll bar
+                // hidden + wheel/drag disabled) and exactly ONE vertical
+                // scrollbar exists on the right edge.
                 // Home "Your Playlists" card drag support: when the press
                 // ORIGINATED inside a showcase card (and NOT on its green
                 // play button), disable DRAG-to-scroll for the gesture so
@@ -10656,17 +10687,36 @@ impl PlayerApp {
                         | egui::scroll_area::ScrollSource::SCROLL_BAR
                         | egui::scroll_area::ScrollSource::DRAG
                 };
-                egui::ScrollArea::vertical()
+                // De-nesting (see comment above): on the playlist detail
+                // page the outer area never scrolls and never shows a bar,
+                // so the inner track-list scrollbar is the ONLY one on the
+                // right edge.
+                let playlist_detail_open = self.page == Page::Playlists
+                    && self
+                        .detail_playlist
+                        .as_deref()
+                        .is_some_and(|name| {
+                            self.library
+                                .playlists
+                                .iter()
+                                .any(|p| p.name == name)
+                        });
+                let mut outer_area = egui::ScrollArea::vertical()
                     .id_salt(scroll_id)
-                    .auto_shrink([false, false])
-                    .scroll_source(scroll_source)
-                    // Never auto-hide the scrollbar: a floating bar that
-                    // fades out on click looked like the scrollbar
-                    // "disappearing" on the Search Results page.
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                    )
-                    .show(ui, |ui| {
+                    .auto_shrink([false, false]);
+                if playlist_detail_open {
+                    outer_area = outer_area.scroll_source(egui::scroll_area::ScrollSource::NONE);
+                } else {
+                    outer_area = outer_area
+                        .scroll_source(scroll_source)
+                        // Never auto-hide the scrollbar: a floating bar that
+                        // fades out on click looked like the scrollbar
+                        // "disappearing" on the Search Results page.
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        );
+                }
+                outer_area.show(ui, |ui| {
                         // Disable floating auto-hide entirely: the bar is a
                         // persistent, always-interactable track so clicking
                         // it (or any song row) never makes it vanish.
