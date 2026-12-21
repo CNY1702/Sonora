@@ -535,8 +535,18 @@ pub struct PlayerApp {
     /// Registry of online (YouTube) tracks referenced by liked keys or
     /// playlists, keyed by "yt:<video id>".
     online_tracks: std::collections::HashMap<String, crate::youtube::OnlineTrack>,
+    /// Re-entrancy guard for `apply_saved_state`: while true, `save_state`
+    /// is a no-op (a mid-restore save would write favorites/online_tracks
+    /// before the restore loops populate them — the cause of the wiped
+    /// Liked Songs on reopen).
+    restoring_state: bool,
     /// Liked online track video ids (parallel to `favorites` for locals).
-    online_liked: std::collections::HashSet<String>,
+    /// Deliberately a VEC in insertion (like) order, NOT a HashSet: a
+    /// HashSet's per-process RandomState hashing randomized the Liked Songs
+    /// page order on every reopen. All iteration (persist, Liked page,
+    /// queue build) must preserve this order; membership checks use
+    /// `contains` (linear scan is fine at liked-list sizes).
+    online_liked: Vec<String>,
     /// Online result whose "+" add-to-playlist menu is open (video id).
     online_add_menu: Option<String>,
     /// Paginated online search results: pages[0] is the initial search,
@@ -691,7 +701,24 @@ pub struct PlayerApp {
     /// of the last track a lyrics fetch was (or will be) issued for. Set
     /// IMMEDIATELY BEFORE spawning the thread, so a fetch can never fire
     /// twice for the same song no matter how many frames run.
+    /// Track ids already healed (or failed healing) this session, with
+    /// attempt counts. A failed heal retries only when its count is under
+    /// HEAL_MAX_ATTEMPTS — a permanently bad id can never spin the heal
+    /// loop forever.
+    heal_attempts: std::collections::HashMap<String, u32>,
     lyrics_fetched_key: Option<String>,
+    /// Session-level lyrics attempt guard: every track identity (stable key
+    /// or "yt:<id>") gets AT MOST ONE lyrics fetch attempt per session —
+    /// Found/Plain/NotFound/Error all count. Without this, a rejected
+    /// fetch (e.g. the CJK gate rejecting an English-only match) whose
+    /// metadata later healed re-fired the whole pipeline including the
+    /// yt-dlp .vtt subtitle tier, once per metadata change — the launch
+    /// yt-dlp process flood.
+    lyrics_attempted: std::collections::HashSet<String>,
+    /// Identity of the currently in-flight lyrics fetch; consumed into
+    /// `lyrics_attempted` when its outcome arrives (so a dispatch failure
+    /// or slot timeout never permanently poisons the track).
+    pending_lyrics_attempt_id: Option<String>,
     /// Monotonic id of the latest lyrics request; carried in the channel
     /// message and compared on arrival so stale/out-of-order responses
     /// (from a superseded request) are dropped instead of overwriting the
@@ -1029,7 +1056,8 @@ impl Default for PlayerApp {
             yt_downloading: std::collections::HashSet::new(),
             yt_saved: std::collections::HashSet::new(),
             online_tracks: std::collections::HashMap::new(),
-            online_liked: std::collections::HashSet::new(),
+            online_liked: Vec::new(),
+            restoring_state: false,
             online_add_menu: None,
             search_pages: Vec::new(),
             search_page_index: 0,
@@ -1058,6 +1086,9 @@ impl Default for PlayerApp {
             active_track_key: None,
             lyrics_fetch_key: None,
             lyrics_fetched_key: None,
+            lyrics_attempted: std::collections::HashSet::new(),
+            pending_lyrics_attempt_id: None,
+            heal_attempts: std::collections::HashMap::new(),
             lyrics_request_id: 0,
             online_now_playing: None,
             recommender: crate::recommend::RecommendationEngine::default(),
@@ -1465,7 +1496,23 @@ impl PlayerApp {
             last_radio_station_id: self.radio_active_station.as_ref().map(|s| s.id.clone()),
             last_radio_playing: self.radio_should_play,
             lyrics,
+            lyrics_cache_version: crate::persist::LYRICS_CACHE_VERSION,
             followed_artists: self.followed_artists.clone(),
+        }
+    }
+
+    /// Insert a video id at the tail of the liked list (no-op if already
+    /// liked) — keeps the Liked Songs order stable, oldest like first.
+    fn like_online(&mut self, video_id: &str) {
+        if !self.online_liked.iter().any(|id| id == video_id) {
+            self.online_liked.push(video_id.to_owned());
+        }
+    }
+
+    /// Remove a video id from the liked list (no-op if absent).
+    fn unlike_online(&mut self, video_id: &str) {
+        if let Some(pos) = self.online_liked.iter().position(|id| id == video_id) {
+            self.online_liked.remove(pos);
         }
     }
 
@@ -1482,11 +1529,11 @@ impl PlayerApp {
         if let Some(video_id) = video_id {
             // Online track: like keyed by "yt:<id>".
             if self.online_liked.contains(&video_id) {
-                self.online_liked.remove(&video_id);
+                self.unlike_online(&video_id);
             } else if let Some(t) = track {
                 self.online_tracks
                     .insert(format!("yt:{}", video_id), t.clone());
-                self.online_liked.insert(video_id.clone());
+                self.like_online(&video_id);
                 // Taste model: a like is the strongest positive signal.
                 self.recommender.record_like(&t.channel, &format!("yt:{}", t.id));
                 self.recommender.save();
@@ -1508,7 +1555,13 @@ impl PlayerApp {
     }
 
     /// Write the current state to disk (called after every relevant change).
+    /// Suppressed entirely while `apply_saved_state` is mid-restore: a save
+    /// at that moment writes an emptied liked list / online registry (the
+    /// wipe-Liked-Songs bug) — one consistent save fires when restore ends.
     fn save_state(&self) {
+        if self.restoring_state {
+            return;
+        }
         crate::persist::save_state(&self.build_state());
     }
 
@@ -2622,50 +2675,42 @@ impl PlayerApp {
                 // queue with a single-track view queue (the actual cause
                 // of the lost green highlight after reopening).
                 self.begin_queue_navigation();
-                if self.stream_prefetch.peek_fresh(&track.id).is_some() {
-                    // A valid URL is already seeded: restore the stream
-                    // (paused — see below) so Play is instant. The resume
-                    // flag is always false: Sonora now starts PAUSED on
-                    // reopen, even when the session was playing at exit.
-                    self.pending_stream_seek = Some((position_secs, false));
-                    self.stream_buffering = true;
-                    self.play_online_track(
-                        track.id.clone(),
-                        track.title.clone(),
-                        track.channel.clone(),
-                        track.duration_secs,
-                    );
-                } else {
-                    // Paused at exit and no cached URL: restore the session
-                    // metadata WITHOUT dispatching a stream (no "Loading
-                    // stream..." spinner in the bottom bar), and pre-resolve
-                    // the stream silently in the background so Play starts
-                    // fast when the user actually presses it. Parking the
-                    // player presets the metadata duration + saved position
-                    // so the seek bar shows 3:10 at the saved spot instead
-                    // of 0:00/0:00 (the parked_restart hook re-dispatches
-                    // the stream and seeks back on the first Play).
-                    self.player.park_restored_stream(
-                        std::time::Duration::from_secs(u64::from(track.duration_secs)),
-                        position,
-                    );
-                    // The first Play must re-dispatch the parked stream (a
-                    // transport-guarded play() would silently no-op on the
-                    // Stopped sink); the update() hook consumes this.
-                    self.pending_parked_restart = true;
-                    self.online_now_playing = Some(track.clone());
-                    self.active_track_key = Some(format!("yt:{}", track.id));
-                    if let Some((cmd, _)) = self.ytdlp.clone() {
-                        self.stream_prefetch.start(&cmd, &track.id);
-                    }
-                }
+                // ALWAYS start parked on reopen — metadata + saved position
+                // only, no stream dispatch, no yt-dlp, no audio output (the
+                // start-paused-on-reopen rule). A freshly cached URL (if
+                // any) STAYS in the prefetch cache, so the parked-restart
+                // hook's dispatch on the first Play resolves instantly; the
+                // previous cached-URL branch opened the stream (progressive
+                // download + decoder) at launch, which auto-resumed output
+                // work the user never asked for. Parking presets the
+                // metadata duration + saved position so the seek bar shows
+                // 3:10 at the saved spot instead of 0:00/0:00.
+                self.player.park_restored_stream(
+                    std::time::Duration::from_secs(u64::from(track.duration_secs)),
+                    position,
+                );
+                // Close the silent-restore window opened at the top of this
+                // function: parking appends nothing, so the seek/volume
+                // restore must happen HERE. Leaving the window open kept
+                // silent_restore=true for the whole session — the next user
+                // click's stream was appended PAUSED + VOLUME 0.0
+                // (play_audio_stream's silent_restore branch), which is
+                // exactly the "clicked a song, no autoplay + silence until
+                // the volume slider fired" regression.
+                self.player.finish_silent_restore(position);
+                // The first Play must re-dispatch the parked stream (a
+                // transport-guarded play() would silently no-op on the
+                // Stopped sink); the update() hook consumes this.
+                self.pending_parked_restart = true;
+                self.online_now_playing = Some(track.clone());
+                self.active_track_key = Some(format!("yt:{}", track.id));
                 self.end_queue_navigation();
             }
         }
-        // Warm the restored queue's next track so `Next ⏭` is ready
-        // immediately after startup (also covers the end-of-playlist
-        // next-playlist boundary).
-        self.spawn_next_stream_prefetch();
+        // Deliberately NO spawn_next_stream_prefetch() here: warming the
+        // restored queue's next track would spawn yt-dlp.exe immediately
+        // on launch. The next-track prefetch runs after actual playback
+        // starts instead (poll_yt_stream).
     }
 
     /// Restore persisted state: playlists, likes, volume, cached lyrics, and
@@ -2718,6 +2763,16 @@ impl PlayerApp {
     /// online-track registry — re-registering placeholders for playlist
     /// "yt:" keys the saved registry lost — and restores likes.
     fn apply_saved_state(&mut self, saved: &mut crate::persist::PersistedState) {
+        // Re-entrancy guard: add_or_rescan_folder (called below to rescan
+        // the saved folders) saves state when it registers a NEW source —
+        // but at this point favorites/online_liked/online_tracks are still
+        // EMPTY, so that mid-restore save wrote a state with playlists but
+        // zero liked keys / zero online registry. On the next launch every
+        // liked key failed to resolve (registry gone) and every playlist
+        // yt: key re-registered as a placeholder -> mass metadata heals.
+        // While the guard is up, saves are suppressed; ONE consistent save
+        // happens after the whole restore completes.
+        self.restoring_state = true;
         // Drop ghost "demo:<title>" keys left over from the removed built-in
         // demo library so playlists/likes never reference phantom tracks.
         for pl in &mut saved.playlists {
@@ -2826,7 +2881,8 @@ impl PlayerApp {
             if key.starts_with("yt:") {
                 let id = key.trim_start_matches("yt:").to_owned();
                 if self.online_tracks.contains_key(key) {
-                    self.online_liked.insert(id);
+                    // like_online dedupes, preserving first-seen order.
+                    self.like_online(&id);
                 }
             } else if let Some(track) = self.library.track_by_key(key) {
                 self.favorites.insert(track.id);
@@ -2871,8 +2927,14 @@ impl PlayerApp {
         // Auto-heal stale saved online entries (placeholder titles, raw
         // video ids, missing durations): queue background yt-dlp metadata
         // lookups that refresh the registry AND save it back to disk so the
-        // real song names persist forever.
+        // real song names persist forever. Runs AFTER the guard drops so a
+        // heal completion's save captures the fully restored state.
+        self.restoring_state = false;
         self.spawn_metadata_heals();
+        // One consistent post-restore save: stamps the current schema
+        // (lyrics_cache_version) and locks in the fully restored liked
+        // list / online registry atomically.
+        self.save_state();
     }
 
     /// True when a saved online track still shows raw/placeholder metadata
@@ -2885,22 +2947,46 @@ impl PlayerApp {
             || track.duration_secs == 0
     }
 
+    /// True when a title/channel pair is a raw YouTube upload (MV) rather
+    /// than clean album metadata: the title carries 《...》 CJK title marks
+    /// or an "Official MV / Music Video" marker. Such metadata must never
+    /// overwrite the clean album-row title shown to the user.
+    fn is_raw_mv_metadata(title: &str, _channel: &str) -> bool {
+        let t = title.to_lowercase();
+        title.contains('《') || t.contains("official mv") || t.contains("official music video")
+    }
+
     /// Spawn one background `yt-dlp --dump-json` metadata lookup for every
     /// registered online track that needs healing. Each completion channel
     /// message applies the fresh title/artist/duration/thumbnail to the
     /// registry (and to any queue copies) and saves `state.json` back to
     /// disk immediately. No-op when yt-dlp is missing or nothing is stale.
+    /// Hard-capped at MAX_CONCURRENT_HEALS in-flight threads (the threads
+    /// themselves further serialize on the global yt-dlp slot, so at most
+    /// one yt-dlp runs at a time — the cap bounds thread/memory usage, the
+    /// slot bounds processes).
     fn spawn_metadata_heals(&mut self) {
         let Some((cmd, _)) = self.ytdlp.clone() else {
             return;
         };
+        /// Cap on simultaneously queued heal threads. All actual yt-dlp
+        /// work funnels through the global 1-background-process slot, so
+        /// this only bounds idle waiting threads.
+        const MAX_CONCURRENT_HEALS: usize = 4;
+        // Starvation guard: while a track is actively PLAYING, background
+        // heals would occupy the single yt-dlp slot that a lyrics .vtt
+        // fetch needs — the lyrics panel would hang on "Searching..." for
+        // the full slot-queue timeout. Heals run only while paused/stopped.
+        if self.player.transport == Transport::Playing {
+            return;
+        }
         let stale: Vec<String> = self
             .online_tracks
             .values()
             .filter(|t| Self::track_needs_heal(t))
             .map(|t| t.id.clone())
             .collect();
-        for id in stale {
+        for id in stale.into_iter().take(MAX_CONCURRENT_HEALS) {
             self.spawn_metadata_heal(&cmd, &id);
         }
     }
@@ -2916,6 +3002,15 @@ impl PlayerApp {
         cmd: &crate::youtube::CommandTemplate,
         id: &str,
     ) {
+        // Per-session attempt cap: a permanently unhealable id gets at
+        // most HEAL_MAX_ATTEMPTS tries total, so the rolling queue below
+        // can never spin on it forever.
+        const HEAL_MAX_ATTEMPTS: u32 = 2;
+        let attempts = self.heal_attempts.entry(id.to_owned()).or_insert(0);
+        if *attempts >= HEAL_MAX_ATTEMPTS {
+            return;
+        }
+        *attempts += 1;
         if let Some(existing) = self.online_tracks.get(&format!("yt:{id}")) {
             if !Self::track_needs_heal(existing) {
                 return;
@@ -3002,11 +3097,33 @@ impl PlayerApp {
                     continue;
                 }
             }
+            // MV-title guard: a heal fetches the RAW uploader title
+            // ("側田 Justin Lo - 《美麗之最》Official MV") which must never
+            // REPLACE a clean album metadata (or MV-metadata) title that the
+            // user already sees on the row. A heal's output is only adopted
+            // when the existing entry was a true placeholder.
+            let raw_mv_title = track.title.contains("《") || track.title.contains("MV");
+            let existing = self.online_tracks.get(&key);
+            if raw_mv_title {
+                match existing {
+                    Some(existing) if !Self::track_needs_heal(existing) => {
+                        continue;
+                    }
+                    None => continue,
+                    _ => {}
+                }
+            }
             self.online_tracks.insert(key.clone(), track.clone());
             // Mirror the fix into the now-playing entry so the bottom bar
-            // shows the healed title right away.
+            // shows the healed title right away — ONLY when the now-playing
+            // title is itself a placeholder. A clean album-row title set by
+            // play_online_track ("美麗之最 - The Most Beautiful" / "Justin
+            // Lo") must survive playback untouched.
             if let Some(np) = &mut self.online_now_playing {
-                if np.id == track.id {
+                if np.id == track.id
+                    && (Self::track_needs_heal(np)
+                        || Self::is_raw_mv_metadata(&np.title, &np.channel))
+                {
                     *np = track.clone();
                 }
             }
@@ -3022,6 +3139,27 @@ impl PlayerApp {
         }
         if healed {
             self.save_state();
+            // Rolling heal queue: a success frees a heal slot, so queue the
+            // next still-stale track (the initial dispatch was capped at
+            // MAX_CONCURRENT_HEALS). The global yt-dlp slot serializes the
+            // actual processes; per-id attempt caps prevent infinite loops.
+            // Skipped while a track is playing (same starvation guard as
+            // spawn_metadata_heals — never compete with a lyrics .vtt
+            // fetch); it re-runs at the next pause/launch.
+            if self.player.transport != Transport::Playing {
+                if let Some((cmd, _)) = self.ytdlp.clone() {
+                    let next: Vec<String> = self
+                        .online_tracks
+                        .values()
+                        .filter(|t| Self::track_needs_heal(t))
+                        .map(|t| t.id.clone())
+                        .take(1)
+                        .collect();
+                    for id in next {
+                        self.spawn_metadata_heal(&cmd, &id);
+                    }
+                }
+            }
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
             }
@@ -3082,11 +3220,39 @@ impl PlayerApp {
         let Some((title, artist, duration_secs, is_online)) = candidate else {
             return;
         };
+        // Gate 0: NEVER dispatch lyrics (which can spawn a yt-dlp .vtt
+        // subtitle fetch) while a restored session is still parked / the
+        // transport isn't playing — lyrics fetch on a paused-at-launch
+        // track was part of the startup yt-dlp flood.
+        if self.player.transport != Transport::Playing {
+            return;
+        }
         // Gate 2: never query with raw video ids / empty metadata.
         if Self::is_raw_video_id_title(&title)
             || artist.trim().is_empty()
             || artist == "Unknown artist"
         {
+            return;
+        }
+        // Gate 2b: session-level attempt guard — one fetch attempt per
+        // track identity, regardless of outcome (Found, NotFound, gate
+        // rejection, or error). Identity is the stable key ("yt:<id>" for
+        // online), NOT the (title, artist) pair: a metadata heal that
+        // renames the track must not re-arm a rejected fetch.
+        let attempt_id = if is_online {
+            format!(
+                "yt:{}",
+                self.online_now_playing
+                    .as_ref()
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default()
+            )
+        } else {
+            self.current_track()
+                .map(|t| t.stable_key())
+                .unwrap_or_default()
+        };
+        if !attempt_id.is_empty() && self.lyrics_attempted.contains(&attempt_id) {
             return;
         }
         // Gate 3: this exact (title, artist) already fetched — no-op.
@@ -3095,7 +3261,10 @@ impl PlayerApp {
             return;
         }
         // Stamp the dedup key and bump the request id BEFORE spawning so
-        // the fetch can never double-fire across frames.
+        // the fetch can never double-fire across frames. NOTE: the
+        // session-level `lyrics_attempted` entry is stamped only when the
+        // outcome ARRIVES (poll_online_lyrics) — a transient slot timeout
+        // or dispatch failure must not permanently poison the track.
         self.lyrics_fetched_key = Some(key);
         self.lyrics_request_id += 1;
         let request_id = self.lyrics_request_id;
@@ -3110,6 +3279,15 @@ impl PlayerApp {
                 self.spawn_online_lyrics_fetch(&track, request_id);
             }
         }
+        // Pending attempt identity: stamped into `lyrics_attempted` by
+        // poll_online_lyrics when the outcome arrives (success, NotFound,
+        // or error all consume the attempt; a dispatch that never ran
+        // doesn't).
+        self.pending_lyrics_attempt_id = if attempt_id.is_empty() {
+            None
+        } else {
+            Some(attempt_id)
+        };
     }
 
     /// Explicit user navigation to a page: push a history entry (truncating
@@ -3394,6 +3572,13 @@ impl PlayerApp {
             // Ignore entirely — do not repaint, do not reset dedup state.
             if request_id != self.lyrics_request_id {
                 continue;
+            }
+            // The outcome arrived: consume the session attempt (success,
+            // NotFound, and error all count — a transient slot timeout
+            // inside the fetch already resolved to an Error outcome, so
+            // this never leaves the spinner hanging OR infinitely retrying).
+            if let Some(attempt_id) = self.pending_lyrics_attempt_id.take() {
+                self.lyrics_attempted.insert(attempt_id);
             }
             // u32::MAX marks fetches for online (YouTube) tracks, which have
             // no library entry; apply them whenever an online track plays.
@@ -3862,6 +4047,10 @@ impl PlayerApp {
     fn play_online_track(&mut self, video_id: String, title: String, channel: String, duration_secs: u32) {
         // Any normal playback tears down radio state.
         self.stop_radio();
+        // A new play supersedes any parked restored-session restart: without
+        // this, the update() hook would re-dispatch the OLD parked track
+        // once this new track set the transport to Playing.
+        self.pending_parked_restart = false;
         // A new foreground click supersedes any in-flight background
         // resolve (previous click's stream resolve, queue-next prefetch):
         // bump the resolve generation so those yt-dlp processes are
@@ -4078,10 +4267,19 @@ impl PlayerApp {
         // YouTube titles often embed the real artist ("*NSYNC - Bye Bye Bye
         // (Lyrics)..."): when a hyphen split exists, use the embedded pair;
         // otherwise fall back to the channel name as the artist.
+        // BILINGUAL GUARD: for "CJKTitle - LatinTitle" album rows the split
+        // above would treat the CJK half as the ARTIST and search the bare
+        // Latin subtitle — the wrong-song trap. When the split's "artist"
+        // half contains CJK, keep the FULL original title + real channel
+        // artist and let fetch_online's bilingual branch handle it.
         let (clean_title, clean_artist) =
             match crate::lyrics::split_artist_song_public(title) {
-                Some((embedded_artist, song)) => (song, embedded_artist),
-                None => (title.to_owned(), artist.to_owned()),
+                Some((embedded_artist, song))
+                    if !crate::lyrics::has_cjk_public(&embedded_artist) =>
+                {
+                    (song, embedded_artist)
+                }
+                _ => (title.to_owned(), artist.to_owned()),
             };
         let duration = std::time::Duration::from_secs(u64::from(duration_secs));
         let video_id = video_id.to_owned();
@@ -5388,9 +5586,12 @@ impl PlayerApp {
                     return;
                 }
                 // A parked restored-session stream (metadata + position
-                // preset, no decoder) plays through the parked-restart
-                // hook: the transport-guarded play() below would no-op.
+                // preset, no decoder) plays through resume_parked_stream:
+                // the transport-guarded play() would no-op on the Stopped
+                // sink. This is the ONLY trigger for the parked restart —
+                // an explicit user play, never the startup path.
                 if self.pending_parked_restart && self.online_now_playing.is_some() {
+                    self.resume_parked_stream();
                     return;
                 }
                 let something_loaded = self.current_track_id.is_some()
@@ -7672,11 +7873,11 @@ impl PlayerApp {
                 }
                 OnlineRowAction::ToggleLike => {
                     if self.online_liked.contains(&result.id) {
-                        self.online_liked.remove(&result.id);
+                        self.unlike_online(&result.id);
                     } else {
                         self.online_tracks
                             .insert(format!("yt:{}", result.id), result.clone());
-                        self.online_liked.insert(result.id.clone());
+                        self.like_online(&result.id.clone());
                         // Taste model: a like is the strongest positive signal.
                         self.recommender
                             .record_like(&result.channel, &format!("yt:{}", result.id));
@@ -7811,11 +8012,11 @@ impl PlayerApp {
                 }
                 OnlineRowAction::ToggleLike => {
                     if self.online_liked.contains(&result.id) {
-                        self.online_liked.remove(&result.id);
+                        self.unlike_online(&result.id);
                     } else {
                         self.online_tracks
                             .insert(format!("yt:{}", result.id), result.clone());
-                        self.online_liked.insert(result.id.clone());
+                        self.like_online(&result.id.clone());
                         // Taste model: a like is the strongest positive signal.
                         self.recommender
                             .record_like(&result.channel, &format!("yt:{}", result.id));
@@ -8982,11 +9183,15 @@ impl eframe::App for PlayerApp {
             }
         }
 
-        // Parked restored-session stream: if something set the transport to
-        // Playing (or the parked player left Stopped), re-dispatch the real
-        // stream once, silently, and seek back to the saved position.
+        // Parked restored-session stream: re-dispatch the real stream ONLY
+        // when the user actually asked to play (some path set the transport
+        // to Playing while the sink is still parked Stopped — play() would
+        // silently no-op). A bare `pending_parked_restart` flag alone must
+        // NEVER trigger this, or Sonora would auto-resolve the stream and
+        // auto-resume output on launch instead of starting paused.
         if self.pending_parked_restart
             && self.online_now_playing.is_some()
+            && self.player.transport == Transport::Playing
         {
             self.resume_parked_stream();
         }
@@ -12620,7 +12825,11 @@ ui.add_space(8.0);
                     let left_time = if self.seek_bar_dragging {
                         format_duration(preview_secs)
                     } else {
-                        format_duration(self.player.position())
+                        // Clamp to the displayed total: shelf metadata can
+                        // understate the real decoded length (3:58 audio vs
+                        // 3:55 label), and an elapsed value past the total
+                        // lets the readout disagree with the thumb position.
+                        format_duration(self.player.position().min(total_duration))
                     };
                     ui.painter().text(
                         Pos2::new(bar_left - 8.0, bar_y),
@@ -13123,6 +13332,78 @@ fn truncate(s: &str, max_chars: f32) -> String {
         let cut: String = s.chars().take(max - 1).collect();
         format!("{cut}…")
     }
+}
+
+/// Pixel-accurate one-line truncation with an ellipsis. The char-count
+/// heuristic in `truncate` assumes ~7 px per glyph, but full-width CJK
+/// glyphs render at ~2x that width, so mixed "CJK - English" titles
+/// overflow their boxes. This measures the real laid-out galley width and
+/// trims whole graphemes until the text fits `max_width`, guaranteeing the
+/// result never spills past a container edge.
+fn truncate_px(
+    ui: &egui::Ui,
+    text: &str,
+    max_width: f32,
+    font_id: FontId,
+) -> String {
+    if text.is_empty() || max_width <= 0.0 {
+        return String::new();
+    }
+    let painter = ui.painter();
+    let full = painter.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text.to_owned();
+    }
+    // Binary search the longest prefix that fits, then append the ellipsis
+    // (verified to fit inside the budget — the search never returns a
+    // prefix wider than max_width - ellipsis width).
+    let ellipsis = painter.layout_no_wrap("…".to_owned(), font_id.clone(), Color32::WHITE);
+    let budget = (max_width - ellipsis.size().x).max(0.0);
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate: String = chars[..mid].iter().collect();
+        let galley =
+            painter.layout_no_wrap(candidate, font_id.clone(), Color32::WHITE);
+        if galley.size().x <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut prefix: String = chars[..lo].iter().collect();
+    // Trim trailing whitespace so the ellipsis doesn't follow a space.
+    while prefix.ends_with(char::is_whitespace) {
+        prefix.pop();
+    }
+    prefix.push('…');
+    prefix
+}
+
+/// Laid-out pixel width of a single-line string at the given font.
+fn fitted_width(ui: &egui::Ui, text: &str, font_id: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font_id, Color32::WHITE)
+        .size()
+        .x
+}
+
+/// Radio station-name sanity filter. Rejects:
+/// - the literal spam tag "ad3000" (case-insensitive, anywhere in the name)
+/// - blank / whitespace-only names
+/// - names containing raw line breaks or tabs (\n, \r, \t)
+/// - abnormally long spam names (more than 80 characters)
+fn is_valid_station_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        return false;
+    }
+    if name.contains(['\n', '\r', '\t']) {
+        return false;
+    }
+    !name.to_lowercase().contains("ad3000")
 }
 
 // ---------------------------------------------------------------------------
@@ -14699,11 +14980,11 @@ impl PlayerApp {
                     ProfileTrack::Online(row) => {
                         let online = &row.track;
                         if self.online_liked.contains(&online.id) {
-                            self.online_liked.remove(&online.id);
+                            self.unlike_online(&online.id);
                         } else {
                             self.online_tracks
                                 .insert(format!("yt:{}", online.id), online.clone());
-                            self.online_liked.insert(online.id.clone());
+                            self.like_online(&online.id.clone());
                         }
                         self.save_state();
                     }
@@ -15103,10 +15384,18 @@ impl PlayerApp {
                         }
                     }
                     let text_left = cover_rect.right() + 12.0;
+                    // Title is pixel-truncated so a mixed CJK/English name
+                    // never touches the card's right inner border (14 px
+                    // padding reserved past the text edge).
                     ui.painter().text(
                         Pos2::new(text_left, rect.center().y - 12.0),
                         Align2::LEFT_CENTER,
-                        truncate(&release.title, (rect.right() - 16.0 - text_left) / 7.0),
+                        truncate_px(
+                            ui,
+                            &release.title,
+                            rect.right() - 14.0 - text_left,
+                            FontId::proportional(14.5),
+                        ),
                         FontId::proportional(14.5),
                         TEXT,
                     );
@@ -15496,11 +15785,11 @@ impl PlayerApp {
                 }
                 ArtistRowAction::ToggleLike => {
                     if self.online_liked.contains(&track.id) {
-                        self.online_liked.remove(&track.id);
+                        self.unlike_online(&track.id);
                     } else {
                         self.online_tracks
                             .insert(format!("yt:{}", track.id), track.clone());
-                        self.online_liked.insert(track.id.clone());
+                        self.like_online(&track.id.clone());
                     }
                     self.save_state();
                 }
@@ -15644,7 +15933,8 @@ impl PlayerApp {
                 self.favorites.contains(&track.id)
             } else {
                 self.online_liked
-                    .contains(key.trim_start_matches("yt:"))
+                    .iter()
+                    .any(|id| id == key.trim_start_matches("yt:"))
             };
             let heart_center = Pos2::new(row_rect.right() - 60.0, cy);
             let heart_rect = Rect::from_center_size(heart_center, Vec2::splat(30.0));
@@ -16587,12 +16877,12 @@ impl PlayerApp {
                 }
                 OnlineRowAction::ToggleLike => {
                     if self.online_liked.contains(&result.id) {
-                        self.online_liked.remove(&result.id);
+                        self.unlike_online(&result.id);
                     } else {
                         // Remember the track so the like resolves later.
                         self.online_tracks
                             .insert(format!("yt:{}", result.id), result.clone());
-                        self.online_liked.insert(result.id.clone());
+                        self.like_online(&result.id.clone());
                     }
                     self.save_state();
                 }
@@ -17279,7 +17569,7 @@ impl PlayerApp {
                     );
                 }
                 OnlineRowAction::ToggleLike => {
-                    self.online_liked.remove(&online.id);
+                    self.unlike_online(&online.id);
                     self.save_state();
                 }
                 OnlineRowAction::AddToPlaylist => {
@@ -17599,10 +17889,18 @@ impl PlayerApp {
         ui.add_space(12.0);
 
         // --- Station cards grid ---
+        // Spam filter: drop stations whose name is literally "ad3000"
+        // (case-insensitive, the spammy synthetic ad-station tag that shows
+        // up in radio-browser MY listings), blank, whitespace-contaminated
+        // (\n / \r / \t), or abnormally long (> 80 chars — channel dumps /
+        // station-spam rows). No literal "ad3000" entry exists in the
+        // curated list or codebase; these names only arrive via the
+        // radio-browser refresh results.
         let stations: Vec<crate::radio::RadioStation> = self
             .radio_manager
             .stations
             .iter()
+            .filter(|s| is_valid_station_name(&s.name))
             .filter(|s| {
                 self.radio_language_filter == "All" || s.language == self.radio_language_filter
             })
@@ -17667,19 +17965,33 @@ impl PlayerApp {
                         Color32::from_rgba_unmultiplied(255, 105, 120, alpha),
                     );
                 }
-                // Station name: full width, readable (no mid-word cuts).
+                // Station name: pixel-truncated inside the card so even a
+                // long name that slipped past the filter can never stretch
+                // or spill past the card edge (19 px font, 18 px padding
+                // each side).
+                let name_font = FontId::proportional(19.0);
                 ui.painter().text(
                     Pos2::new(rect.left() + pad, rect.top() + 46.0),
                     Align2::LEFT_CENTER,
-                    &station.name,
-                    FontId::proportional(19.0),
+                    truncate_px(
+                        ui,
+                        &station.name,
+                        card_w - pad * 2.0,
+                        name_font.clone(),
+                    ),
+                    name_font,
                     TEXT,
                 );
-                // Genre line: full width, muted.
+                // Genre line: full width, muted (also truncated to the card).
                 ui.painter().text(
                     Pos2::new(rect.left() + pad, rect.top() + 70.0),
                     Align2::LEFT_CENTER,
-                    &station.genre,
+                    truncate_px(
+                        ui,
+                        &station.genre,
+                        card_w - pad * 2.0,
+                        FontId::proportional(12.0),
+                    ),
                     FontId::proportional(12.0),
                     TEXT_MUTED,
                 );
@@ -19548,12 +19860,25 @@ fn sidebar_playlist_card(
         paint_playlist_collage(ui.painter(), badge, playlist, collage_thumbs, 6.0);
         // Title: subtle green accent for the PLAYING playlist (so you can
         // tell which one is playing without a second gray selection box).
+        // Both lines are pixel-truncated strictly inside the space between
+        // the thumbnail and the × delete button (12 px gap before the ×
+        // zone) so a long CJK title can never overlap the × or escape the
+        // rounded highlight pill.
+        // Pixel-exact × anchored to the right edge of the fixed row_rect.
+        let close_rect = egui::Rect::from_center_size(
+            egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
+            egui::vec2(20.0, 20.0),
+        );
+        let text_left = badge.right() + 10.0;
+        let text_max_w = close_rect.left() - 12.0 - text_left;
         ui.painter().text(
-            Pos2::new(badge.right() + 10.0, row_rect.center().y - 9.0),
+            Pos2::new(text_left, row_rect.center().y - 9.0),
             Align2::LEFT_CENTER,
-            truncate(
+            truncate_px(
+                ui,
                 &playlist.name,
-                (row_hit_rect.right() - badge.right() - 10.0) / 7.0,
+                text_max_w,
+                FontId::proportional(14.0),
             ),
             FontId::proportional(14.0),
             if is_playing && !is_selected { ACCENT } else { TEXT },
@@ -19562,11 +19887,13 @@ fn sidebar_playlist_card(
         // overlaps at any text-size scale (the × occupies the rightmost
         // 28px of the row).
         ui.painter().text(
-            Pos2::new(badge.right() + 10.0, row_rect.center().y + 9.0),
+            Pos2::new(text_left, row_rect.center().y + 9.0),
             Align2::LEFT_CENTER,
-            truncate(
+            truncate_px(
+                ui,
                 &format!("Playlist • {} tracks", playlist.track_keys.len()),
-                ((row_rect.right() - 32.0) - (badge.right() + 10.0)) / 6.5,
+                text_max_w,
+                FontId::proportional(12.0),
             ),
             FontId::proportional(12.0),
             TEXT_FAINT,
@@ -19576,11 +19903,6 @@ fn sidebar_playlist_card(
         // pointer moved during the press).
         row_clicked = row_resp.clicked() && row_resp.drag_delta().length() < 4.0;
         drag_started = row_resp.drag_started();
-        // Pixel-exact × anchored to the right edge of the fixed row_rect.
-        let close_rect = egui::Rect::from_center_size(
-            egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
-            egui::vec2(20.0, 20.0),
-        );
         let close_resp = ui
             .interact(
                 close_rect,
@@ -20868,10 +21190,22 @@ fn playlist_detail_hero(
         ui.add_space(10.0);
     } else {
         let (title_rect, _) = ui.allocate_exact_size(Vec2::new(240.0, 30.0), Sense::hover());
+        // Truncate to the left column's inner width and paint the result
+        // LEFT-anchored inside a centered rect: a CENTER-aligned long CJK
+        // title grows both ways and its left edge (e.g. half of 側) clips
+        // past the column; measuring with truncate_px keeps the string
+        // inside 240 - 8 px and anchoring LEFT_CENTER keeps the first
+        // glyph fully visible.
+        let fitted = truncate_px(
+            ui,
+            &playlist.name,
+            title_rect.width() - 8.0,
+            FontId::proportional(22.0),
+        );
         ui.painter().text(
-            title_rect.center(),
-            Align2::CENTER_CENTER,
-            truncate(&playlist.name, 224.0 / 11.0),
+            Pos2::new(title_rect.center().x - fitted_width(ui, &fitted, FontId::proportional(22.0)) / 2.0, title_rect.center().y),
+            Align2::LEFT_CENTER,
+            &fitted,
             FontId::proportional(22.0),
             Color32::WHITE,
         );
@@ -20889,11 +21223,16 @@ fn playlist_detail_hero(
         subtitle.push_str(&format!(" • {} min", total_secs / 60));
     }
     let (sub_rect, _) = ui.allocate_exact_size(Vec2::new(240.0, 20.0), Sense::hover());
+    let sub_font = FontId::proportional(12.5);
+    let sub_fitted = truncate_px(ui, &subtitle, sub_rect.width() - 6.0, sub_font.clone());
     ui.painter().text(
-        sub_rect.center(),
-        Align2::CENTER_CENTER,
-        truncate(&subtitle, 228.0 / 6.0),
-        FontId::proportional(12.5),
+        Pos2::new(
+            sub_rect.center().x - fitted_width(ui, &sub_fitted, sub_font.clone()) / 2.0,
+            sub_rect.center().y,
+        ),
+        Align2::LEFT_CENTER,
+        &sub_fitted,
+        sub_font,
         TEXT_FAINT,
     );
     ui.add_space(16.0);

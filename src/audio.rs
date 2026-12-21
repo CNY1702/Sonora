@@ -1021,12 +1021,17 @@ impl AudioPlayer {
                 self.is_live_stream = false;
                 self.has_started_playback = false;
                 self.stream_abort = Some(abort);
-                // Metadata duration wins; the decoder-reported value (which
-                // can be truncated for progressive itag=18 MP4s or ZERO
-                // before enough bytes are probed) is only used when the app
-                // passed no metadata. A valid metadata duration is NEVER
-                // shrunk by a partial decode-side estimate.
-                self.duration = if !duration.is_zero() {
+                // Metadata duration wins over a SHORTER decode-side estimate
+                // (some demuxers, e.g. progressive itag=18 MP4, report a
+                // truncated `total_duration()`), but the real decoded /
+                // container duration wins over a SHORTER metadata value:
+                // album shelf metadata can understate the true audio length
+                // (e.g. 3:55 shown while the audio actually runs 3:58),
+                // which made the seek bar end before the song did. max()
+                // of both never shrinks a valid duration from either side.
+                self.duration = if !duration.is_zero() && !reported.is_zero() {
+                    duration.max(reported)
+                } else if !duration.is_zero() {
                     duration
                 } else {
                     reported.max(self.duration)

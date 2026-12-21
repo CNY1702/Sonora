@@ -315,6 +315,133 @@ fn split_artist_song(title: &str) -> Option<(String, String)> {
     Some((left.to_owned(), right.to_owned()))
 }
 
+/// Convert a fetch outcome to its `Lyrics` representation (for validation
+/// helpers that inspect the lyric body).
+fn to_lyrics(fetch: &LyricsFetch) -> Lyrics {
+    match fetch {
+        LyricsFetch::Found(lines) => Lyrics::Synced(lines.clone()),
+        LyricsFetch::Plain(text) => Lyrics::Plain(text.clone()),
+        LyricsFetch::NotFound => Lyrics::None,
+        LyricsFetch::Error(e) => Lyrics::Error(e.clone()),
+    }
+}
+
+/// CJK body gate (final validation, applied to EVERY lookup path): when
+/// the queried track title contains CJK characters, a lyric body made of
+/// pure ASCII is by definition a different (English) song — e.g. Tenille
+/// Townes' "The Most Beautiful Things" served for "美麗之最 - The Most
+/// Beautiful" — and is hard-rejected no matter how close the duration is.
+fn lyrics_pass_cjk_gate(wanted_title: &str, lyrics: &Lyrics) -> bool {
+    if !has_cjk(wanted_title) {
+        return true;
+    }
+    let body = match lyrics {
+        Lyrics::Synced(lines) => lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Lyrics::Plain(text) => text.clone(),
+        _ => return true,
+    };
+    has_cjk(&body)
+}
+
+/// Public wrapper so the app layer can test for CJK characters (bilingual
+/// title handling in the lyrics dispatch path).
+pub fn has_cjk_public(s: &str) -> bool {
+    has_cjk(s)
+}
+
+/// True when the string contains CJK ideographs / kana / fullwidth forms.
+/// Used to detect bilingual "ChineseTitle - EnglishTitle" album tracks so
+/// the lookup can prefer the CJK title and reject generic-English matches.
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        (0x4E00..=0x9FFF).contains(&u)      // CJK Unified Ideographs
+            || (0x3400..=0x4DBF).contains(&u) // Extension A
+            || (0xF900..=0xFAFF).contains(&u) // Compatibility Ideographs
+            || (0x3040..=0x30FF).contains(&u) // Hiragana / Katakana
+            || (0xAC00..=0xD7AF).contains(&u) // Hangul syllables
+            || (0x3000..=0x303F).contains(&u) // CJK punctuation
+    })
+}
+
+/// Token-overlap artist match: at least one normalized token (>= 2 chars)
+/// of the wanted artist appears in the candidate artist or vice versa.
+/// Prevents accepting a random artist just because a Latin subtitle matched.
+/// Handles CJK/English aliases: a parenthesized Latin alias inside a CJK
+/// artist name ("側田 (Justin Lo)") contributes its own tokens, so it
+/// matches a plain "Justin Lo" lookup (and vice versa).
+fn artist_tokens_match(wanted: &str, candidate: &str) -> bool {
+    let tokens = |s: &str| -> Vec<String> {
+        // Expand parenthesized aliases: "側田 (Justin Lo)" -> both the full
+        // string AND the inner alias are tokenized.
+        let mut sources = vec![s.to_owned()];
+        if let (Some(open), Some(close_rel)) = (s.find('('), s.find(')')) {
+            if close_rel > open {
+                sources.push(s[open + 1..close_rel].to_owned());
+            }
+        }
+        let mut out = Vec::new();
+        for src in sources {
+            for t in src.split_whitespace() {
+                let tok = t
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    .to_lowercase();
+                if tok.chars().count() >= 2 {
+                    out.push(tok);
+                }
+            }
+        }
+        out
+    };
+    let w = tokens(wanted);
+    let c = tokens(candidate);
+    if w.is_empty() || c.is_empty() {
+        return false;
+    }
+    w.iter().any(|t| c.contains(t)) || c.iter().any(|t| w.contains(t))
+}
+
+/// Strip raw-YouTube MV noise from a title before lyrics lookup:
+/// `《...》` CJK title marks, "(Official) MV / Music Video" markers, and
+/// bracketed junk. Applied to the song half after the artist-prefix split
+/// so a dirty playback title like "側田 Justin Lo - 《美麗之最》Official MV"
+/// still searches as "美麗之最".
+fn strip_mv_noise(title: &str) -> String {
+    let mut out = strip_youtube_noise(title);
+    // Remove 《...》 / 〈...〉 CJK title brackets wholesale.
+    for (open, close) in [('《', '》'), ('〈', '〉')] {
+        while let Some(start) = out.find(open) {
+            match out[start..].find(close) {
+                Some(end_rel) => {
+                    let end = start + end_rel + close.len_utf8();
+                    out.replace_range(start..end, "");
+                }
+                None => break,
+            }
+        }
+    }
+    // Word-level cut of MV markers ("Official MV", "MV", "Music Video").
+    let words: Vec<&str> = out.split_whitespace().collect();
+    let is_mv_word = |w: &str| -> bool {
+        let wl = w
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        wl == "mv" || wl == "official" || wl == "music" || wl == "video" || wl == "m/v"
+    };
+    if let Some(cut) = words.iter().position(|w| is_mv_word(w)) {
+        if cut > 0 {
+            out = words[..cut].join(" ");
+        }
+    }
+    out.trim().to_owned()
+}
+
 /// Pick the best `/api/search` result: prefer entries whose trackName /
 /// artistName EXACTLY match the requested title/artist (case-insensitive)
 /// — this keeps the original-language version of a song and prevents an
@@ -322,6 +449,14 @@ fn split_artist_song(title: &str) -> Option<(String, String)> {
 /// then rank the remaining candidates by duration closeness. Entries with
 /// synced lyrics always win over plain-text ones at the same tier.
 /// Returns `None` when the list holds nothing usable.
+///
+/// Candidate sanity validation: when the wanted title contains CJK, every
+/// non-exact candidate must pass artist-token matching plus a 12-second
+/// duration tolerance, and a pure-ASCII (English) candidate additionally
+/// requires BOTH tight artist and duration agreement — so a bilingual
+/// "Chinese - English" track never resolves to an unrelated English song
+/// that merely shares the subtitle. Candidates failing validation are
+/// rejected outright (no lyrics beats wrong lyrics).
 fn pick_best_search_result(
     items: &[LrcLibSearchItem],
     track_duration: Duration,
@@ -334,6 +469,33 @@ fn pick_best_search_result(
     };
     let want_title = norm(wanted_title);
     let want_artist = norm(wanted_artist);
+    let wanted_has_cjk = has_cjk(wanted_title);
+    let can_verify_artist = !wanted_artist.trim().is_empty();
+    // Reject candidates whose duration differs by more than 8 s when both
+    // durations are known (tightened from 12 s: Tenille Townes'
+    // "The Most Beautiful Things" sits ~10-13 s from Justin Lo's
+    // "美麗之最" and must never pass).
+    let duration_within = |item: &LrcLibSearchItem, tol: f64| -> bool {
+        item.duration.map(|d| (d - target).abs() <= tol).unwrap_or(false)
+    };
+    let passes_validation = |item: &LrcLibSearchItem| -> bool {
+        if !wanted_has_cjk {
+            return true;
+        }
+        let item_title = item.trackName.as_deref().unwrap_or("");
+        let item_artist = item.artistName.as_deref().unwrap_or("");
+        let artist_ok = can_verify_artist && artist_tokens_match(wanted_artist, item_artist);
+        let item_cjk = has_cjk(item_title);
+        if item_cjk {
+            // CJK-titled candidate: artist must match; duration (when the
+            // candidate carries one) must be within 8 s.
+            artist_ok && item.duration.map(|d| (d - target).abs() <= 8.0).unwrap_or(true)
+        } else {
+            // Pure-ASCII English candidate for a CJK query: accept ONLY
+            // with BOTH tight artist and duration agreement.
+            artist_ok && duration_within(item, 8.0)
+        }
+    };
     let qualifiers = ["alternate", "acoustic", "demo", "live", "remix", "version"];
     let wanted_lower = wanted_title.to_lowercase();
     let wanted_qual: Option<&str> = qualifiers
@@ -372,22 +534,36 @@ fn pick_best_search_result(
     let mut synced: Vec<&LrcLibSearchItem> = items
         .iter()
         .filter(|i| i.syncedLyrics.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .filter(|i| passes_validation(i))
         .collect();
     synced.sort_by_key(|i| rank(i));
     for item in synced {
         if let Some(lines) = parse_lrc_response(item.syncedLyrics.as_deref().unwrap_or("")) {
-            return Some(LyricsFetch::Found(lines));
+            let found = LyricsFetch::Found(lines);
+            // Final body gate: a candidate that slipped through title-based
+            // checks but whose LYRIC BODY is pure-ASCII English for a CJK
+            // query is a wrong-song match — reject, keep searching.
+            if lyrics_pass_cjk_gate(wanted_title, &to_lyrics(&found)) {
+                return Some(found);
+            }
         }
     }
     // 2. No synced version anywhere: best plain lyrics instead.
     let mut plain: Vec<&LrcLibSearchItem> = items
         .iter()
         .filter(|i| i.plainLyrics.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .filter(|i| passes_validation(i))
         .collect();
     plain.sort_by_key(|i| rank(i));
     if let Some(item) = plain.first() {
         let text = item.plainLyrics.as_deref().unwrap_or("").trim().to_owned();
-        return Some(LyricsFetch::Plain(text));
+        let found = LyricsFetch::Plain(text);
+        if lyrics_pass_cjk_gate(wanted_title, &to_lyrics(&found)) {
+            return Some(found);
+        }
+        // Rejected by the body gate: nothing else in the list passed —
+        // return None so the caller treats this query as no-match.
+        return None;
     }
     None
 }
@@ -429,6 +605,10 @@ pub fn fetch_online(
     ytdlp: Option<&crate::youtube::CommandTemplate>,
 ) -> LyricsFetch {
     let agent = lrc_agent();
+    // Raw playback titles ("側田 Justin Lo - 《美麗之最》Official MV") carry
+    // MV noise that poisons every search tier; strip it BEFORE any
+    // cleaning/splitting so lookups run against the clean song name.
+    let title = &strip_mv_noise(title);
     let cleaned_title = clean_search_title(title);
     let cleaned_artist = clean_search_title(artist);
     let mut last_error: Option<String> = None;
@@ -449,6 +629,18 @@ pub fn fetch_online(
             get_pairs.push((song.clone(), embedded_artist.clone()));
         }
     }
+    // Bilingual "CJKTitle - LatinTitle": query the CJK half with the REAL
+    // artist first — the generic split above would pair the Latin subtitle
+    // with the CJK half treated as an artist, which can never match.
+    if let Some((cjk_half, _latin)) = has_cjk(&cleaned_title)
+        .then(|| split_artist_song(&cleaned_title))
+        .flatten()
+        .filter(|(left, right)| has_cjk(left) && !has_cjk(right))
+    {
+        if !is_placeholder_artist(&cleaned_artist) {
+            get_pairs.insert(0, (cjk_half, cleaned_artist.clone()));
+        }
+    }
     for (track_name, artist_name) in &get_pairs {
         let get_url = "https://lrclib.net/api/get";
         let duration_secs = duration.as_secs().to_string();
@@ -464,7 +656,21 @@ pub fn fetch_online(
                     Ok(parsed) => {
                         if let Some(text) = parsed.syncedLyrics.as_deref() {
                             if let Some(lines) = parse_lrc_response(&text) {
-                                return LyricsFetch::Found(lines);
+                                let found = LyricsFetch::Found(lines);
+                                // /api/get does server-side best-match
+                                // fallback when the exact (track, artist,
+                                // duration) triple is unknown — which is
+                                // exactly how an unrelated pure-English
+                                // track (Tenille Townes) came back for a
+                                // CJK title. Every /api/get result for a
+                                // CJK title passes the same CJK body gate.
+                                if lyrics_pass_cjk_gate(title, &to_lyrics(&found)) {
+                                    return found;
+                                }
+                                // Rejected: fall through to the search
+                                // tier, which validates artist + duration.
+                                last_error =
+                                    Some("Lyrics error: /api/get CJK gate rejection".to_owned());
                             }
                         }
                     }
@@ -484,24 +690,53 @@ pub fn fetch_online(
     // 2. Search fallback: "<title> <secondary segment>" first (best match),
     // then the plain title, then "<title> <artist>" for real artists, then
     // the split "Artist - Song" form when the title embeds both.
+    //
+    // Bilingual "CJKTitle - LatinTitle" album tracks (e.g.
+    // "美麗之最 - The Most Beautiful"): the CJK half is the REAL song name
+    // and the Latin half is just a translated subtitle. Searching the bare
+    // English subtitle alone matches an unrelated English song, so when the
+    // title has CJK the CJK half leads every query and the Latin-subtitle-
+    // only query is never issued.
     let search_url = "https://lrclib.net/api/search";
     let mut queries: Vec<String> = Vec::new();
+    let bilingual_split = if has_cjk(&cleaned_title) {
+        split_artist_song(&cleaned_title).filter(|(left, right)| {
+            has_cjk(left) && !has_cjk(right)
+        })
+    } else {
+        None
+    };
     if let Some(segment) = secondary_segment(title) {
         queries.push(normalize_query(&format!("{cleaned_title} {segment}")));
     }
-    queries.push(normalize_query(&cleaned_title));
-    if !is_placeholder_artist(&cleaned_artist) {
-        queries.push(normalize_query(&format!("{cleaned_title} {cleaned_artist}")));
+    if let Some((cjk_half, latin_half)) = &bilingual_split {
+        // CJK-first: the CJK title alone, then "CJK + artist", then
+        // "CJK + Latin subtitle" (never the Latin half on its own).
+        queries.push(normalize_query(cjk_half));
+        if !is_placeholder_artist(&cleaned_artist) {
+            queries.push(normalize_query(&format!("{cjk_half} {cleaned_artist}")));
+        }
+        queries.push(normalize_query(&format!("{cjk_half} {latin_half}")));
+    } else {
+        queries.push(normalize_query(&cleaned_title));
+        if !is_placeholder_artist(&cleaned_artist) {
+            queries.push(normalize_query(&format!("{cleaned_title} {cleaned_artist}")));
+        }
     }
     // 3. "Artist - Song" split: YouTube titles often lead with the artist
     // ("Backstreet Boys - I Want It That Way"). Split on the first " - "
     // (or bare "-") and try the song half with, then without, the artist.
-    if let Some((left, right)) = split_artist_song(&cleaned_title) {
-        queries.push(normalize_query(&format!("{right} {left}")));
-        // The song part alone (the extracted artist may be wrong).
-        queries.push(normalize_query(&right));
-        // Reversed split in case the form is "Song - Artist".
-        queries.push(normalize_query(&format!("{left} {right}")));
+    // Skipped for bilingual CJK-Latin titles — the generic split queries
+    // would search the bare English subtitle, exactly the wrong-song trap
+    // handled by the bilingual branch above.
+    if bilingual_split.is_none() {
+        if let Some((left, right)) = split_artist_song(&cleaned_title) {
+            queries.push(normalize_query(&format!("{right} {left}")));
+            // The song part alone (the extracted artist may be wrong).
+            queries.push(normalize_query(&right));
+            // Reversed split in case the form is "Song - Artist".
+            queries.push(normalize_query(&format!("{left} {right}")));
+        }
     }
     for q in queries {
         if q.trim().is_empty() {
@@ -552,10 +787,15 @@ pub fn fetch_online(
 
     // Tier b) YouTube subtitles: manual/auto .vtt via yt-dlp, parsed into
     // synced lines. Only for YouTube streams with a resolvable yt-dlp.
+    // The CJK gate applies: an English caption track must never serve a
+    // CJK song (the same wrong-song failure, via a different provider).
     if let (Some(video_id), Some(cmd)) = (video_id, ytdlp) {
         if !video_id.is_empty() {
             if let Some(lines) = fetch_youtube_subtitles(cmd, video_id) {
-                return LyricsFetch::Found(lines);
+                let found = LyricsFetch::Found(lines);
+                if lyrics_pass_cjk_gate(title, &to_lyrics(&found)) {
+                    return found;
+                }
             }
         }
     }
@@ -568,7 +808,10 @@ pub fn fetch_online(
     if let Some(video_id) = video_id {
         if !video_id.is_empty() {
             if let Some(plain) = fetch_ytmusic_lyrics(video_id) {
-                return LyricsFetch::Plain(plain);
+                let found = LyricsFetch::Plain(plain);
+                if lyrics_pass_cjk_gate(title, &to_lyrics(&found)) {
+                    return found;
+                }
             }
         }
     }
@@ -603,6 +846,15 @@ fn pick_fuzzy_result(
         s.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect()
     };
     let want = norm(wanted_title);
+    // CJK validation (shared with pick_best_search_result): a CJK query
+    // rejects pure-ASCII English candidates unless BOTH the artist matches
+    // tightly and the duration is within 12 s. The fuzzy tier has no artist
+    // context, so a Latin candidate can never satisfy both checks here and
+    // is rejected — wrong English lyrics for a CJK song are worse than none.
+    let wanted_has_cjk = has_cjk(wanted_title);
+    let script_ok = |item: &LrcLibSearchItem| -> bool {
+        !wanted_has_cjk || has_cjk(item.trackName.as_deref().unwrap_or(""))
+    };
     let title_overlap = |item: &LrcLibSearchItem| -> bool {
         item.trackName
             .as_deref()
@@ -623,6 +875,7 @@ fn pick_fuzzy_result(
             i.syncedLyrics.as_deref().is_some_and(|t| !t.trim().is_empty())
                 && title_overlap(i)
                 && within_window(i)
+                && script_ok(i)
         })
         .collect();
     synced.sort_by_key(|i| {
@@ -639,6 +892,7 @@ fn pick_fuzzy_result(
             i.plainLyrics.as_deref().is_some_and(|t| !t.trim().is_empty())
                 && title_overlap(i)
                 && within_window(i)
+                && script_ok(i)
         })
         .collect();
     plain.sort_by_key(|i| {
@@ -860,11 +1114,15 @@ pub fn fetch_youtube_subtitles(
     let _ = std::fs::create_dir_all(&temp_dir);
     let base = temp_dir.join(video_id);
     let url = format!("https://www.youtube.com/watch?v={video_id}");
+    // Manual captions ONLY: --write-auto-subs also downloads YouTube's
+    // AUTO-GENERATED multilingual caption tracks, which leaked mixed
+    // English/CJK lines ("Oh i can't see anybody..." + "別日夜伴著他") that
+    // passed the CJK body gate while being garbage for the song. Manual
+    // subs are human-authored and match the audio.
     let output = cmd
         .command()
         .arg("--skip-download")
         .arg("--write-subs")
-        .arg("--write-auto-subs")
         .arg("--sub-format")
         .arg("vtt")
         .arg("--no-warnings")

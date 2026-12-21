@@ -62,6 +62,14 @@ pub struct PersistedState {
     /// Offline lyrics cache from LRCLIB fetches.
     #[serde(default)]
     pub lyrics: Vec<CachedLyrics>,
+    /// Lyrics-cache schema version. Entries persisted by an older build
+    /// (before candidate validation + the CJK gate existed) may hold
+    /// wrong-song matches; `load_state` drops the whole lyrics table when
+    /// this file's version is below LYRICS_CACHE_VERSION, so poisoned
+    /// entries can never be served again. Current writes always stamp the
+    /// current version.
+    #[serde(default)]
+    pub lyrics_cache_version: u32,
     /// Followed artist names (clean, " - Topic" stripped) persisted in
     /// follow order. `#[serde(default)]` so older state.json files load
     /// with an empty list — zero data loss.
@@ -180,28 +188,108 @@ pub fn state_path() -> std::path::PathBuf {
     data_dir().join("state.json")
 }
 
+/// Bump when the lyrics-fetch validation changes in a way that can make
+/// previously cached entries wrong-song matches: loading a state file with
+/// a lower version discards the persisted lyrics table entirely (they are
+/// re-fetched under the new rules). v2 = CJK gate + artist/duration
+/// validation introduced (purges entries saved by the unvalidated fetcher).
+pub const LYRICS_CACHE_VERSION: u32 = 2;
+
 /// Load persisted state; `None` when no readable state file exists yet, so
 /// the caller keeps its built-in demo content on first launch.
 pub fn load_state() -> Option<PersistedState> {
     migrate_legacy_files();
     let path = state_path();
-    let text = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&text).ok()
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return None,
+    };
+    match serde_json::from_str::<PersistedState>(&text) {
+        Ok(mut state) => {
+            // Lyrics cache purge: entries from an older schema were fetched
+            // without the candidate validation / CJK gate and may be
+            // wrong-song matches. Drop them once; the next save stamps the
+            // current version.
+            if state.lyrics_cache_version < LYRICS_CACHE_VERSION {
+                if !state.lyrics.is_empty() {
+                    eprintln!(
+                        "persist: discarding {} pre-v{} lyrics cache entries (stale validation rules)",
+                        state.lyrics.len(),
+                        LYRICS_CACHE_VERSION
+                    );
+                }
+                state.lyrics.clear();
+                state.lyrics_cache_version = LYRICS_CACHE_VERSION;
+            }
+            Some(state)
+        }
+        Err(err) => {
+            // NEVER silently fall back with the bad file still in place:
+            // quarantine it under a timestamped name (both to preserve the
+            // user's data for manual recovery and to make the corruption
+            // visible), then report no state. The file on disk is left
+            // untouched — nothing overwrites it until the next successful
+            // in-app save.
+            let quarantine = path.with_extension(format!(
+                "json.corrupt.{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            ));
+            if let Err(rename_err) = std::fs::rename(&path, &quarantine) {
+                eprintln!(
+                    "persist: state.json unparseable ({err}) and could not be quarantined: {rename_err}"
+                );
+            } else {
+                eprintln!(
+                    "persist: state.json unparseable ({err}) — quarantined as {}",
+                    quarantine.display()
+                );
+            }
+            None
+        }
+    }
 }
 
-/// Write the state atomically-ish; failures are logged, never fatal.
+/// Write the state atomically: the JSON is written to `state.json.tmp`,
+/// flushed to disk, then renamed over `state.json` (atomic on Windows NTFS
+/// and POSIX alike) so a crash or forced kill mid-write can never leave a
+/// half-written file. The previous good state is kept as `state.json.bak`
+/// before the rename. Failures are logged, never fatal.
 pub fn save_state(state: &PersistedState) {
     let path = state_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    match serde_json::to_string_pretty(state) {
-        Ok(json) => {
-            if let Err(err) = std::fs::write(&path, json) {
-                eprintln!("persist: cannot write {}: {err}", path.display());
-            }
+    let json = match serde_json::to_string_pretty(state) {
+        Ok(json) => json,
+        Err(err) => {
+            eprintln!("persist: cannot serialize state: {err}");
+            return;
         }
-        Err(err) => eprintln!("persist: cannot serialize state: {err}"),
+    };
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = match std::fs::File::create(&tmp) {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!("persist: cannot write {}: {err}", tmp.display());
+                return;
+            }
+        };
+        use std::io::Write;
+        if let Err(err) = file.write_all(json.as_bytes()).and_then(|_| file.sync_all()) {
+            eprintln!("persist: cannot flush {}: {err}", tmp.display());
+            return;
+        }
+    }
+    // Keep one generation of the previous good file as a .bak.
+    if path.is_file() {
+        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        eprintln!("persist: cannot finalize {}: {err}", path.display());
     }
 }
 

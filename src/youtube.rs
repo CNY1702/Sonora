@@ -128,14 +128,104 @@ pub fn locate_ytdlp() -> Option<(CommandTemplate, YtDlpSource)> {
 
 /// A prepared `Command` factory: every yt-dlp invocation starts from this
 /// and gets `CREATE_NO_WINDOW` applied so no console flashes on Windows.
+///
+/// GLOBAL CONCURRENCY GATE: `command()` blocks the calling thread until a
+/// slot is free — at most ONE background yt-dlp runs at a time (hard cap 2
+/// when a foreground stream resolve competes with one background job).
+/// This is the single choke point for every spawn site in the codebase
+/// (`stream resolve, playlist search, metadata heal, download, warm-up,
+/// lyrics .vtt subtitles` all build their Command here), so a storm of
+/// concurrent callers (e.g. mass metadata heals) can never multiply
+/// processes again. Slots are released via `YtdlpSlot` on drop (tree-kill
+/// on timeout/exit is handled by each site's own kill logic; a leaked
+/// slot self-heals because every holder is bounded by its own timeout).
 #[derive(Clone, Debug)]
 pub enum CommandTemplate {
     /// Explicit path to `yt-dlp.exe`.
     Path(PathBuf),
 }
 
+/// Maximum concurrently RUNNING yt-dlp processes: 1 background slot + 1
+/// foreground slot. Callers that cannot make progress without their own
+/// process (a foreground stream resolve) take the second slot; everything
+/// else queues on the single background slot.
+const YTDLP_MAX_CONCURRENT: usize = 2;
+
+/// Live-slot counter guarding every yt-dlp spawn.
+static YTDLP_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII token for one running yt-dlp process. Dropping it releases the
+/// slot for the next queued caller.
+pub struct YtdlpSlot;
+
+impl Drop for YtdlpSlot {
+    fn drop(&mut self) {
+        YTDLP_SLOTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Acquire a yt-dlp slot, blocking up to `timeout` for one to free up.
+/// `foreground` callers may use the second slot even while a background
+/// job holds the first (so a user click never queues behind a heal);
+/// background callers (heals, searches, downloads, subtitles) always
+/// serialize behind whatever is running.
+fn acquire_ytdlp_slot(foreground: bool, timeout: std::time::Duration) -> Option<YtdlpSlot> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let current = YTDLP_SLOTS.load(std::sync::atomic::Ordering::SeqCst);
+        // Background callers never take the last slot: one slot stays
+        // reserved for foreground stream resolves so a user action is not
+        // starved by background work.
+        let effective_cap = if foreground {
+            YTDLP_MAX_CONCURRENT
+        } else {
+            YTDLP_MAX_CONCURRENT - 1
+        };
+        if current < effective_cap
+            && YTDLP_SLOTS
+                .compare_exchange(
+                    current,
+                    current + 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        {
+            return Some(YtdlpSlot);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 impl CommandTemplate {
-    pub fn command(&self) -> Command {
+    /// Build a gated Command: BLOCKS until a background slot is available
+    /// (max 1 concurrent background yt-dlp; the second slot is reserved
+    /// for foreground stream resolves via `command_foreground`). The slot
+    /// lives inside the returned `GatedCommand` — callers MUST keep the
+    /// binding alive until the child is reaped (for `output()` this is
+    /// automatic; for `spawn()` keep the `GatedCommand` binding in scope).
+    pub fn command(&self) -> GatedCommand {
+        GatedCommand {
+            inner: self.command_ungated(),
+            _slot: acquire_ytdlp_slot(false, std::time::Duration::from_secs(30)),
+        }
+    }
+
+    /// Foreground-priority variant (stream resolve path): may take the
+    /// second slot while a background job holds the first, so a user's
+    /// click never queues behind background work.
+    pub fn command_foreground(&self) -> GatedCommand {
+        GatedCommand {
+            inner: self.command_ungated(),
+            _slot: acquire_ytdlp_slot(true, std::time::Duration::from_secs(30)),
+        }
+    }
+
+    /// Ungated builder (both gated variants call this once a slot is held).
+    fn command_ungated(&self) -> Command {
         let mut cmd = match self {
             CommandTemplate::Path(path) => Command::new(path),
         };
@@ -154,6 +244,44 @@ impl CommandTemplate {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         cmd
+    }
+}
+
+/// A `Command` bound to one global yt-dlp concurrency slot. The slot is
+/// released when this value drops, so a spawned child's slot is held for
+/// exactly as long as the caller keeps the binding alive (for `output()`,
+/// the whole process run; for `spawn()`, until the caller reaps/kills the
+/// child — every spawn site already polls to completion in-scope).
+pub struct GatedCommand {
+    inner: Command,
+    _slot: Option<YtdlpSlot>,
+}
+
+impl GatedCommand {
+    pub fn arg(&mut self, value: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.inner.arg(value);
+        self
+    }
+
+    pub fn stdout(&mut self, stdio: std::process::Stdio) -> &mut Self {
+        self.inner.stdout(stdio);
+        self
+    }
+
+    pub fn stderr(&mut self, stdio: std::process::Stdio) -> &mut Self {
+        self.inner.stderr(stdio);
+        self
+    }
+
+    /// Run to completion; the slot is held for the entire process run.
+    pub fn output(&mut self) -> std::io::Result<std::process::Output> {
+        self.inner.output()
+    }
+
+    /// Spawn the child; the slot stays held by THIS value until it drops,
+    /// so the caller must keep the binding alive while the child runs.
+    pub fn spawn(&mut self) -> std::io::Result<std::process::Child> {
+        self.inner.spawn()
     }
 }
 
@@ -3684,7 +3812,7 @@ fn resolve_stream_url_ex(
          args: &[String],
          timeout: std::time::Duration,
          cancel: Option<(&std::sync::atomic::AtomicU64, u64)>| {
-            let mut command = cmd.command();
+            let mut command = cmd.command_foreground();
             for arg in args {
                 command.arg(arg);
             }
@@ -3754,7 +3882,7 @@ fn resolve_stream_url_ex(
         let mut last_err = String::from("unknown yt-dlp error");
         let mut pending: Vec<(usize, std::process::Child, Vec<String>)> = Vec::new();
         for (idx, args) in attempts.into_iter().enumerate() {
-            let mut command = cmd.command();
+            let mut command = cmd.command_foreground();
             for arg in &args {
                 command.arg(arg);
             }
@@ -5206,18 +5334,11 @@ pub fn innertube_album_tracks(
         let artist_norm = normalize_artist_match(&album_artist);
         let mut atv: Vec<(String, String, Option<String>, u32, String)> = Vec::new();
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for album_query in queries.iter().filter(|q| !q.is_empty()) {
-            let search_body = serde_json::json!({
-                "context": innertube_client_context(),
-                "query": album_query,
-                "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
-            });
-            let Ok(search_value) = innertube_post(
-                "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
-                search_body,
-            ) else {
-                continue;
-            };
+        // Parse one Songs-search response into gate-verified ATV entries.
+        // Shared by the two album-level queries and the per-row fallback.
+        let collect_atv_rows = |search_value: &serde_json::Value,
+                                atv: &mut Vec<(String, String, Option<String>, u32, String)>,
+                                seen_ids: &mut std::collections::HashSet<String>| {
             let mut atv_rows: Vec<serde_json::Value> = Vec::new();
             if let Some(sections) = search_value
                 .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
@@ -5272,14 +5393,73 @@ pub fn innertube_album_tracks(
                     t.channel.clone(),
                 ));
             }
+        };
+        for album_query in queries.iter().filter(|q| !q.is_empty()) {
+            let search_body = serde_json::json!({
+                "context": innertube_client_context(),
+                "query": album_query,
+                "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
+            });
+            let Ok(search_value) = innertube_post(
+                "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+                search_body,
+            ) else {
+                continue;
+            };
+            collect_atv_rows(&search_value, &mut atv, &mut seen_ids);
+        }
+        // Per-row fallback: rows the album-level queries missed (Ed
+        // Sheeran's "Photograph" on "x (Deluxe Edition)" — the full-title
+        // Songs shelf is incomplete and the short-title query can come
+        // back without it) get ONE dedicated "<artist> <row title>" Songs
+        // search so a bilingual/unique row never keeps its OMV id.
+        for row in out.iter() {
+            if atv.iter().any(|(t, _, _, _, _)| {
+                *t == row.title.to_lowercase()
+                    || *t == row
+                        .title
+                        .split(" - ")
+                        .next()
+                        .unwrap_or(&row.title)
+                        .trim()
+                        .to_lowercase()
+            }) {
+                continue;
+            }
+            let row_query = format!("{artist_for_query} {}", row.title);
+            let search_body = serde_json::json!({
+                "context": innertube_client_context(),
+                "query": row_query,
+                "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",
+            });
+            let Ok(search_value) = innertube_post(
+                "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+                search_body,
+            ) else {
+                continue;
+            };
+            collect_atv_rows(&search_value, &mut atv, &mut seen_ids);
         }
         // Resolve each OMV row to its ATV twin.
         for row in out.iter_mut() {
-            let norm = row.title.to_lowercase();
+            // Bilingual album rows ("美麗之最 - The Most Beautiful") never
+            // equal the ATV search result's plain title ("美麗之最") — exact
+            // matching silently failed and the row kept its OMV video id
+            // (playing the Official MV with raw uploader metadata). Match
+            // against BOTH the full title and the part before the first
+            // " - " (the CJK song-name half).
+            let norm_full = row.title.to_lowercase();
+            let norm_left = row
+                .title
+                .split(" - ")
+                .next()
+                .unwrap_or(&row.title)
+                .trim()
+                .to_lowercase();
             let dur = row.duration_secs;
             let candidates: Vec<&(String, String, Option<String>, u32, String)> = atv
                 .iter()
-                .filter(|(t, _, _, _, _)| *t == norm)
+                .filter(|(t, _, _, _, _)| *t == norm_full || *t == norm_left)
                 .collect();
             if candidates.is_empty() {
                 // Unmatched row: album cover only — never an hqdefault
@@ -5318,7 +5498,13 @@ pub fn innertube_album_tracks(
                                 })
                         }),
                 );
-                if row.duration_secs == 0 && *atv_dur > 0 {
+                if *atv_dur > 0 {
+                    // The row now PLAYS the ATV id, so the ATV's own duration
+                    // is the authoritative one. Previously it was adopted
+                    // only when the shelf row had none — a shelf row carrying
+                    // the OMV's duration (e.g. 3:55) kept it while the audio
+                    // actually ran 3:58, so the row/seek-bar total ended
+                    // before the song did.
                     row.duration_secs = *atv_dur;
                 }
             }
@@ -5721,8 +5907,12 @@ pub const ARTIST_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// Cache schema version. Bumped when the fetch pipeline changes in a way
 /// that makes old cached entries wrong (e.g. the unguarded avatar lookup
 /// that matched "HUNTR/X" to a random user photo): older files are
-/// discarded wholesale on load.
-pub const ARTIST_CACHE_VERSION: u32 = 13;
+/// discarded wholesale on load. v14: album tracklists cached by the old
+/// ATV matcher hold OMV (Official Music Video) ids for rows the album
+/// queries missed ("Photograph" on "x (Deluxe Edition)" played the 4:34
+/// MV instead of the 4:19 studio audio) — re-fetch with the per-row
+/// fallback resolver.
+pub const ARTIST_CACHE_VERSION: u32 = 14;
 
 /// Cache file path: same data-dir convention as persist.rs
 /// (%APPDATA%\Sonorartist_cache.json or the portable fallback).
