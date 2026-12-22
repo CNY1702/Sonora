@@ -10563,6 +10563,32 @@ impl PlayerApp {
                 if resp.clicked() {
                     self.pending_fullscreen_toggle = true;
                 }
+                // `/` focuses the top search bar when no text input or modal is active.
+                let search_id = Id::new("top-search");
+                let modal_open = self.add_menu_track.is_some()
+                    || self.new_playlist_modal.is_some()
+                    || self.renaming_playlist.is_some()
+                    || self.context_menu_open;
+                if !modal_open && !ui.ctx().wants_keyboard_input() {
+                    let slash_pressed = ui.input(|i| {
+                        i.key_pressed(Key::Slash)
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                            && !i.modifiers.shift
+                            && !i.modifiers.command
+                    });
+                    if slash_pressed {
+                        ui.memory_mut(|m| m.request_focus(search_id));
+                    }
+                }
+                let search_focused = ui.memory(|m| m.has_focus(search_id));
+                if search_focused && !modal_open && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    ui.memory_mut(|m| m.surrender_focus(search_id));
+                }
+                let show_filter_pill = search_focused
+                    || !self.search_text.trim().is_empty()
+                    || self.page == Page::Search;
+                if show_filter_pill {
                 ui.add_space(10.0);
                 // Songs | MV segmented pill anchored immediately left of fullscreen.
                 // Use an explicit fixed width so it never stretches inside right_to_left.
@@ -10638,6 +10664,7 @@ impl PlayerApp {
                         });
                     },
                 );
+                }
             });
         });
     }
@@ -14287,7 +14314,35 @@ fn sanitize_file_name(text: &str) -> String {
 
 impl PlayerApp {
     fn home_page(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Good evening").size(26.0).strong().color(TEXT));
+        #[cfg(windows)]
+        let greeting = {
+            #[repr(C)]
+            #[derive(Default)]
+            struct SystemTime {
+                year: u16,
+                month: u16,
+                day_of_week: u16,
+                day: u16,
+                hour: u16,
+                minute: u16,
+                second: u16,
+                milliseconds: u16,
+            }
+            unsafe extern "system" {
+                fn GetLocalTime(lp_system_time: *mut SystemTime);
+            }
+            let mut st = SystemTime::default();
+            unsafe { GetLocalTime(&mut st) };
+            match st.hour {
+                5..=11 => "Good morning",
+                12..=17 => "Good afternoon",
+                18..=21 => "Good evening",
+                _ => "Good night",
+            }
+        };
+        #[cfg(not(windows))]
+        let greeting = "Good evening";
+        ui.label(RichText::new(greeting).size(26.0).strong().color(TEXT));
         // Rebranded app: the wordmark above already says Sonora.
         ui.add_space(4.0);
         ui.label(RichText::new("Quick picks from your library").color(TEXT_MUTED));
