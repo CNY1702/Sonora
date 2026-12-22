@@ -153,15 +153,32 @@ pub fn clean_search_title(raw: &str) -> String {
     cleaned.trim().to_owned()
 }
 
+/// Meaningful version/variant qualifiers that must be preserved in titles
+/// and enforced when matching LRCLIB results.
+const VARIANT_QUALIFIERS: [&str; 8] = [
+    "alternate", "acoustic", "live", "remix", "instrumental", "demo", "cover", "version",
+];
+
+/// Return the first meaningful variant qualifier present in `title`, if any.
+fn extract_variant_qualifier(title: &str) -> Option<&'static str> {
+    let lower = title.to_lowercase();
+    VARIANT_QUALIFIERS
+        .iter()
+        .copied()
+        .find(|q| lower.contains(q))
+}
+
 /// Remove bracketed junk tags — `(Lyrics)`, `(Official Video)`,
 /// `(Official HD Video)`, `(Audio)`, `[MV]`, `[4K]`, `(Sub Español)` —
 /// from a title, repeatedly for both bracket styles. Meaningful
-/// qualifiers like `(Remix)` or `(Live)` are kept: only tags whose
-/// content matches a junk keyword (or is a language subtitle marker)
-/// are cut.
+/// qualifiers like `(Alternate Lyrics)`, `(Remix)`, `(Live)`, `(Cover)`
+/// are kept.
 fn strip_junk_tags(title: &str) -> String {
     let is_junk_tag = |inner: &str| -> bool {
         let lower = inner.to_lowercase();
+        if VARIANT_QUALIFIERS.iter().any(|q| lower.contains(q)) {
+            return false;
+        }
         let words: Vec<String> = lower
             .split_whitespace()
             .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_owned())
@@ -413,7 +430,7 @@ fn artist_tokens_match(wanted: &str, candidate: &str) -> bool {
 /// so a dirty playback title like "側田 Justin Lo - 《美麗之最》Official MV"
 /// still searches as "美麗之最".
 fn strip_mv_noise(title: &str) -> String {
-    let mut out = strip_youtube_noise(title);
+    let mut out = strip_junk_tags(title);
     // Remove 《...》 / 〈...〉 CJK title brackets wholesale.
     for (open, close) in [('《', '》'), ('〈', '〉')] {
         while let Some(start) = out.find(open) {
@@ -478,7 +495,14 @@ fn pick_best_search_result(
     let duration_within = |item: &LrcLibSearchItem, tol: f64| -> bool {
         item.duration.map(|d| (d - target).abs() <= tol).unwrap_or(false)
     };
+    let wanted_qual: Option<&str> = extract_variant_qualifier(wanted_title);
     let passes_validation = |item: &LrcLibSearchItem| -> bool {
+        if let Some(q) = wanted_qual {
+            let item_title = item.trackName.as_deref().unwrap_or("").to_lowercase();
+            if !item_title.contains(q) {
+                return false;
+            }
+        }
         if !wanted_has_cjk {
             return true;
         }
@@ -496,12 +520,6 @@ fn pick_best_search_result(
             artist_ok && duration_within(item, 8.0)
         }
     };
-    let qualifiers = ["alternate", "acoustic", "demo", "live", "remix", "version"];
-    let wanted_lower = wanted_title.to_lowercase();
-    let wanted_qual: Option<&str> = qualifiers
-        .iter()
-        .copied()
-        .find(|q| wanted_lower.contains(q));
     // 0 = exact artist+title, 1 = exact title only, 2 = qualifier match, 3 = everything else.
     let match_tier = |item: &LrcLibSearchItem| -> u8 {
         let item_title = item.trackName.as_deref().unwrap_or("");
@@ -611,6 +629,7 @@ pub fn fetch_online(
     let title = &strip_mv_noise(title);
     let cleaned_title = clean_search_title(title);
     let cleaned_artist = clean_search_title(artist);
+    let wanted_qual = extract_variant_qualifier(&cleaned_title);
     let mut last_error: Option<String> = None;
 
     // Candidate (title, artist) pairs, best first: the cleaned pair, then
@@ -642,6 +661,11 @@ pub fn fetch_online(
         }
     }
     for (track_name, artist_name) in &get_pairs {
+        // /api/get does server-side best-match fallback without returning
+        // trackName, so skip it when a version qualifier must be verified.
+        if wanted_qual.is_some() {
+            break;
+        }
         let get_url = "https://lrclib.net/api/get";
         let duration_secs = duration.as_secs().to_string();
         let get_result = agent
@@ -780,7 +804,7 @@ pub fn fetch_online(
     // closest within +/- 10 seconds (synced first, then plain). Regional
     // and niche tracks often only match without their bracket qualifiers.
     let noise_free = strip_youtube_noise(&cleaned_title);
-    if !noise_free.is_empty() && noise_free != normalize_query(&cleaned_title) {
+    if wanted_qual.is_none() && !noise_free.is_empty() && noise_free != normalize_query(&cleaned_title) {
         if let Ok(mut response) = agent.get(search_url).query("q", &noise_free).call() {
             if let Ok(items) = response.body_mut().read_json::<Vec<LrcLibSearchItem>>() {
                 if let Some(outcome) =
