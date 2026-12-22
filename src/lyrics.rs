@@ -674,7 +674,12 @@ pub fn fetch_online(
                             }
                         }
                     }
-                    Err(e) => last_error = Some(format!("Lyrics error: {e}")),
+                    Err(e) => {
+                        let msg = format!("Lyrics error: {e}");
+                        if !msg.contains("http status: 400") && !msg.contains("400") {
+                            last_error = Some(msg);
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -682,7 +687,9 @@ pub fn fetch_online(
                 if is_rate_limit_error(&err) {
                     return LyricsFetch::Error(err);
                 }
-                last_error = Some(err);
+                if !err.contains("http status: 400") && !err.contains("400") {
+                    last_error = Some(err);
+                }
             }
         }
     }

@@ -724,6 +724,35 @@ pub fn innertube_song_search(query: &str) -> Result<SongSearchPage, String> {
     Err(last_err)
 }
 
+/// Fast InnerTube videos-only search (used by the "MV" search filter tab).
+pub fn innertube_video_search(query: &str) -> Result<SongSearchPage, String> {
+    const ENDPOINT: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+    const PARAMS_VIDEOS_ENCODED: &str = "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D";
+
+    let mut last_err = String::from("MV search returned 0 tracks");
+    for params in [Some(PARAMS_VIDEOS_ENCODED), None] {
+        let mut body = serde_json::json!({
+            "context": innertube_client_context(),
+            "query": query,
+        });
+        if let Some(p) = params {
+            body["params"] = serde_json::json!(p);
+        }
+        match innertube_post(ENDPOINT, body) {
+            Ok(value) => {
+                let (videos, cont) = parse_innertube_songs(&value);
+                if !videos.is_empty() {
+                    return Ok((videos, cont));
+                }
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Extract the next-page continuation token from a search response: both
 /// `musicShelfRenderer.continuations[0].nextContinuationData.continuation`
 /// and a trailing `continuationItemRenderer` row in `contents`.
@@ -3249,6 +3278,67 @@ pub fn search(cmd: &CommandTemplate, query: &str, _limit: u32) -> Result<Vec<Vec
         }
     }
     Err("No online results found".to_owned())
+}
+
+/// Search official songs (`include_mv = false`, exact existing behavior) or
+/// merge official songs + music videos (`include_mv = true`, deduped by video
+/// ID with official songs ranked first).
+pub fn search_with_videos(
+    cmd: &CommandTemplate,
+    query: &str,
+    limit: u32,
+    include_mv: bool,
+) -> Result<Vec<Vec<OnlineTrack>>, String> {
+    if !include_mv {
+        return search(cmd, query, limit);
+    }
+    const PAGE_SIZE: usize = 15;
+    let print_fmt = "%(id)s	%(title)s	%(channel,uploader|Unknown Artist)s	%(duration)s";
+    let flat_flags = [
+        "--flat-playlist",
+        "--no-playlist",
+        "--skip-download",
+        "--no-warnings",
+        "--quiet",
+        "--ignore-errors",
+        "--encoding",
+        "utf-8",
+        "--playlist-end",
+        "45",
+        "--print",
+        print_fmt,
+    ];
+    let mut merged: Vec<OnlineTrack> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Official YouTube Music song results first (ranked ahead of MVs).
+    let ytm_url = format!("ytmsearch45:{query}");
+    if let Ok(stdout) = run_flat_search(cmd, &[&flat_flags[..], &[&ytm_url]].concat()) {
+        let mut tracks = finish_search_ex(&convert_print_lines(&stdout), query, false);
+        tracks.retain(|t| t.duration_secs > 0 && t.duration_secs <= 900);
+        for t in tracks {
+            if seen.insert(t.id.clone()) {
+                merged.push(t);
+            }
+        }
+    }
+
+    // 2. Plain YouTube search to include music videos / live / OST / covers.
+    let yt_url = format!("ytsearch45:{query}");
+    if let Ok(stdout) = run_flat_search(cmd, &[&flat_flags[..], &[&yt_url]].concat()) {
+        let mut tracks = finish_search_ex(&convert_print_lines(&stdout), query, true);
+        tracks.retain(|t| t.duration_secs <= 900);
+        for t in tracks {
+            if seen.insert(t.id.clone()) {
+                merged.push(t);
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return Err("No online results found".to_owned());
+    }
+    Ok(split_pages(merged, PAGE_SIZE))
 }
 
 /// Split a flat track list into `size`-track pages.

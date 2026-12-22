@@ -59,6 +59,13 @@ const BADGE_PALETTE: [(Color32, Color32); 6] = [
 // App state
 // ---------------------------------------------------------------------------
 
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum SearchFilter {
+    #[default]
+    Songs,
+    Mv,
+}
+
 #[derive(Default, PartialEq, Clone, Copy)]
 #[derive(Debug)]
 pub enum Page {
@@ -232,6 +239,9 @@ pub struct PlayerApp {
     /// Volume level remembered when muting, restored on unmute.
     pre_mute_volume: f32,
     search_text: String,
+    /// Active top-bar search filter (`Songs` | `Songs + MV` | `MV`).
+    /// Defaults to `Songs` on startup (not persisted to state.json).
+    search_filter: SearchFilter,
     shuffle: bool,
     /// Unified playback queue for every source view (search results, local
     /// tracks, liked songs, playlists). Auto-advance navigates this list.
@@ -1006,6 +1016,7 @@ impl Default for PlayerApp {
             favorites: std::collections::HashSet::new(),
             pre_mute_volume: 0.8,
             search_text: String::new(),
+            search_filter: SearchFilter::Songs,
             shuffle: false,
             playback_queue: Vec::new(),
             queue_index: None,
@@ -1422,6 +1433,15 @@ impl PlayerApp {
 
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(12.0, 8.0);
+        // Keep the scrollbar width constant on hover so it never expands or
+        // shifts track rows horizontally; only color/opacity brighten subtly.
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 6.0;
+        style.spacing.scroll.floating_width = 6.0;
+        style.spacing.scroll.floating_allocated_width = 6.0;
+        style.spacing.scroll.dormant_handle_opacity = 0.45;
+        style.spacing.scroll.active_handle_opacity = 0.7;
+        style.spacing.scroll.interact_handle_opacity = 0.85;
         ctx.set_style(style);
     }
 
@@ -4289,7 +4309,10 @@ impl PlayerApp {
         // Cache hit: show results immediately, no yt-dlp round-trip.
         // Entries expire after 15 minutes so repeated searches don't serve
         // stale results, and the cache holds at most 30 queries.
-        let cache_key = query.trim().to_lowercase();
+        let cache_key = match self.search_filter {
+            SearchFilter::Songs => query.trim().to_lowercase(),
+            SearchFilter::Mv => format!("{}\0mv", query.trim().to_lowercase()),
+        };
         self.evict_stale_search_cache();
         if let Some((pages, continuation, _)) = self.search_cache.get(&cache_key).cloned() {
             // Restore the full pagination set (all pages + next token).
@@ -4323,16 +4346,19 @@ impl PlayerApp {
         // from an earlier keystroke can never clobber newer results.
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
+        let search_filter = self.search_filter;
         std::thread::spawn(move || {
-            // Primary: InnerTube Songs filter over HTTPS — exact official
-            // studio songs, real artists/durations, no yt-dlp process.
-            // The fallback (yt-dlp) pre-splits its 45 results into
-            // 15-track pages; page 1 is shown now, the rest feed Next.
-            let result = match crate::youtube::innertube_song_search(&q) {
-                Ok((tracks, cont)) if !tracks.is_empty() => {
-                    Ok((vec![tracks], cont))
-                }
-                _ => crate::youtube::search(&cmd, &q, 10).map(|pages| (pages, None)),
+            // Primary: InnerTube API over HTTPS — fast, no yt-dlp process.
+            let result = match search_filter {
+                SearchFilter::Songs => match crate::youtube::innertube_song_search(&q) {
+                    Ok((tracks, cont)) if !tracks.is_empty() => Ok((vec![tracks], cont)),
+                    _ => crate::youtube::search(&cmd, &q, 10).map(|pages| (pages, None)),
+                },
+                SearchFilter::Mv => match crate::youtube::innertube_video_search(&q) {
+                    Ok((tracks, cont)) if !tracks.is_empty() => Ok((vec![tracks], cont)),
+                    _ => crate::youtube::search_with_videos(&cmd, &q, 10, true)
+                        .map(|pages| (pages, None)),
+                },
             };
             let _ = tx.send((q, generation, result));
         });
@@ -7336,7 +7362,12 @@ impl PlayerApp {
             .fill(Color32::from_rgb(38, 38, 38))
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)))
             .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(4, 4))
+            .inner_margin(egui::Margin {
+                left: 4,
+                right: 4,
+                top: 4,
+                bottom: 8,
+            })
             .shadow(egui::Shadow {
                 offset: [0, 6],
                 blur: 18,
@@ -9508,7 +9539,7 @@ fn search_pill(ui: &mut Ui, search_text: &mut String, max_width: f32) -> bool {
     // computed by the caller). Guaranteed geometry inside - the clear
     // button never leaves the pill - and the following widget flows
     // strictly after it.
-    let pill_w = ui.available_width().min(max_width).clamp(320.0, 560.0);
+    let pill_w = ui.available_width().min(max_width).clamp(180.0, 560.0);
     let (pill_rect, _) =
         ui.allocate_exact_size(egui::vec2(pill_w, 41.0), egui::Sense::hover());
     let height = pill_rect.height();
@@ -9908,7 +9939,12 @@ impl eframe::App for PlayerApp {
                             Color32::from_rgb(62, 62, 62),
                         ))
                         .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(4, 4))
+                        .inner_margin(egui::Margin {
+                left: 4,
+                right: 4,
+                top: 4,
+                bottom: 8,
+            })
                         .shadow(egui::Shadow::NONE)
                         .show(ui, |ui| {
                             self.draw_track_context_menu(ui);
@@ -10484,8 +10520,8 @@ impl PlayerApp {
             // lead spacer balances the right block against the left one.
             let nav_block_w = 34.0 + 4.0 + 34.0 + 12.0; // two buttons + gap + spacing
             let bar_w = ui.available_width();
-            let right_block_w = 30.0; // fullscreen toggle
-            let pill_max = (bar_w - 140.0).clamp(320.0, 560.0);
+            let right_block_w = 30.0 + 10.0 + 116.0; // fullscreen + gap + Songs|MV pill
+            let pill_max = (bar_w - nav_block_w - right_block_w - 24.0).clamp(240.0, 560.0);
             let lead = (((bar_w - nav_block_w - right_block_w) - pill_max) / 2.0).max(0.0);
             ui.add_space(lead);
             let search_changed = search_pill(ui, &mut self.search_text, pill_max);
@@ -10527,6 +10563,81 @@ impl PlayerApp {
                 if resp.clicked() {
                     self.pending_fullscreen_toggle = true;
                 }
+                ui.add_space(10.0);
+                // Songs | MV segmented pill anchored immediately left of fullscreen.
+                // Use an explicit fixed width so it never stretches inside right_to_left.
+                let pill_frame = egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(20, 22, 28, 145))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(20))
+                    .inner_margin(egui::Margin::symmetric(4, 4));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(112.0, 39.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        pill_frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let mut changed = false;
+                            for (label, target_filter, tip) in [
+                                (
+                                    "Songs",
+                                    SearchFilter::Songs,
+                                    "Official YouTube Music songs only",
+                                ),
+                                ("MV", SearchFilter::Mv, "Music videos only"),
+                            ] {
+                                let active = self.search_filter == target_filter;
+                                let fill = if active {
+                                    Color32::from_rgba_unmultiplied(30, 215, 96, 48)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let stroke = if active {
+                                    Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.55))
+                                } else {
+                                    Stroke::NONE
+                                };
+                                let text_color = if active { TEXT } else { TEXT_MUTED };
+                                let btn = egui::Button::new(
+                                    RichText::new(label).size(12.0).color(text_color),
+                                )
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(egui::CornerRadius::same(16))
+                                .min_size(Vec2::new(0.0, 29.0));
+                                let resp = ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip);
+                                if resp.clicked() && !active {
+                                    self.search_filter = target_filter;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let q = self.search_text.trim().to_owned();
+                                let q_low = q.to_lowercase();
+                                self.search_cache.remove(&q_low);
+                                self.search_cache.remove(&format!("{q_low}\0mv"));
+                                self.online_results.clear();
+                                self.search_pages.clear();
+                                self.search_page_index = 0;
+                                self.search_continuation = None;
+                                self.online_results_for.clear();
+                                self.online_error = None;
+                                self.last_dispatched_query.clear();
+                                self.search_generation = self.search_generation.wrapping_add(1);
+                                if !q.is_empty() {
+                                    self.yt_search_in_flight = true;
+                                    self.dispatch_online_search(q);
+                                }
+                            }
+                        });
+                    },
+                );
             });
         });
     }
@@ -10705,7 +10816,11 @@ impl PlayerApp {
                     .id_salt(scroll_id)
                     .auto_shrink([false, false]);
                 if playlist_detail_open {
-                    outer_area = outer_area.scroll_source(egui::scroll_area::ScrollSource::NONE);
+                    outer_area = outer_area
+                        .scroll_source(egui::scroll_area::ScrollSource::NONE)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        );
                 } else {
                     outer_area = outer_area
                         .scroll_source(scroll_source)
@@ -11707,7 +11822,12 @@ ui.add_space(8.0);
                     .fill(Color32::from_rgb(38, 38, 38))
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)))
                     .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .inner_margin(egui::Margin {
+                left: 4,
+                right: 4,
+                top: 4,
+                bottom: 8,
+            })
                     .shadow(egui::Shadow {
                         offset: [0, 6],
                         blur: 18,
@@ -13071,24 +13191,32 @@ ui.add_space(8.0);
                         // remaining width so it never runs under them.
                         let add_center = Pos2::new(lrect.right() - 36.0, lrect.center().y);
                         let heart_center = Pos2::new(add_center.x - 40.0, lrect.center().y);
-                        let text_w = (heart_center.x - 16.0 - 8.0 - text_x).max(60.0);
+                        let text_w = (heart_center.x - 16.0 - 10.0 - text_x).max(60.0);
                         let title_w = text_w;
-                        let title_galley = ui.painter().layout(
-                            truncate(&track.title, title_w / 8.0),
+                        let mut title_job = egui::text::LayoutJob::simple(
+                            track.title.clone(),
                             FontId::proportional(16.0),
                             TEXT,
-                            f32::INFINITY,
+                            title_w,
                         );
+                        title_job.wrap = egui::text::TextWrapping::truncate_at_width(title_w);
+                        title_job.wrap.max_rows = 1;
+                        let title_galley = ui.painter().layout_job(title_job);
                         let subtitle = if online_buffering {
                             "Loading stream..."
                         } else {
                             &track.artist
                         };
-                        let artist_galley = ui.painter().layout_no_wrap(
-                            truncate(subtitle, title_w / 6.8),
+                        let artist_color = if online_buffering { TEXT_FAINT } else { TEXT_MUTED };
+                        let mut artist_job = egui::text::LayoutJob::simple(
+                            subtitle.to_owned(),
                             FontId::proportional(13.5),
-                            if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
+                            artist_color,
+                            title_w,
                         );
+                        artist_job.wrap = egui::text::TextWrapping::truncate_at_width(title_w);
+                        artist_job.wrap.max_rows = 1;
+                        let artist_galley = ui.painter().layout_job(artist_job);
                         let artist_link_hovered = false;
                         // Vertically center the combined two-line text block
                         // (title + 3px gap + artist) against the artwork's
@@ -13097,12 +13225,17 @@ ui.add_space(8.0);
                         const TEXT_GAP: f32 = 3.0;
                         let block_h = title_galley.size().y + TEXT_GAP + artist_galley.size().y;
                         let block_top = lrect.center().y - block_h / 2.0;
-                        ui.painter().galley(
+                        let text_clip = Rect::from_min_max(
+                            Pos2::new(text_x, lrect.top()),
+                            Pos2::new(text_x + title_w, lrect.bottom()),
+                        );
+                        let text_painter = ui.painter().with_clip_rect(text_clip);
+                        text_painter.galley(
                             Pos2::new(text_x, block_top),
                             title_galley.clone(),
                             TEXT,
                         );
-                        ui.painter().galley(
+                        text_painter.galley(
                             Pos2::new(text_x, block_top + title_galley.size().y + TEXT_GAP),
                             artist_galley.clone(),
                             if artist_link_hovered { ACCENT } else if online_buffering { TEXT_FAINT } else { TEXT_MUTED },
@@ -13194,33 +13327,54 @@ ui.add_space(8.0);
                                 Color32::from_rgb(58, 58, 58),
                             ));
                         }
-                        let plus_color = if add_resp.hovered() { TEXT } else { TEXT_MUTED };
-                        let arm = 6.0;
-                        ui.painter().add(Shape::rect_filled(
-                            Rect::from_center_size(add_center, Vec2::new(arm * 2.0, 1.8)),
-                            egui::CornerRadius::same(1),
-                            plus_color,
-                        ));
-                        ui.painter().add(Shape::rect_filled(
-                            Rect::from_center_size(add_center, Vec2::new(1.8, arm * 2.0)),
-                            egui::CornerRadius::same(1),
-                            plus_color,
-                        ));
+                        // Show a green checkmark when the playing track is
+                        // already in any playlist; clicking still opens the
+                        // Add-to-playlist modal so membership can be managed.
+                        let bar_in_playlist = if let Some(ref online) = self.online_now_playing {
+                            self.track_in_any_playlist(&online.id, &online.title)
+                        } else if let Some(id) = self.current_track_id {
+                            self.library
+                                .track(id)
+                                .map(|t| {
+                                    let k = t.stable_key();
+                                    self.library.playlists.iter().any(|p| p.contains_key(&k))
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if bar_in_playlist {
+                            paint_check(ui, add_center, 8.5, ACCENT);
+                        } else {
+                            let plus_color = if add_resp.hovered() { TEXT } else { TEXT_MUTED };
+                            let arm = 6.0;
+                            ui.painter().add(Shape::rect_filled(
+                                Rect::from_center_size(add_center, Vec2::new(arm * 2.0, 1.8)),
+                                egui::CornerRadius::same(1),
+                                plus_color,
+                            ));
+                            ui.painter().add(Shape::rect_filled(
+                                Rect::from_center_size(add_center, Vec2::new(1.8, arm * 2.0)),
+                                egui::CornerRadius::same(1),
+                                plus_color,
+                            ));
+                        }
                         if add_resp.clicked() {
                             // Same (key, title) shape the context-menu
                             // picker uses; key = stable identity of the
                             // active track ("yt:<id>" or local stable key).
                             if let Some(online) = self.online_now_playing.clone() {
-                                self.bar_add_menu_track = Some((
-                                    format!("yt:{}", online.id),
-                                    online.title.clone(),
-                                ));
-                                self.just_opened_bar_add_menu = true;
+                                let key = format!("yt:{}", online.id);
+                                // Ensure the track metadata is registered so
+                                // Playlist Detail's resolve_full() displays it.
+                                self.online_tracks.insert(key.clone(), online.clone());
+                                self.add_menu_track = Some((key, online.title.clone()));
+                                self.just_opened_add_modal = true;
                             } else if let Some(id) = self.current_track_id {
                                 if let Some(track) = self.library.track(id) {
-                                    self.bar_add_menu_track =
+                                    self.add_menu_track =
                                         Some((track.stable_key(), track.title.clone()));
-                                    self.just_opened_bar_add_menu = true;
+                                    self.just_opened_add_modal = true;
                                 }
                             }
                         }
@@ -16960,15 +17114,17 @@ impl PlayerApp {
         // hovered artist's accent tints the background).
         let hovered_now = self.followed_hover_artist.take();
         let _ = hovered_now;
-        let per_row = 6usize;
-        let card_w = ((ui.available_width() - 12.0 * (per_row as f32 - 1.0))
-            / per_row as f32)
+        let gap = 12.0_f32;
+        let avail = (ui.available_width() - 16.0).max(120.0);
+        let per_row = ((avail + gap) / (120.0 + gap)).floor().clamp(1.0, 6.0) as usize;
+        let card_w = ((avail - gap * (per_row as f32 - 1.0)) / per_row as f32)
             .clamp(120.0, 190.0);
         let mut chunk: Vec<String> = Vec::new();
         for name in names {
             chunk.push(name.clone());
             if chunk.len() == per_row {
                 self.draw_followed_artist_row(ui, &chunk.clone(), card_w);
+                ui.add_space(gap);
                 chunk.clear();
             }
         }
@@ -16977,13 +17133,16 @@ impl PlayerApp {
         }
     }
 
-    /// One row of followed-artist cards (up to 6 per row).
+    /// One row of followed-artist cards (responsive, up to 6 per row).
     fn draw_followed_artist_row(&mut self, ui: &mut Ui, names: &[String], card_w: f32) {
         let card_h = 158.0_f32;
         ui.horizontal(|ui| {
-            for name in names {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, name) in names.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(12.0);
+                }
                 self.draw_followed_artist_card(ui, name, card_w, card_h);
-                ui.add_space(12.0);
             }
         });
     }
@@ -17892,6 +18051,11 @@ impl PlayerApp {
                     }
                     let mut added = false;
                     let mut close = false;
+                    egui::ScrollArea::vertical()
+                        .id_salt("add_to_playlist_scroll")
+                        .max_height(300.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                     for name in &playlists {
                         let keys_for_row: Vec<String> = if batch {
                             batch_keys.clone()
@@ -17906,23 +18070,56 @@ impl PlayerApp {
                                 .map(|p| p.contains_key(k))
                                 .unwrap_or(false)
                         });
-                        // Plain ASCII markers: `✓`/`＋` are risky glyphs
-                        // (no Dingbats coverage after the Japanese font
-                        // fallback was dropped). `[in]` reads as "in
-                        // playlist" in every font.
-                        let label = if already {
-                            format!("[in]  {name}")
+                        let row_w = ui.available_width();
+                        let (row_rect, row_resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::click());
+                        let hovered = row_resp.hovered();
+                        let bg = if hovered {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
                         } else {
-                            format!("+  {name}")
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 8)
                         };
-                        if ui
-                            .button(RichText::new(label).color(if already {
-                                ACCENT
-                            } else {
-                                TEXT
-                            }))
-                            .clicked()
-                        {
+                        ui.painter().add(Shape::rect_filled(
+                            row_rect,
+                            egui::CornerRadius::same(8),
+                            bg,
+                        ));
+                        let text_max_w = (row_rect.width() - 44.0).max(40.0);
+                        let text_color = if already { ACCENT } else { TEXT };
+                        let mut job = egui::text::LayoutJob::simple(
+                            name.clone(),
+                            FontId::proportional(14.0),
+                            text_color,
+                            text_max_w,
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(text_max_w);
+                        job.wrap.max_rows = 1;
+                        let galley = ui.painter().layout_job(job);
+                        let text_pos = Pos2::new(
+                            row_rect.left() + 12.0,
+                            row_rect.center().y - galley.size().y / 2.0,
+                        );
+                        let text_clip = Rect::from_min_max(
+                            Pos2::new(row_rect.left() + 10.0, row_rect.top()),
+                            Pos2::new(row_rect.right() - 32.0, row_rect.bottom()),
+                        );
+                        ui.painter()
+                            .with_clip_rect(text_clip)
+                            .galley(text_pos, galley, text_color);
+                        let icon_center = Pos2::new(row_rect.right() - 18.0, row_rect.center().y);
+                        if already {
+                            paint_check(ui, icon_center, 8.5, ACCENT);
+                        } else {
+                            let plus_color = if hovered { TEXT } else { TEXT_MUTED };
+                            ui.painter().text(
+                                icon_center,
+                                egui::Align2::CENTER_CENTER,
+                                "+",
+                                FontId::proportional(16.0),
+                                plus_color,
+                            );
+                        }
+                        if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                             if let Some(pl) =
                                 self.library.playlists.iter_mut().find(|p| &p.name == name)
                             {
@@ -17933,6 +18130,7 @@ impl PlayerApp {
                             added = true;
                         }
                     }
+                    });
                     ui.add_space(10.0);
                     // "+ New Playlist": open the name prompt (pre-filled
                     // with the next sequential default) instead of creating
@@ -17975,11 +18173,12 @@ impl PlayerApp {
                 // Both are suppressed on the opening frame: the `+` click
                 // that raised the popup also registers as a press outside
                 // its rect, which is why `just_opened_add_modal` exists.
-                let popup_rect = modal_resp.response.rect;
+                let popup_rect = modal_resp.response.rect.expand(4.0);
                 let press_outside = ctx.input(|i| {
-                    i.pointer.any_pressed()
+                    i.pointer.primary_pressed()
                         && i.pointer
-                            .interact_pos()
+                            .press_origin()
+                            .or_else(|| i.pointer.interact_pos())
                             .map_or(false, |pos| !popup_rect.contains(pos))
                 });
                 let escape = ui.input(|i| i.key_pressed(Key::Escape));
@@ -17988,7 +18187,7 @@ impl PlayerApp {
                     self.add_menu_track = None;
                     self.add_menu_keys.clear();
                     self.just_opened_add_modal = false;
-                } else if self.just_opened_add_modal && !ctx.input(|i| i.pointer.any_pressed()) {
+                } else if self.just_opened_add_modal && !ctx.input(|i| i.pointer.any_down()) {
                     // Opening frame is over (no press held this frame):
                     // re-arm outside-press dismissal for subsequent frames.
                     self.just_opened_add_modal = false;
@@ -20212,24 +20411,24 @@ fn online_result_row(
     // (a single click already plays), narrower action strip.
     compact: bool,
 ) -> OnlineRowAction {
-    let row_h = if compact { 44.0 } else { 60.0 };
+    let row_h = if compact { 56.0 } else { 64.0 };
     let inner_w = ui.available_width();
     // ♥ + + + Save in full mode; ♥ + + in compact (no Play pill; Save
     // stays so the track can still be downloaded from Liked Songs).
     let actions_w = if compact { 152.0 } else { 295.0 };
-    let right_pad = 4.0;
+    let right_pad = 14.0;
     // One exact row rect for the full row width, split mathematically:
     // left info area + right action area (anchored to the right edge).
     let (full_rect, response) = ui.allocate_exact_size(
         egui::vec2(inner_w, row_h),
         egui::Sense::hover(),
     );
-    let hovered = response.hovered();
+    let hovered = response.hovered() || ui.rect_contains_pointer(full_rect);
     // Frameless flush rows on BOTH modes (Search Results and Liked Songs):
     // no resting card background, no green outline box — only a subtle
     // translucent hover/active fill; the active state is carried by the
     // green title text. Same treatment as the Playlist Detail tracklist.
-    if selected || hovered {
+    if !is_current && (selected || hovered) {
         paint_row_hover_glass(ui.painter(), full_rect, 6);
     }
     // Selection / context-menu interactions over the full row (behind the
@@ -20316,12 +20515,16 @@ fn online_result_row(
         draw_track_art(child.painter(), badge_rect, &track.title, thumbnail);
         child.add_space(10.0);
         let text_w = (left_rect.width() - thumb - 10.0).max(40.0);
+        // Vertically center the 2-line title+subtitle block around the same
+        // midline as the 40x40 cover art and right-side controls.
+        let text_h = 38.0_f32;
         child
             .allocate_ui_with_layout(
-                egui::vec2(text_w, row_h),
+                egui::vec2(text_w, text_h),
                 Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_max_width(text_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(
                         egui::Label::new(
                             RichText::new(&track.title)
@@ -22894,14 +23097,24 @@ fn menu_item(
 
 /// Muted header row: truncated track title or "N songs selected".
 fn menu_header(ui: &mut Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(224.0, 22.0), Sense::hover());
-    ui.painter().text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        truncate(text, 30.0),
-        FontId::proportional(11.5),
-        Color32::from_rgb(0xA7, 0xA7, 0xA7),
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(224.0, 28.0), Sense::hover());
+    let inner_w = (rect.width() - 24.0).max(40.0);
+    let color = Color32::from_rgb(0xC8, 0xC8, 0xC8);
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        FontId::proportional(13.0),
+        color,
+        inner_w,
     );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+    job.wrap.max_rows = 1;
+    let galley = ui.painter().layout_job(job);
+    let pos = Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+    let clip = Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0, rect.top()),
+        Pos2::new(rect.right() - 10.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(clip).galley(pos, galley, color);
 }
 
 /// Thin 1px separator with 4px vertical padding (between groups only).

@@ -50,7 +50,34 @@ fn windows_wheel_scroll_lines() -> f32 {
     lines as f32
 }
 
+fn install_crash_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let dir = std::path::PathBuf::from(appdata).join("Sonora");
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("crash.log");
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let bt = std::backtrace::Backtrace::force_capture();
+            let entry = format!("[{ts}] PANIC: {info}\nBacktrace:\n{bt}\n\n");
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = f.write_all(entry.as_bytes());
+            }
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result {
+    install_crash_hook();
     // Restore the last window geometry saved in playback_state.json so
     // Sonora reopens at the size/position the user left it (1280x800
     // centered default on first run or when nothing was saved).
