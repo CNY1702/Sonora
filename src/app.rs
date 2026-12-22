@@ -5542,7 +5542,11 @@ impl PlayerApp {
         }
         // STRICT (BUG 1 fix): the old check compared a cleaned title only
         // (clean_search_title strips "(Cover)"/"(Live)"...), which ticked
-        // covers by other artists. Require exact title AND exact artist.
+        // covers by other artists. Require exact title AND exact artist —
+        // AND that the matched file still EXISTS on disk: a deleted file
+        // (Sources page Delete) must immediately read as "not saved" so
+        // the ↓ Save button / "Save Offline (.m4a)" menu item reappear
+        // and the track can be re-downloaded.
         let title_norm = title.trim().to_lowercase();
         !title_norm.is_empty()
             && self
@@ -5554,6 +5558,10 @@ impl PlayerApp {
                         && t.artist.trim().to_lowercase()
                             == t.artist.trim().to_lowercase()
                         && t.artist.trim().to_lowercase() != "unknown artist"
+                        && t.path
+                            .as_ref()
+                            .map(|p| p.is_file())
+                            .unwrap_or(false)
                 })
     }
 
@@ -5584,8 +5592,7 @@ impl PlayerApp {
         video_id: &str,
         title: &str,
         known: (&str, u32),
-    ) -> bool {
-        let yt_key = format!("yt:{video_id}");
+    ) -> bool {        let yt_key = format!("yt:{video_id}");
         // STRICT matching (BUG 1 fix): the checkmark lights up ONLY for the
         // exact same upload. The old fallback compared a title stripped by
         // clean_search_title (which removes "(Cover)", "(Remix)", "(Live)"
@@ -5701,12 +5708,39 @@ impl PlayerApp {
         0
     }
 
+    /// True when a playlist row (key + track) IS the currently playing
+    /// track — regardless of where playback started (row click, right-click
+    /// "Play Selected", Search, Queue, Liked Songs). Match order:
+    ///   1. library id (local rows, never the u32::MAX online sentinel);
+    ///   2. exact "yt:<video_id>" active key;
+    ///   3. cross-type fallback: exact normalized (title, artist) between
+    ///      the playing side and the row side (an online result played from
+    ///      Search matching the same song saved as a local file, or vice
+    ///      versa). Empty/unknown artists never match, so covers stay dark.
+    fn playlist_row_is_playing(
+        &self,
+        track_key: &str,
+        track: &Track,
+        current_track_id: Option<u32>,
+        active_track_key: Option<&str>,
+        online_now_playing: Option<&crate::youtube::OnlineTrack>,
+        playing_local: Option<&Track>,
+    ) -> bool {
+        is_playing_match(
+            track_key,
+            track,
+            current_track_id,
+            active_track_key,
+            online_now_playing,
+            playing_local,
+        )
+    }
+
     /// STRICT membership check for the artist-profile rows' + / checkmark
     /// state: exact normalized title + exact normalized artist (never
     /// containment, never title-only), so covers / remixes / other
     /// artists never tick.
-    fn playlist_contains_title_artist(&self, title: &str, artist: &str) -> bool {
-        let title_norm = title.trim().to_lowercase();
+    fn playlist_contains_title_artist(&self, title: &str, artist: &str) -> bool {        let title_norm = title.trim().to_lowercase();
         let artist_norm = clean_profile_artist(artist).trim().to_lowercase();
         if title_norm.is_empty() || artist_norm.is_empty() {
             return false;
@@ -5741,8 +5775,21 @@ impl PlayerApp {
             self.yt_downloading.remove(&video_id);
             match outcome {
                 crate::youtube::DownloadOutcome::Saved => {
-                    // Add the chosen folder to Sources if new (rescans too).
-                    self.add_or_rescan_folder(folder.clone());
+                    // Register the folder the file landed in. The channel
+                    // carries the EXACT chosen save path for the "Save
+                    // Offline" dialog flow (a FILE, e.g. ...\Music\X.m4a)
+                    // and a plain folder for the ↓ Save flow — only a real
+                    // directory may ever become a Source row; a file's
+                    // parent folder is what gets registered/rescanned.
+                    let target = if folder.is_dir() {
+                        folder.clone()
+                    } else {
+                        folder
+                            .parent()
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(|| folder.clone())
+                    };
+                    self.add_or_rescan_folder(target);
                     self.yt_saved.insert(video_id);
                     // Success clears any stale save error banner...
                     self.online_error = None;
@@ -5767,9 +5814,28 @@ impl PlayerApp {
     /// Add or rescan a folder source. Existing paths are rescanned in-place
     /// (no duplicate rows); new folders get a fresh source id.
     fn add_or_rescan_folder(&mut self, folder: std::path::PathBuf) {
-        // New source (first registration): append a placeholder immediately
-        // so Sources/Tracks show it on this frame; its scan lands via
-        // poll_folder_scans and fills the tracks in.
+        // Only actual DIRECTORIES may become Sources. A file path that
+        // slips through (legacy state or a save-completion handler) is
+        // replaced by its parent folder, so Sources never shows rows like
+        // "Undone.m4a • Local folder • C:\...\Undone.m4a".
+        let folder = if !folder.is_dir() {
+            match folder.parent().map(std::path::Path::to_path_buf) {
+                Some(parent) if parent.is_dir() => parent,
+                // Neither a dir nor has a dir parent: nothing to register.
+                _ => return,
+            }
+        } else {
+            folder
+        };
+        // Defensive cleanup: drop any persisted source row whose folder is
+        // not a real directory (e.g. the old "downloaded file as folder"
+        // bug wrote file paths into Sources).
+        self.sources.retain(|s| {
+            s.folder
+                .as_ref()
+                .map(|f| std::path::Path::new(f).is_dir())
+                .unwrap_or(true)
+        });
         let existing = self
             .sources
             .iter()
@@ -6893,9 +6959,21 @@ impl PlayerApp {
                 self.clamped_selection(resolved.len())
                     .into_iter()
                     .filter_map(|i| {
-                        resolved
-                            .get(i)
-                            .map(|(_key, t)| (Some(t.clone()), None))
+                        resolved.get(i).and_then(|(key, _t)| {
+                            // Online entries must surface as REAL online
+                            // tracks, not resolve_full's pseudo-Track
+                            // (id u32::MAX): the menu handlers play/queue/
+                            // like/save online rows through the yt stream
+                            // path, which a pseudo local track silently
+                            // no-ops on.
+                            if let Some(o) = self.online_tracks.get(key) {
+                                Some((None, Some(o.clone())))
+                            } else {
+                                self.library
+                                    .track_by_key(key)
+                                    .map(|t| (Some(t.clone()), None))
+                            }
+                        })
                     })
                     .collect()
             }
@@ -6905,6 +6983,35 @@ impl PlayerApp {
 
     /// Play the first selected track and queue the rest right after it.
     fn context_play_selected(&mut self) {
+        // Playlist target: route through the EXACT playback path a row
+        // click uses (play_playlist_track_named), so the playlist-shaped
+        // queue, active_playlist_id, and the green now-playing highlight
+        // all update identically — instead of play_track/play_online_track
+        // rebuilding a view-shaped queue that leaves the playlist rows dark.
+        if let Some(ContextMenuTarget::Playlist(name)) = self.open_track_context_menu.clone() {
+            let resolved = self
+                .library
+                .playlists
+                .iter()
+                .find(|p| p.name == *name)
+                .map(|pl| pl.resolve_full(&self.library, &self.online_tracks));
+            if let Some(resolved) = resolved {
+                if !resolved.is_empty() {
+                    // Start at the right-clicked row (its frozen membership
+                    // key); fall back to the first selected row, then 0.
+                    let start = self
+                        .context_menu_playlist_key
+                        .as_deref()
+                        .and_then(|key| resolved.iter().position(|(k, _t)| k == key))
+                        .or_else(|| {
+                            self.clamped_selection(resolved.len()).into_iter().next()
+                        })
+                        .unwrap_or(0);
+                    self.play_playlist_track_named(&resolved, start, Some(&name));
+                }
+            }
+            return;
+        }
         // Single row: play the EXACT captured right-clicked track (the
         // selection snapshot can be empty or drift on Liked Songs, where
         // the online rows' indices don't exist in the Search view). Batch:
@@ -11389,6 +11496,33 @@ ui.add_space(8.0);
         }
         self.favorites.remove(&track.id);
         self.remove_track(track.id);
+        // The file is gone from disk: drop any yt_saved stamp matching this
+        // track (exact key "yt:<id>" or the downloaded "Artist - Title"
+        // name) so Search/Liked/context menus read it as NOT saved and the
+        // ↓ Save / Save Offline actions reappear immediately.
+        if let Some(path) = &track.path {
+            let file_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.trim().to_lowercase());
+            self.yt_saved.retain(|vid| {
+                let downloaded = self
+                    .online_tracks
+                    .get(&format!("yt:{vid}"))
+                    .map(|o| {
+                        o.title.trim().to_lowercase() == track.title.trim().to_lowercase()
+                    })
+                    .unwrap_or(false);
+                !downloaded
+                    || file_stem
+                        .as_deref()
+                        .map(|stem| {
+                            stem != sanitize_file_name(&track.title).to_lowercase()
+                                && !stem.contains(&track.title.trim().to_lowercase())
+                        })
+                        .unwrap_or(true)
+            });
+        }
         self.save_state();
         // Rescan the owning folder so the library matches the disk.
         let folders: Vec<std::path::PathBuf> = self
@@ -14720,6 +14854,14 @@ impl PlayerApp {
         let active_track_key = self.active_track_key.clone();
         let active_playlist = name.to_owned();
         let current_track_id = self.current_track_id;
+        // Now-playing snapshots for the cross-type highlight match: the
+        // playing online track and the playing local track (either side
+        // may back the current playback; cloned before &mut self use).
+        let online_now_playing = self.online_now_playing.clone();
+        let playing_local = self
+            .current_track_id
+            .filter(|id| *id != u32::MAX)
+            .and_then(|id| self.library.track(id).cloned());
         let mut row_thumbs: Vec<Option<egui::TextureHandle>> = Vec::new();
         for (key, track) in tracks.iter() {
             let url = self.showcase_thumbnail_url(key, track);
@@ -14771,20 +14913,24 @@ impl PlayerApp {
                                 } else {
                                     favorites.contains(&track.id)
                                 };
-                                // Active-track highlight: gated on THIS
-                                // playlist being active + EXACT identity
-                                // match (library id / "yt:<video_id>" active
-                                // key). No normalized-title fallback: titles
-                                // differing only by a parenthetical qualifier
-                                // ("... (Alternate Lyrics)") must never
-                                // highlight together.
-                                let is_current = self.active_playlist_id.as_deref()
-                                    == Some(active_playlist.as_str())
-                                    && (match current_track_id {
-                                        Some(id) if id != u32::MAX => track.id == id,
-                                        _ => active_track_key.as_deref()
-                                            == Some(track_key.as_str()),
-                                    });
+                                // Active-track highlight: match the row
+                                // against the CURRENTLY PLAYING track by
+                                // identity (library id / "yt:<video_id>"
+                                // active key), with an exact normalized
+                                // (title, artist) cross-type fallback — so
+                                // the row lights up no matter where
+                                // playback started (row click, right-click
+                                // "Play Selected", Search, Queue, Liked
+                                // Songs). Same-kind identity mismatches and
+                                // unknown artists never highlight.
+                                let is_current = self.playlist_row_is_playing(
+                                    track_key,
+                                    track,
+                                    current_track_id,
+                                    active_track_key.as_deref(),
+                                    online_now_playing.as_ref(),
+                                    playing_local.as_ref(),
+                                );
                                 let (row, row_rect, row_dragged, row_drag_stopped) =
                                     playlist_detail_track_row(
                                         ui,
@@ -14848,8 +14994,16 @@ impl PlayerApp {
                                         // (owned by this playlist card) and
                                         // raise the SHARED track context menu
                                         // with the Playlist target. The exact
-                                        // clicked track is captured here.
-                                        self.capture_context_menu_track(Some(track), None);
+                                        // clicked track is captured here —
+                                        // as a REAL online track for "yt:"
+                                        // keys (a resolve_full pseudo-Track
+                                        // with id u32::MAX makes every menu
+                                        // action no-op).
+                                        if let Some(o) = self.online_tracks.get(track_key).cloned() {
+                                            self.capture_context_menu_track(None, Some(&o));
+                                        } else {
+                                            self.capture_context_menu_track(Some(track), None);
+                                        }
                                         self.capture_context_menu_playlist_key(track_key);
                                         self.selected_indices.clear();
                                         self.selected_indices.insert(i);
@@ -15079,6 +15233,10 @@ impl PlayerApp {
                 self.current_track_id,
                 self.active_track_key.as_deref(),
                 self.active_playlist_id.as_deref(),
+                self.online_now_playing.as_ref(),
+                self.current_track_id
+                    .filter(|id| *id != u32::MAX)
+                    .and_then(|id| self.library.track(id)),
                 card_w,
                 &mut card_action,
                 &selected,
@@ -15140,7 +15298,15 @@ impl PlayerApp {
                     self.apply_row_click(idx, &RowClick::Context, tracks.len());
                     self.selection_playlist = Some(playlist.name.clone());
                     if let Some((key, t)) = tracks.get(idx) {
-                        self.capture_context_menu_track(Some(t), None);
+                        // Freeze a REAL online track for "yt:" keys: a
+                        // resolve_full pseudo-Track (id u32::MAX) makes
+                        // every menu action no-op. The exact playlist
+                        // membership key is kept for removal.
+                        if let Some(o) = self.online_tracks.get(key).cloned() {
+                            self.capture_context_menu_track(None, Some(&o));
+                        } else {
+                            self.capture_context_menu_track(Some(t), None);
+                        }
                         self.capture_context_menu_playlist_key(key);
                     }
                     self.open_track_context_menu =
@@ -15309,11 +15475,15 @@ impl PlayerApp {
                 };
                 playlist_grid_card(
                     ui,
-                    playlist,
+                    &playlist,
                     &resolved,
                     self.current_track_id,
                     self.active_track_key.as_deref(),
                     self.active_playlist_id.as_deref(),
+                    self.online_now_playing.as_ref(),
+                    self.current_track_id
+                        .filter(|id| *id != u32::MAX)
+                        .and_then(|id| self.library.track(id)),
                     card_w,
                     &mut action,
                     &selected,
@@ -15357,7 +15527,13 @@ impl PlayerApp {
                         self.apply_row_click(idx, &RowClick::Context, resolved.len());
                         self.selection_playlist = Some(playlist.name.clone());
                         if let Some((key, t)) = resolved.get(idx) {
-                            self.capture_context_menu_track(Some(t), None);
+                            // Real online track for "yt:" keys (see the
+                            // Playlists-card ContextMenu handler above).
+                            if let Some(o) = self.online_tracks.get(key).cloned() {
+                                self.capture_context_menu_track(None, Some(&o));
+                            } else {
+                                self.capture_context_menu_track(Some(t), None);
+                            }
                             self.capture_context_menu_playlist_key(key);
                         }
                         self.open_track_context_menu =
@@ -18646,6 +18822,22 @@ impl PlayerApp {
                     self.add_menu_track = Some((key, online.title.clone()));
                     self.just_opened_add_modal = true;
                 }
+                OnlineRowAction::Save => {
+                    let default_dir = self.sources.iter().find_map(|s| s.folder.clone());
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title("Choose folder to save audio");
+                    if let Some(dir) = &default_dir {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(folder) = dialog.pick_folder() {
+                        self.download_online_track(
+                            online.id.clone(),
+                            online.title.clone(),
+                            online.channel.clone(),
+                            folder,
+                        );
+                    }
+                }
                 OnlineRowAction::GoToArtist => {
                     let name = clean_profile_artist(&online.channel);
                     if !name.is_empty() {
@@ -21049,6 +21241,67 @@ pub struct GridCardDrag {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// True when a playlist row (key + track) IS the currently playing track —
+/// regardless of where playback started (row click, right-click "Play
+/// Selected", Search, Queue, Liked Songs). Match order:
+///   1. library id (local rows, never the u32::MAX online sentinel);
+///   2. exact "yt:<video_id>" active key;
+///   3. cross-type fallback: exact normalized (title, artist) between the
+///      playing side and the row side — an online track played from Search
+///      lighting its local/saved twin, or a local file lighting its online
+///      playlist row. Same-kind identity mismatches (two different local
+///      ids, two different video ids) and empty/unknown artists never
+///      match, so covers and remixes stay dark.
+fn is_playing_match(
+    track_key: &str,
+    track: &Track,
+    current_track_id: Option<u32>,
+    active_track_key: Option<&str>,
+    online_now_playing: Option<&crate::youtube::OnlineTrack>,
+    playing_local: Option<&Track>,
+) -> bool {
+    // 1. Local row vs local playing track: exact library id.
+    if let Some(id) = current_track_id {
+        if id != u32::MAX && track.id == id {
+            return true;
+        }
+    }
+    // 2. Exact "yt:<video_id>" active key (online rows and any row whose
+    // membership key is the played key).
+    if active_track_key == Some(track_key) {
+        return true;
+    }
+    // 3. Cross-type fallback ONLY: playing-online ↔ local row, or
+    // playing-local ↔ online row. Both sides must be exact normalized
+    // (title, artist) with a known artist.
+    let norm = |t: &str| t.trim().to_lowercase();
+    let row_title = norm(&track.title);
+    let row_artist = clean_profile_artist(&track.artist).to_lowercase();
+    if let Some(np) = online_now_playing {
+        if track.id == u32::MAX {
+            // Both online: only the exact video id (checked above) counts.
+            return false;
+        }
+        let (np_title, np_artist) = (norm(&np.title), clean_profile_artist(&np.channel));
+        return !np_title.is_empty()
+            && np_title == row_title
+            && !np_artist.is_empty()
+            && np_artist == row_artist;
+    }
+    if let Some(pl) = playing_local {
+        if track.id != u32::MAX {
+            // Both local: only the exact library id (checked above) counts.
+            return false;
+        }
+        let (pl_title, pl_artist) = (norm(&pl.title), clean_profile_artist(&pl.artist));
+        return !pl_title.is_empty()
+            && pl_title == row_title
+            && !pl_artist.is_empty()
+            && pl_artist == row_artist;
+    }
+    false
+}
+
 fn playlist_grid_card(
     ui: &mut Ui,
     playlist: &Playlist,
@@ -21056,6 +21309,11 @@ fn playlist_grid_card(
     current_track_id: Option<u32>,
     active_track_key: Option<&str>,
     active_playlist: Option<&str>,
+    // Now-playing snapshots for the cross-type highlight match (see
+    // PlayerApp::playlist_row_is_playing): the playing online track and the
+    // playing local track. Either may back current playback.
+    online_now_playing: Option<&crate::youtube::OnlineTrack>,
+    playing_local: Option<&Track>,
     width: f32,
     action: &mut PlaylistCardAction,
     selected_indices: &std::collections::BTreeSet<usize>,
@@ -21609,21 +21867,16 @@ fn playlist_grid_card(
         // share id u32::MAX) matched `current_track_id` in every card, so
         // row N lit up in every playlist at once. A row is highlighted
         // only when (1) this playlist started the current playback AND
-        // (2) the row is the currently playing track.
+        // (2) the row matches the playing track by identity or exact
+        // normalized (title, artist) cross-type fallback.
         let is_active_playlist =
             active_playlist == Some(playlist.name.as_str());
-        // Track match, in priority order: library id (locals), then the
-        // exact "yt:<video_id>" active key. NO normalized (title, artist)
-        // fallback — titles differing only by a parenthetical qualifier
-        // ("... (Alternate Lyrics)") normalize identically after junk-tag
-        // stripping and would highlight together. The exact key covers the
-        // healed-URL case because active_track_key is stamped from the
-        // played video id, not from mutable metadata.
+        // Track match: library id (locals), the exact "yt:<video_id>" active
+        // key, then an exact normalized (title, artist) cross-type fallback
+        // (search-played online track ↔ local playlist row and vice versa).
+        // Same-kind identity mismatches and unknown artists never match.
         let is_current = is_active_playlist
-            && match current_track_id {
-                Some(id) if id != u32::MAX => track.id == id,
-                _ => active_track_key == Some(track_key.as_str()),
-            };
+            && is_playing_match(track_key, track, current_track_id, active_track_key, online_now_playing, playing_local);
         // Row index is the position in the playlist track list — NOT
         // derived from the screen y coordinate (that produced garbage
         // indices and made every click a no-op).

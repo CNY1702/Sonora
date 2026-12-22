@@ -1110,6 +1110,7 @@ pub fn download_audio(
     artist: &str,
     title: &str,
 ) -> DownloadOutcome {
+    warn_if_no_ffmpeg();
     // "Artist - Title" output name; fall back to the bare title when the
     // artist is unknown. If the title already starts with the artist
     // (case-insensitive), don't prepend it a second time.
@@ -1142,9 +1143,27 @@ pub fn download_audio(
             fmt.to_owned(),
             "--no-playlist".to_owned(),
             "--windows-filenames".to_owned(),
+            "--fixup".to_owned(),
+            "force".to_owned(),
+            // FixupM4a (NOT the generic "ffmpeg:" bucket): with --fixup
+            // force it runs on every m4a download and remuxes the
+            // fragmented DASH container into a standard MP4 with `moov`
+            // at the front — without it Windows Media Player stalls at
+            // 0:00 (VLC tolerates the broken layout, WMP does not).
+            "--postprocessor-args".to_owned(),
+            "FixupM4a:-movflags +faststart".to_owned(),
             "-o".to_owned(),
             output_template.display().to_string(),
         ]);
+        // yt-dlp only remuxes when it can FIND ffmpeg; without this the
+        // FixupM4a step is skipped silently and the file stays fragmented.
+        // Pass the located binary explicitly (bundled next to Sonora.exe
+        // is NOT on the system PATH). Omitted entirely when ffmpeg is
+        // missing (an empty value makes yt-dlp fail).
+        if let Some(p) = locate_ffmpeg() {
+            args.push("--ffmpeg-location".to_owned());
+            args.push(p.display().to_string());
+        }
         if let Some(extractor) = extractor {
             args.push("--extractor-args".to_owned());
             args.push(extractor.to_owned());
@@ -1156,12 +1175,12 @@ pub fn download_audio(
         args.push(url.clone());
         args
     };
-    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, None, None));
+    attempts.push(build_attempt(FORMAT_AAC_M4A, None, None));
     attempts.push(build_attempt(FORMAT_BESTAUDIO, Some(CLIENT_ARGS_PRIMARY), None));
-    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, Some(CLIENT_ARGS_ANDROID), None));
+    attempts.push(build_attempt(FORMAT_AAC_M4A, Some(CLIENT_ARGS_ANDROID), None));
     if let Some(cookies_path) = find_cookies_file() {
         attempts.push(build_attempt(
-            FORMAT_BESTAUDIO_M4A,
+            FORMAT_AAC_M4A,
             Some(CLIENT_ARGS_ANDROID),
             Some(&cookies_path),
         ));
@@ -1182,6 +1201,7 @@ pub fn download_audio(
             eprintln!("yt-dlp download attempt failed: {first_line}");
             continue; // gated or failed: try the next attempt
         }
+        remux_m4a_faststart(&output_template.display().to_string());
         return DownloadOutcome::Saved;
     }
     DownloadOutcome::Failed
@@ -1198,6 +1218,7 @@ pub fn download_audio_to_path(
     _artist: &str,
     _title: &str,
 ) -> DownloadOutcome {
+    warn_if_no_ffmpeg();
     let stem = path
         .with_extension("")
         .display()
@@ -1224,9 +1245,27 @@ fn download_audio_with_template(
             fmt.to_owned(),
             "--no-playlist".to_owned(),
             "--windows-filenames".to_owned(),
+            "--fixup".to_owned(),
+            "force".to_owned(),
+            // FixupM4a (NOT the generic "ffmpeg:" bucket): with --fixup
+            // force it runs on every m4a download and remuxes the
+            // fragmented DASH container into a standard MP4 with `moov`
+            // at the front — without it Windows Media Player stalls at
+            // 0:00 (VLC tolerates the broken layout, WMP does not).
+            "--postprocessor-args".to_owned(),
+            "FixupM4a:-movflags +faststart".to_owned(),
             "-o".to_owned(),
             output_template.to_owned(),
         ]);
+        // yt-dlp only remuxes when it can FIND ffmpeg; without this the
+        // FixupM4a step is skipped silently and the file stays fragmented.
+        // Pass the located binary explicitly (bundled next to Sonora.exe
+        // is NOT on the system PATH). Omitted entirely when ffmpeg is
+        // missing (an empty value makes yt-dlp fail).
+        if let Some(p) = locate_ffmpeg() {
+            args.push("--ffmpeg-location".to_owned());
+            args.push(p.display().to_string());
+        }
         if let Some(extractor) = extractor {
             args.push("--extractor-args".to_owned());
             args.push(extractor.to_owned());
@@ -1238,12 +1277,12 @@ fn download_audio_with_template(
         args.push(url.clone());
         args
     };
-    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, None, None));
+    attempts.push(build_attempt(FORMAT_AAC_M4A, None, None));
     attempts.push(build_attempt(FORMAT_BESTAUDIO, Some(CLIENT_ARGS_PRIMARY), None));
-    attempts.push(build_attempt(FORMAT_BESTAUDIO_M4A, Some(CLIENT_ARGS_ANDROID), None));
+    attempts.push(build_attempt(FORMAT_AAC_M4A, Some(CLIENT_ARGS_ANDROID), None));
     if let Some(cookies_path) = find_cookies_file() {
         attempts.push(build_attempt(
-            FORMAT_BESTAUDIO_M4A,
+            FORMAT_AAC_M4A,
             Some(CLIENT_ARGS_ANDROID),
             Some(&cookies_path),
         ));
@@ -1264,9 +1303,91 @@ fn download_audio_with_template(
             eprintln!("yt-dlp download attempt failed: {first_line}");
             continue; // gated or failed: try the next attempt
         }
+        remux_m4a_faststart(output_template);
         return DownloadOutcome::Saved;
     }
     DownloadOutcome::Failed
+}
+
+/// Belt-and-braces WMP compatibility step: after yt-dlp reports success,
+/// remux the produced file with `ffmpeg -c copy -movflags +faststart`
+/// so `moov` sits at the front even when yt-dlp's own FixupM4a pass was
+/// skipped (missing binary, unexpected ext, or a postprocessor failure).
+/// Stream copy only — no re-encode, so it completes in milliseconds.
+/// No-ops when the output isn't an .m4a or ffmpeg isn't available.
+fn remux_m4a_faststart(output_template: &str) {
+    // yt-dlp substituted %(ext)s; the produced file is the template with
+    // the final extension. Only .m4a outputs need the MP4 layout fix.
+    let dot = match output_template.rfind('.') {
+        Some(d) if !output_template[d..].contains('%') => d,
+        // Template still contains %(ext)s (weird failure) — can't locate
+        // the produced file reliably; skip silently.
+        _ => return,
+    };
+    if output_template[dot..].to_ascii_lowercase() != ".m4a" {
+        return;
+    }
+    let path = output_template;
+    let Some(ffmpeg) = locate_ffmpeg() else {
+        // Already warned by warn_if_no_ffmpeg; nothing more to do — the
+        // yt-dlp-side FixupM4a pass was the only remux chance.
+        return;
+    };
+    let tmp = format!("{}.sonora-faststart.m4a", &path[..dot]);
+    let mut command = Command::new(&ffmpeg);
+    command
+        .args(["-y", "-i", path, "-c", "copy", "-movflags", "+faststart", &tmp]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    match command.output() {
+        Ok(o) if o.status.success() && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) => {
+            // Replace the original atomically-enough: rename over it.
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Append a diagnostic line to %APPDATA%\Sonora\crash.log (same file the
+/// panic hook uses) when ffmpeg is not bundled and not on PATH. Without
+/// ffmpeg, yt-dlp's FixupM4a remux is skipped silently and downloaded
+/// .m4a files keep the fragmented DASH layout that Windows Media Player
+/// can't seek (VLC plays them fine) — this makes that failure visible.
+fn warn_if_no_ffmpeg() {
+    if locate_ffmpeg().is_none() {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                let dir = std::path::PathBuf::from(appdata).join("Sonora");
+                let _ = std::fs::create_dir_all(&dir);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let entry = format!(
+                    "[{ts}] WARNING: ffmpeg.exe not found next to Sonora.exe or on PATH; \
+                     yt-dlp's FixupM4a remux will be skipped and downloaded .m4a files may \
+                     stall at 0:00 in Windows Media Player. Bundle ffmpeg.exe in dist\\Sonora\\ \
+                     to fix.\n"
+                );
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("crash.log"))
+                {
+                    let _ = f.write_all(entry.as_bytes());
+                }
+            }
+        }
+    }
 }
 
 /// Strip characters Windows filenames reject, plus control glyphs.
@@ -1521,7 +1642,6 @@ pub struct OpenedStream {
 pub const LIVE_STREAM_BUFFER_CAP: usize = 32 * 1024 * 1024;
 
 /// Cached ffmpeg path: located at most once per session.
-#[cfg(not(windows))]
 static FFMPEG_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// Locate an `ffmpeg` executable: next to the app binary, in the working
@@ -1529,7 +1649,6 @@ static FFMPEG_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::
 /// for relative names on Windows, so probe candidates explicitly). The
 /// result is cached in a OnceLock so the `where ffmpeg` probe runs at
 /// most once per session, with CREATE_NO_WINDOW so no console flashes.
-#[cfg(not(windows))]
 fn locate_ffmpeg() -> Option<PathBuf> {
     FFMPEG_PATH
         .get_or_init(|| {
@@ -3393,6 +3512,12 @@ const CLIENT_ARGS_PRIMARY: &str = "youtube:player_client=android_vr,web";
 /// best stream — yt-dlp always resolves something available instead of
 /// failing with "Requested format is not available".
 const FORMAT_BESTAUDIO_M4A: &str = "bestaudio[ext=m4a]/bestaudio/best";
+/// Download-chain selector that only ever lands a REAL AAC stream in the
+/// produced file: `[acodec^=mp4a]` rejects Opus/webm masquerading as m4a,
+/// so `--fixup force` + FixupM4a always receive actual AAC and the saved
+/// `.m4a` is a valid MPEG-4 audio file Windows Media Player can play.
+const FORMAT_AAC_M4A: &str =
+    "bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio/best";
 /// Audio-only, non-HLS chain (no `/best`, which matches muxed/HLS rows):
 /// used for the mweb fast path, whose muxed matches are HLS manifests the
 /// progressive pipeline cannot decode.
