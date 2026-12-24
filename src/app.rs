@@ -422,6 +422,9 @@ pub struct PlayerApp {
     /// row click inside a playlist card). Shuffle/repeat and the
     /// end-of-playlist auto-advance chain apply to this playlist.
     active_playlist_id: Option<String>,
+    /// True when the active playback queue originated from the Liked Songs view.
+    /// Separate from `active_playlist_id` so playlist row highlighting stays intact.
+    active_liked_queue: bool,
     /// The queue in its ORIGINAL (playlist) order, captured whenever the
     /// playback queue is built. Toggling shuffle OFF restores this order
     /// from the current track onward.
@@ -1081,6 +1084,7 @@ impl Default for PlayerApp {
             new_playlist_modal: None,
             scroll_to_playlist_id: None,
             active_playlist_id: None,
+            active_liked_queue: false,
             pristine_queue: Vec::new(),
             shuffle_order: Vec::new(),
             play_history: Vec::new(),
@@ -1638,6 +1642,7 @@ impl PlayerApp {
                 }
             }
         }
+        self.sync_liked_queue_if_active();
         self.save_state();
     }
 
@@ -2115,6 +2120,9 @@ impl PlayerApp {
                 playlist.track_keys.push(key);
                 added += 1;
             }
+        }
+        if added > 0 {
+            self.sync_playlist_queue_if_active(&playlist_name);
         }
         self.save_state();
         self.toast = Some((
@@ -5245,6 +5253,13 @@ impl PlayerApp {
                 .and_then(|id| self.online_tracks.get(key).map(|t| (id, t)))
             {
                 let (id, online) = online;
+                // Skip tracks already saved on disk: the per-file job would
+                // otherwise spend a yt-dlp startup re-downloading it.
+                if self.online_track_saved(id, &online.title)
+                    || self.yt_downloading.contains(id)
+                {
+                    continue;
+                }
                 let artist = if online.channel == "Unknown artist" {
                     String::new()
                 } else {
@@ -5411,6 +5426,11 @@ impl PlayerApp {
             self.online_tracks
                 .entry(format!("yt:{}", t.id))
                 .or_insert_with(|| t.clone());
+            // Skip tracks already saved on disk (or actively downloading in
+            // another queue): no wasted yt-dlp startup per redundant job.
+            if self.online_track_saved(&t.id, &t.title) || self.yt_downloading.contains(&t.id) {
+                continue;
+            }
             let artist = if t.channel == "Unknown artist" {
                 String::new()
             } else {
@@ -5534,35 +5554,48 @@ impl PlayerApp {
         });
     }
 
-    /// True when this video id was already saved this session, or a local
-    /// track matching the title already exists in the library.
+    /// True when this video id was saved this session (and not deleted),
+    /// OR a local track matching the title/sanitized filename exists in
+    /// the library AND its file still exists on disk.
     fn online_track_saved(&self, video_id: &str, title: &str) -> bool {
         if self.yt_saved.contains(video_id) {
             return true;
         }
-        // STRICT (BUG 1 fix): the old check compared a cleaned title only
-        // (clean_search_title strips "(Cover)"/"(Live)"...), which ticked
-        // covers by other artists. Require exact title AND exact artist —
-        // AND that the matched file still EXISTS on disk: a deleted file
-        // (Sources page Delete) must immediately read as "not saved" so
-        // the ↓ Save button / "Save Offline (.m4a)" menu item reappear
-        // and the track can be re-downloaded.
         let title_norm = title.trim().to_lowercase();
-        !title_norm.is_empty()
-            && self
-                .library
-                .tracks
-                .iter()
-                .any(|t| {
-                    t.title.trim().to_lowercase() == title_norm
-                        && t.artist.trim().to_lowercase()
-                            == t.artist.trim().to_lowercase()
-                        && t.artist.trim().to_lowercase() != "unknown artist"
-                        && t.path
-                            .as_ref()
-                            .map(|p| p.is_file())
-                            .unwrap_or(false)
-                })
+        if title_norm.is_empty() {
+            return false;
+        }
+        let title_sanitized = sanitize_file_name(title).to_lowercase();
+        // yt-dlp names files "Artist - Bare Title" while search results
+        // carry decorated titles ("Sunflower (Spider-Man...)"), so also
+        // compare against the title with parenthesized decorations
+        // stripped — otherwise a downloaded file can never read as Saved.
+        let title_clean = strip_title_decorations(&title_norm);
+        self.library.tracks.iter().any(|t| {
+            let exists = t.path.as_ref().map(|p| p.is_file()).unwrap_or(false);
+            if !exists {
+                return false;
+            }
+            let t_title = t.title.trim().to_lowercase();
+            if (t_title == title_norm || t_title == title_clean)
+                && t.artist.trim().to_lowercase() != "unknown artist"
+            {
+                return true;
+            }
+            if let Some(stem) = t
+                .path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .map(|s| s.trim().to_lowercase())
+            {
+                let stem_clean = strip_title_decorations(&stem);
+                return (!title_sanitized.is_empty() && stem.ends_with(&title_sanitized))
+                    || (!title_clean.is_empty()
+                        && (stem.ends_with(&title_clean) || stem_clean.ends_with(&title_clean)));
+            }
+            false
+        })
     }
 
     /// True when an online track is already a member of at least one
@@ -5790,7 +5823,29 @@ impl PlayerApp {
                             .unwrap_or_else(|| folder.clone())
                     };
                     self.add_or_rescan_folder(target);
-                    self.yt_saved.insert(video_id);
+                    self.yt_saved.insert(video_id.clone());
+                    // Register the downloaded track under its "yt:<id>" key
+                    // so delete (and every other yt_saved reaper) can find
+                    // it — the Saved↔Save flip is keyed through this
+                    // registry, and an unregistered download would keep a
+                    // stale stamp alive forever after the file is deleted.
+                    // The channel payload is "Artist - Title"; store the
+                    // bare title (the part after the last " - ") so it
+                    // matches the scanned local track's title exactly.
+                    let bare_title = title
+                        .rsplit_once(" - ")
+                        .map(|(_a, t)| t.trim().to_owned())
+                        .unwrap_or_else(|| title.clone());
+                    self.online_tracks
+                        .entry(format!("yt:{video_id}"))
+                        .or_insert_with(|| crate::youtube::OnlineTrack {
+                            id: video_id.clone(),
+                            title: bare_title,
+                            channel: String::new(),
+                            raw_channel: String::new(),
+                            duration_secs: 0,
+                            thumbnail_url: None,
+                        });
                     // Success clears any stale save error banner...
                     self.online_error = None;
                     // ...and shows a confirmation toast.
@@ -6314,6 +6369,7 @@ impl PlayerApp {
     fn build_queue_for_current_view(&mut self, playing_online: bool, online_id: &str) {
         self.playback_queue.clear();
         self.queue_index = None;
+        self.active_liked_queue = self.page == Page::Liked;
         if playing_online {
             // Queue mirrors the CURRENT VIEW's online list, not stale
             // search results: Liked Songs queues the liked tracks (so
@@ -6397,6 +6453,7 @@ impl PlayerApp {
         // This queue belongs to a playlist: shuffle/repeat and the
         // end-of-playlist auto-advance chain now apply to it.
         self.active_playlist_id = playlist_name.map(str::to_owned);
+        self.active_liked_queue = false;
         // Purely local playlist: install the unified playlist queue (so
         // shuffle/repeat/auto-advance see playlist order) and dispatch the
         // first track through the local player with queue rebuild suppressed.
@@ -6469,6 +6526,7 @@ impl PlayerApp {
         // This queue belongs to a playlist: shuffle/repeat and the
         // end-of-playlist auto-advance chain now apply to it.
         self.active_playlist_id = playlist_name.map(str::to_owned);
+        self.active_liked_queue = false;
         // Queue the whole playlist starting at the clicked row, whichever
         // dispatch path follows.
         let keys: Vec<String> = tracks.iter().map(|(k, _t)| k.clone()).collect();
@@ -6529,8 +6587,8 @@ impl PlayerApp {
         // (the clicked track stays pinned at position 0, so the shuffled
         // order starts AT the clicked row).
         self.pristine_queue = self.playback_queue.clone();
-        self.rebuild_shuffle_order();
         self.queue_index = Some(start.min(self.playback_queue.len().saturating_sub(1)));
+        self.rebuild_shuffle_order();
         // Persist the new queue/queue_index/shuffle/repeat state so a
         // restart resumes this playlist from the clicked row, and Stats for
         // Nerds' prewarmed "Next" matches what the prewarmer just armed.
@@ -6624,6 +6682,133 @@ impl PlayerApp {
             order.swap(i, j);
         }
         self.shuffle_order = order;
+    }
+
+    /// Live-sync the active playback queue to `new_items` without
+    /// interrupting the currently playing track or re-shuffling
+    /// already-played tracks. Re-triggers the next-track prewarmer
+    /// immediately if the next track changed.
+    fn sync_active_queue(&mut self, new_items: Vec<QueueItem>) {
+        let current_key = self
+            .queue_index
+            .and_then(|i| self.playback_queue.get(i))
+            .map(|item| item.key());
+        let old_next_key = self
+            .peek_next_queue_index()
+            .and_then(|i| self.playback_queue.get(i))
+            .map(|item| item.key());
+        let old_shuffle_keys: Vec<String> = if self.shuffle {
+            self.shuffle_order
+                .iter()
+                .filter_map(|&idx| self.playback_queue.get(idx).map(|item| item.key()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        self.playback_queue = new_items;
+        self.pristine_queue = self.playback_queue.clone();
+        self.queue = self
+            .playback_queue
+            .iter()
+            .filter_map(|item| match item {
+                QueueItem::Local(id) if *id != u32::MAX => Some(*id),
+                _ => None,
+            })
+            .collect();
+
+        self.queue_index = current_key
+            .as_deref()
+            .and_then(|ck| self.playback_queue.iter().position(|item| item.key() == ck));
+
+        if self.shuffle && !self.playback_queue.is_empty() {
+            let mut new_order: Vec<usize> = Vec::with_capacity(self.playback_queue.len());
+            let mut placed = vec![false; self.playback_queue.len()];
+            // Preserve existing shuffle order (including already-played prefix
+            // and current track) for items that still exist.
+            for k in &old_shuffle_keys {
+                if let Some(new_idx) = self
+                    .playback_queue
+                    .iter()
+                    .enumerate()
+                    .position(|(i, item)| !placed[i] && item.key() == *k)
+                {
+                    new_order.push(new_idx);
+                    placed[new_idx] = true;
+                }
+            }
+            // Append any newly added items without re-shuffling existing ones.
+            for (i, is_placed) in placed.iter().enumerate() {
+                if !is_placed {
+                    new_order.push(i);
+                }
+            }
+            self.shuffle_order = new_order;
+        } else {
+            self.shuffle_order.clear();
+        }
+
+        let new_next_key = self
+            .peek_next_queue_index()
+            .and_then(|i| self.playback_queue.get(i))
+            .map(|item| item.key());
+        if new_next_key != old_next_key {
+            self.audio_prewarming.clear();
+            self.spawn_next_stream_prefetch();
+        }
+        self.save_playback_state();
+    }
+
+    /// If the active queue originated from Liked Songs, update it in place
+    /// to match the current liked tracks (online + local).
+    fn sync_liked_queue_if_active(&mut self) {
+        if !self.active_liked_queue {
+            return;
+        }
+        let mut new_items: Vec<QueueItem> = self
+            .online_liked
+            .iter()
+            .filter_map(|id| {
+                self.online_tracks
+                    .get(&format!("yt:{id}"))
+                    .cloned()
+                    .map(QueueItem::Online)
+            })
+            .collect();
+        for t in &self.library.tracks {
+            if self.favorites.contains(&t.id) {
+                new_items.push(QueueItem::Local(t.id));
+            }
+        }
+        self.sync_active_queue(new_items);
+    }
+
+    /// If the edited playlist is the one currently playing (`active_playlist_id`),
+    /// update the active queue in place to reflect additions, removals, or reorders.
+    fn sync_playlist_queue_if_active(&mut self, playlist_name: &str) {
+        if self.active_playlist_id.as_deref() != Some(playlist_name) {
+            return;
+        }
+        let Some(keys) = self
+            .library
+            .playlists
+            .iter()
+            .find(|p| p.name == playlist_name)
+            .map(|p| p.track_keys.clone())
+        else {
+            return;
+        };
+        let new_items: Vec<QueueItem> = keys
+            .iter()
+            .map(|key| match self.online_tracks.get(key) {
+                Some(online) => QueueItem::Online(online.clone()),
+                None => match self.library.track_by_key(key) {
+                    Some(t) => QueueItem::Local(t.id),
+                    None => QueueItem::Local(u32::MAX),
+                },
+            })
+            .collect();
+        self.sync_active_queue(new_items);
     }
 
     /// The single source of truth for "which queue index plays next",
@@ -10506,6 +10691,10 @@ impl eframe::App for PlayerApp {
     /// the exact queue, track, position, and play state.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_playback_state();
+        // Clean up any yt-dlp.exe children still running (downloads,
+        // heals, stream resolves) so closing Sonora never leaves stray
+        // processes behind.
+        crate::youtube::kill_all_live_pids();
     }
 }
 
@@ -11505,22 +11694,36 @@ ui.add_space(8.0);
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(|s| s.trim().to_lowercase());
+            let track_title = track.title.trim().to_lowercase();
+            let track_title_san = sanitize_file_name(&track.title).to_lowercase();
+            let track_title_clean = strip_title_decorations(&track_title);
             self.yt_saved.retain(|vid| {
-                let downloaded = self
-                    .online_tracks
-                    .get(&format!("yt:{vid}"))
-                    .map(|o| {
-                        o.title.trim().to_lowercase() == track.title.trim().to_lowercase()
+                // No registry entry: decide by filename stem alone so a
+                // stamp for a track that was never registered can't survive
+                // its own file being deleted.
+                let Some(o) = self.online_tracks.get(&format!("yt:{vid}")) else {
+                    let dead = file_stem.as_deref().is_some_and(|stem| {
+                        (!track_title_san.is_empty() && stem.ends_with(&track_title_san))
+                            || (!track_title_clean.is_empty()
+                                && stem.ends_with(&track_title_clean))
+                    });
+                    return !dead;
+                };
+                let o_title = o.title.trim().to_lowercase();
+                let o_title_san = sanitize_file_name(&o.title).to_lowercase();
+                let matches_title = (!track_title.is_empty()
+                    && (o_title == track_title || o_title == track_title_clean))
+                    || (!track_title_san.is_empty() && o_title_san == track_title_san);
+                let matches_stem = file_stem
+                    .as_deref()
+                    .map(|stem| {
+                        (!o_title_san.is_empty() && stem.ends_with(&o_title_san))
+                            || (!o_title.is_empty() && stem.contains(&o_title))
+                            || (!track_title_clean.is_empty()
+                                && stem.ends_with(&track_title_clean))
                     })
                     .unwrap_or(false);
-                !downloaded
-                    || file_stem
-                        .as_deref()
-                        .map(|stem| {
-                            stem != sanitize_file_name(&track.title).to_lowercase()
-                                && !stem.contains(&track.title.trim().to_lowercase())
-                        })
-                        .unwrap_or(true)
+                !(matches_title || matches_stem)
             });
         }
         self.save_state();
@@ -11537,6 +11740,9 @@ ui.add_space(8.0);
             format!("Deleted '{}'", track.title),
             std::time::Instant::now(),
         ));
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
     }
 
     fn draw_playlist_delete_modal(&mut self, ctx: &egui::Context) {
@@ -14446,6 +14652,31 @@ fn sanitize_file_name(text: &str) -> String {
     }
 }
 
+/// Strip parenthesized/bracketed decorations ("(Official Video)",
+/// "[Lyrics]") and anything after a " - " separator from a (usually
+/// lowercased) title, for tolerant Saved-state title matching between
+/// YouTube's decorated titles and yt-dlp's bare "Artist - Title" filenames.
+fn strip_title_decorations(title: &str) -> String {
+    let no_parens: String = {
+        let mut out = String::with_capacity(title.len());
+        let mut depth = 0u32;
+        for c in title.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    };
+    let bare = no_parens
+        .split_once(" - ")
+        .map(|(_a, t)| t.trim())
+        .unwrap_or(no_parens.trim());
+    bare.trim().to_owned()
+}
+
 impl PlayerApp {
     fn home_page(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
@@ -15065,19 +15296,7 @@ impl PlayerApp {
                                                     pl.track_keys.insert(dest, key);
                                                 }
                                             }
-                                            if self.active_playlist_id.as_deref()
-                                                == Some(active_playlist.as_str())
-                                            {
-                                                if let Some(qi) = self.queue_index {
-                                                    if qi == from_idx {
-                                                        self.queue_index = Some(dest);
-                                                    } else if from_idx < qi && qi <= dest {
-                                                        self.queue_index = Some(qi - 1);
-                                                    } else if dest <= qi && qi < from_idx {
-                                                        self.queue_index = Some(qi + 1);
-                                                    }
-                                                }
-                                            }
+                                            self.sync_playlist_queue_if_active(&active_playlist);
                                             self.save_state();
                                         }
                                     }
@@ -17280,6 +17499,7 @@ impl PlayerApp {
             );
         }
         self.end_queue_navigation();
+        self.spawn_next_stream_prefetch();
     }
 
     /// Play one profile row (registering online metadata as needed).
@@ -17287,22 +17507,12 @@ impl PlayerApp {
         match track {
             ProfileTrack::Online(row) => {
                 let online = row.track.clone();
-                self.online_tracks
-                    .entry(format!("yt:{}", online.id))
-                    .or_insert_with(|| online.clone());
-                let keys: Vec<String> = self
-                    .artist_popular_tracks()
-                    .iter()
-                    .filter_map(|t| match t {
-                        ProfileTrack::Online(r) => Some(format!("yt:{}", r.track.id)),
-
-                    })
-                    .collect();
-                let idx = keys
-                    .iter()
-                    .position(|k| *k == format!("yt:{}", online.id))
-                    .unwrap_or(0);
+                let target_key = format!("yt:{}", online.id);
+                let entries = self.artist_queue_entries();
+                let keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
+                let idx = keys.iter().position(|k| *k == target_key).unwrap_or(0);
                 self.active_playlist_id = None;
+                self.active_liked_queue = false;
                 self.queue_playlist(&keys, idx);
                 self.begin_queue_navigation();
                 self.play_online_track(
@@ -17312,6 +17522,7 @@ impl PlayerApp {
                     online.duration_secs,
                 );
                 self.end_queue_navigation();
+                self.spawn_next_stream_prefetch();
             }
 
         }
@@ -23915,6 +24126,7 @@ mod playback_state_tests {
             repeat_mode: 1,
             shuffle: true,
             active_playlist_id: None,
+            active_liked_queue: false,
             ..Default::default()
         };
         let json = serde_json::to_string_pretty(&state).unwrap();
@@ -23996,6 +24208,7 @@ mod playback_state_tests {
             repeat_mode: 2,
             shuffle: false,
             active_playlist_id: None,
+            active_liked_queue: false,
             ..Default::default()
         };
         let text = serde_json::to_string_pretty(&full).unwrap();

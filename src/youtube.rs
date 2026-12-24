@@ -151,6 +151,18 @@ pub enum CommandTemplate {
 /// else queues on the single background slot.
 const YTDLP_MAX_CONCURRENT: usize = 2;
 
+/// Maximum concurrently RUNNING DOWNLOAD yt-dlp processes. Downloads use
+/// their own slot class so a playlist/album batch's workers (and queued
+/// single saves) actually run in parallel instead of serializing behind the
+/// single background slot shared with heals/searches/prewarms. Bounded at 3
+/// to avoid YouTube throttling/429s; each download also fetches fragments
+/// with -N 4 internally.
+const YTDLP_MAX_DOWNLOADS: usize = 3;
+
+/// Live-slot counter for the download slot class.
+static YTDLP_DOWNLOAD_SLOTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Live-slot counter guarding every yt-dlp spawn.
 static YTDLP_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -200,7 +212,45 @@ fn acquire_ytdlp_slot(foreground: bool, timeout: std::time::Duration) -> Option<
     }
 }
 
+/// Acquire a DOWNLOAD slot (separate class, cap `YTDLP_MAX_DOWNLOADS`).
+/// Download workers use this instead of the background slot so bulk
+/// downloads actually run `YTDLP_MAX_DOWNLOADS` yt-dlp processes in
+/// parallel; non-download work (heals, searches, prewarms) keeps its own
+/// background cap and is never blocked by a long download.
+fn acquire_ytdlp_download_slot(timeout: std::time::Duration) -> Option<YtdlpSlot> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let current = YTDLP_DOWNLOAD_SLOTS.load(std::sync::atomic::Ordering::SeqCst);
+        if current < YTDLP_MAX_DOWNLOADS
+            && YTDLP_DOWNLOAD_SLOTS
+                .compare_exchange(
+                    current,
+                    current + 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        {
+            return Some(YtdlpSlot);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 impl CommandTemplate {
+    /// Build a download-gated Command: blocks until a download slot is
+    /// available (max `YTDLP_MAX_DOWNLOADS` concurrent download yt-dlp
+    /// processes; heals/searches/prewarms use the separate `command()`
+    /// background slot and are unaffected).
+    pub fn command_download(&self) -> GatedCommand {
+        GatedCommand {
+            inner: self.command_ungated(),
+            _slot: acquire_ytdlp_download_slot(std::time::Duration::from_secs(600)),
+        }
+    }
     /// Build a gated Command: BLOCKS until a background slot is available
     /// (max 1 concurrent background yt-dlp; the second slot is reserved
     /// for foreground stream resolves via `command_foreground`). The slot
@@ -274,15 +324,71 @@ impl GatedCommand {
     }
 
     /// Run to completion; the slot is held for the entire process run.
+    /// The child's PID is registered in a global live-PID registry for the
+    /// duration so Sonora's exit path can tree-kill stragglers.
     pub fn output(&mut self) -> std::io::Result<std::process::Output> {
-        self.inner.output()
+        // Spawn manually (instead of Command::output) so we can capture the
+        // PID for the exit-kill registry; behavior is otherwise identical.
+        self.inner.stdout(std::process::Stdio::piped());
+        self.inner.stderr(std::process::Stdio::piped());
+        self.inner.stdin(std::process::Stdio::null());
+        let child = self.inner.spawn()?;
+        let pid = child.id();
+        register_live_pid(pid);
+        let result = child.wait_with_output();
+        unregister_live_pid(pid);
+        result
     }
 
     /// Spawn the child; the slot stays held by THIS value until it drops,
     /// so the caller must keep the binding alive while the child runs.
     pub fn spawn(&mut self) -> std::io::Result<std::process::Child> {
-        self.inner.spawn()
+        let child = self.inner.spawn()?;
+        register_live_pid(child.id());
+        Ok(child)
     }
+}
+
+// --- Live-PID registry for clean exit cleanup ------------------------------
+// Every yt-dlp child spawned through GatedCommand registers its PID here;
+// Sonora's exit path calls kill_all_live_pids() so no yt-dlp.exe survives
+// the app closing (playback/kill logic elsewhere already reaps children in
+// the normal flow; this only guards abrupt shutdown / downloads in flight).
+
+static LIVE_PIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn register_live_pid(pid: u32) {
+    if let Ok(mut set) = LIVE_PIDS.lock() {
+        set.insert(pid);
+    }
+}
+
+fn unregister_live_pid(pid: u32) {
+    if let Ok(mut set) = LIVE_PIDS.lock() {
+        set.remove(&pid);
+    }
+}
+
+/// Tree-kill every registered live yt-dlp PID. Called from the app's exit
+/// path; safe to call multiple times.
+pub fn kill_all_live_pids() {
+    let Ok(mut set) = LIVE_PIDS.lock() else {
+        return;
+    };
+    for pid in set.iter() {
+        // taskkill /T /F: kills the process tree (yt-dlp spawns ffmpeg
+        // children for the FixupM4a pass). Missing PID = already exited.
+        let mut kill = std::process::Command::new("taskkill");
+        kill.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            kill.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let _ = kill.output();
+    }
+    set.clear();
 }
 
 /// Extract the true artist from a YouTube Music / YouTube entry, in order:
@@ -1085,6 +1191,19 @@ pub fn download_playlist_batch(
                 }
                 PlaylistDownloadItem::Online { video_id, base_name } => {
                     let template = folder.join(format!("{base_name}.%(ext)s"));
+                    // %(ext)s resolves at runtime, so detect an
+                    // already-downloaded file via the common audio outputs:
+                    // a redundant job never re-spawns yt-dlp (this also
+                    // guards against the same id being downloaded by a
+                    // concurrent single-save flow).
+                    let stem = folder.join(&base_name);
+                    let already = ["m4a", "webm", "opus", "mp3"]
+                        .iter()
+                        .any(|ext| stem.with_extension(ext).exists());
+                    if already {
+                        let _ = tx.send((index, PlaylistDownloadOutcome::Skipped));
+                        continue;
+                    }
                     match download_audio_with_template(
                         &cmd,
                         video_id,
@@ -1138,18 +1257,21 @@ pub fn download_audio(
                          cookies: Option<&std::path::PathBuf>|
      -> Vec<String> {
         let mut args = common_ytdlp_args();
+        // Parallel fragment fetch (-N 4): speeds up DASH/segmented sources;
+        // single-fragment progressive m4a streams ignore it. No aria2c.
+        args.extend(["-N".to_owned(), "4".to_owned()]);
         args.extend([
             "-f".to_owned(),
             fmt.to_owned(),
             "--no-playlist".to_owned(),
             "--windows-filenames".to_owned(),
-            "--fixup".to_owned(),
-            "force".to_owned(),
             // FixupM4a (NOT the generic "ffmpeg:" bucket): with --fixup
             // force it runs on every m4a download and remuxes the
             // fragmented DASH container into a standard MP4 with `moov`
             // at the front — without it Windows Media Player stalls at
             // 0:00 (VLC tolerates the broken layout, WMP does not).
+            "--fixup".to_owned(),
+            "force".to_owned(),
             "--postprocessor-args".to_owned(),
             "FixupM4a:-movflags +faststart".to_owned(),
             "-o".to_owned(),
@@ -1187,7 +1309,7 @@ pub fn download_audio(
     }
 
     for args in &attempts {
-        let mut command = cmd.command();
+        let mut command = cmd.command_download();
         for arg in args {
             command.arg(arg);
         }
@@ -1240,6 +1362,9 @@ fn download_audio_with_template(
                          cookies: Option<&std::path::PathBuf>|
      -> Vec<String> {
         let mut args = common_ytdlp_args();
+        // Parallel fragment fetch (-N 4): speeds up DASH/segmented sources;
+        // single-fragment progressive m4a streams ignore it. No aria2c.
+        args.extend(["-N".to_owned(), "4".to_owned()]);
         args.extend([
             "-f".to_owned(),
             fmt.to_owned(),
@@ -1289,7 +1414,7 @@ fn download_audio_with_template(
     }
 
     for args in &attempts {
-        let mut command = cmd.command();
+        let mut command = cmd.command_download();
         for arg in args {
             command.arg(arg);
         }
