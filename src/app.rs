@@ -572,6 +572,13 @@ pub struct PlayerApp {
     yt_downloading: std::collections::HashSet<String>,
     /// Video ids already downloaded this session (Save button hides).
     yt_saved: std::collections::HashSet<String>,
+    /// Where each downloaded video's file landed (exact file path when
+    /// known, else its folder) — lets every page verify a stamp's file
+    /// still exists with one is_file() probe and prune stale stamps.
+    yt_saved_paths: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Cached "file still exists" results for yt_saved stamps, so the
+    /// per-frame saved checks don't re-stat the disk every repaint.
+    yt_saved_checked: std::collections::HashMap<String, bool>,
     /// Registry of online (YouTube) tracks referenced by liked keys or
     /// playlists, keyed by "yt:<video id>".
     online_tracks: std::collections::HashMap<String, crate::youtube::OnlineTrack>,
@@ -1153,6 +1160,8 @@ impl Default for PlayerApp {
             yt_download_tx,
             yt_downloading: std::collections::HashSet::new(),
             yt_saved: std::collections::HashSet::new(),
+            yt_saved_paths: std::collections::HashMap::new(),
+            yt_saved_checked: std::collections::HashMap::new(),
             online_tracks: std::collections::HashMap::new(),
             online_liked: Vec::new(),
             restoring_state: false,
@@ -5287,15 +5296,16 @@ impl PlayerApp {
                     });
                     labels.push(track.title.clone());
                 }
-            } else if let Some(online) = key
-                .strip_prefix("yt:")
-                .and_then(|id| self.online_tracks.get(key).map(|t| (id, t)))
-            {
-                let (id, online) = online;
+            } else if key.strip_prefix("yt:").is_some() {
+                let id = key.strip_prefix("yt:").unwrap_or("");
+                let Some(online) = self.online_tracks.get(key) else {
+                    continue;
+                };
+                let (id, online) = (id.to_owned(), online.clone());
                 // Skip tracks already saved on disk: the per-file job would
                 // otherwise spend a yt-dlp startup re-downloading it.
-                if self.online_track_saved(id, &online.title)
-                    || self.yt_downloading.contains(id)
+                if self.online_track_saved(&id, &online.title)
+                    || self.yt_downloading.contains(&id)
                 {
                     continue;
                 }
@@ -5305,7 +5315,7 @@ impl PlayerApp {
                     online.channel.clone()
                 };
                 jobs.push(crate::youtube::PlaylistDownloadItem::Online {
-                    video_id: id.to_owned(),
+                    video_id: id.clone(),
                     base_name: crate::youtube::playlist_track_base_name(
                         &artist,
                         &online.title,
@@ -5675,7 +5685,14 @@ impl PlayerApp {
     /// legacy files without an ID. Never substring, never title-only —
     /// "Light Switch" must not mark "Light Switch (Workout Remix 180
     /// BPM)" or another artist's cover as saved.
-    fn online_track_saved(&self, video_id: &str, title: &str) -> bool {
+    fn online_track_saved(&mut self, video_id: &str, title: &str) -> bool {
+        // 0. Prune stale stamps FIRST: a stamp whose file has vanished
+        // from disk (deleted in File Explorer) must read as NOT saved on
+        // every page (Home / Playlist / Artist / Search included) — not
+        // only after a Tracks/Sources rescan happens to run the reaper.
+        // Cheap: registry entries remember where each download landed,
+        // so this is one exists() probe per stamp, cached per id.
+        self.yt_saved_prune_stale(video_id);
         // 1. Exact ID: session stamp set when a download completes (and
         // reaped when the file is deleted).
         if self.yt_saved.contains(video_id) {
@@ -5722,8 +5739,57 @@ impl PlayerApp {
                 .and_then(|p| track_comment_tag(p))
                 .map(|c| c.contains(&id_marker))
                 .unwrap_or(false)
-                || self.yt_saved.contains(video_id)
         })
+    }
+
+    /// Where did the download for `video_id` land? Recorded at download
+    /// completion (exact file path when known, else the target folder).
+    fn yt_saved_download_path(&self, video_id: &str) -> Option<&std::path::PathBuf> {
+        self.yt_saved_paths.get(video_id)
+    }
+
+    /// Drop the session stamp for `video_id` when its downloaded file no
+    /// longer exists on disk. One is_file() probe per call, positive
+    /// results cached so per-frame UI polls don't re-stat the disk.
+    fn yt_saved_prune_stale(&mut self, video_id: &str) {
+        if !self.yt_saved.contains(video_id) {
+            return;
+        }
+        if self.yt_saved_checked.get(video_id).copied().unwrap_or(false) {
+            return; // verified alive earlier this session
+        }
+        let alive = self
+            .yt_saved_download_path(video_id)
+            .map(|p| {
+                if p.is_file() {
+                    true
+                } else {
+                    // Folder-recorded stamps: a downloaded "<Title>.m4a"
+                    // in that folder still counts as alive (any m4a the
+                    // user hasn't removed); only a vanished/emptied
+                    // folder prunes. The exact title file check runs
+                    // below via the registry title.
+                    p.is_dir()
+                        && self
+                            .online_tracks
+                            .get(&format!("yt:{video_id}"))
+                            .map(|o| {
+                                let stem = sanitize_file_name(&o.title);
+                                p.join(format!("{stem}.m4a")).is_file()
+                                    || p.join(format!("{stem}.webm")).is_file()
+                                    || p.join(format!("{stem}.opus")).is_file()
+                            })
+                            .unwrap_or(false)
+                }
+            })
+            .unwrap_or(true); // unknown location: keep the stamp
+        if alive {
+            self.yt_saved_checked.insert(video_id.to_owned(), true);
+        } else {
+            self.yt_saved.remove(video_id);
+            self.yt_saved_checked.remove(video_id);
+            self.yt_saved_paths.remove(video_id);
+        }
     }
 
     /// Does the registry's artist for `video_id` match `artist_norm`?
@@ -5964,6 +6030,12 @@ impl PlayerApp {
                     };
                     self.add_or_rescan_folder(target);
                     self.yt_saved.insert(video_id.clone());
+                    self.yt_saved_checked.remove(&video_id);
+                    // Remember exactly where the file landed (the raw
+                    // channel payload: a FILE for Save-Offline, a folder
+                    // for the ↓ Save flow) so any page can verify the
+                    // stamp's file still exists and prune on deletion.
+                    self.yt_saved_paths.insert(video_id.clone(), folder.clone());
                     // Register the downloaded track under its "yt:<id>" key
                     // so delete (and every other yt_saved reaper) can find
                     // it — the Saved↔Save flip is keyed through this
@@ -10517,6 +10589,21 @@ impl eframe::App for PlayerApp {
         if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             // Lost focus: mark for an immediate check on the next regain.
             self.disk_sync_on_focus = true;
+        }
+        // Window focus regained: re-verify every yt_saved stamp's file in
+        // one cheap pass (one is_file() probe per stamp), so Home /
+        // Playlist / Artist / Search drop their Saved badges immediately
+        // after files are deleted in File Explorer — same timing as the
+        // Tracks/Sources disk-sync, without any full-folder scans. The
+        // "verified alive" cache MUST be cleared here: otherwise the
+        // first post-download verification would pin every badge as
+        // Saved for the whole session and the sweep would be a no-op.
+        if self.disk_sync_on_focus {
+            self.yt_saved_checked.clear();
+            let ids: Vec<String> = self.yt_saved.iter().cloned().collect();
+            for id in ids {
+                self.yt_saved_prune_stale(&id);
+            }
         }
         if self.page == Page::Tracks || self.disk_sync_on_focus {
             self.maybe_disk_sync();
