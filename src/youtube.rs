@@ -1120,7 +1120,10 @@ pub enum DownloadOutcome {
 /// Resolve a video's real artist/title via `--dump-json --no-download`
 /// (one quick metadata query) — used before saving when the search result
 /// lacked artist info so the file lands as "<Artist> - <Title>.<ext>".
-pub fn resolve_metadata(cmd: &CommandTemplate, video_id: &str) -> Result<(String, String), String> {
+pub fn resolve_metadata(
+    cmd: &CommandTemplate,
+    video_id: &str,
+) -> Result<(String, String, Option<String>, Option<String>), String> {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let output = cmd
         .command()
@@ -1144,7 +1147,57 @@ pub fn resolve_metadata(cmd: &CommandTemplate, video_id: &str) -> Result<(String
         .and_then(|v| v.as_str())
         .unwrap_or("Unknown Title")
         .to_owned();
-    Ok((artist, title))
+    // Same dump-json payload (no extra network round-trip): album and
+    // release year when the source exposes them ("Artist - Topic" auto
+    // generated art tracks carry them; plain videos don't). `release_year`
+    // is a JSON INTEGER (e.g. 2010), so read it as i64 — .as_str() always
+    // missed it. No upload_date fallback: non-album uploads shouldn't
+    // carry a misleading year.
+    let album = value
+        .get("album")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .filter(|a| !a.trim().is_empty());
+    let year = match value.get("release_year") {
+        Some(serde_json::Value::Number(n)) => n.as_i64().map(|y| y.to_string()),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    }
+    .or_else(|| {
+        value
+            .get("release_date")
+            .and_then(|v| v.as_str())
+            .filter(|d| d.len() >= 4 && d[..4].chars().all(|c| c.is_ascii_digit()))
+            .map(|d| d[..4].to_owned())
+    });
+    Ok((artist, title, album.clone(), year.clone()))
+}
+
+/// Log what resolve_metadata produced (or why it failed) so blank album/
+/// year tags are always explainable from %APPDATA%\Sonora\crash.log.
+fn log_resolve_diag(
+    video_id: &str,
+    result: &Result<(String, String, Option<String>, Option<String>), String>,
+) {
+    let line = match result {
+        Ok((artist, _title, album, date)) => format!(
+            "resolve_metadata ok: id={video_id} artist=\"{artist}\" album={:?} date={:?}",
+            album.as_deref().unwrap_or(""),
+            date.as_deref().unwrap_or("")
+        ),
+        Err(e) => format!("resolve_metadata FAILED: id={video_id}: {e}"),
+    };
+    log_remux_diag(&line);
+}
+
+/// Public variant for callers that resolve metadata themselves: records
+/// the album/date actually being forwarded to the remux.
+pub fn log_resolve_result(video_id: &str, album: &Option<String>, date: &Option<String>) {
+    log_remux_diag(&format!(
+        "resolve_metadata ok: id={video_id} album={:?} date={:?} (forwarded to remux)",
+        album.as_deref().unwrap_or(""),
+        date.as_deref().unwrap_or("")
+    ));
 }
 
 /// Download a video's native audio into `folder` as
@@ -1160,8 +1213,18 @@ pub enum PlaylistDownloadItem {
         path: std::path::PathBuf,
         base_name: String,
     },
-    /// yt-dlp download into the target folder.
-    Online { video_id: String, base_name: String },
+    /// yt-dlp download into the target folder. `base_name` is the
+    /// "<Title>" filename stem; `artist`/`title`/`album`/`date` are the
+    /// text tags stamped during the faststart remux (artist/title fall
+    /// back to splitting `base_name` when the caller has no real values).
+    Online {
+        video_id: String,
+        base_name: String,
+        artist: Option<String>,
+        title: Option<String>,
+        album: Option<String>,
+        date: Option<String>,
+    },
 }
 
 /// Outcome of one playlist-download entry.
@@ -1178,19 +1241,11 @@ pub enum PlaylistDownloadOutcome {
 /// invalid Windows characters (`\ / : * ? " < > |`), avoids duplicating the
 /// artist when the title already starts with it, and falls back to the bare
 /// title when the artist is unknown/empty.
-pub fn playlist_track_base_name(artist: &str, title: &str) -> String {
-    let artist_known = !artist.trim().is_empty() && artist != "Unknown artist";
-    let title_starts_with_artist =
-        artist_known && title.to_lowercase().starts_with(&artist.to_lowercase());
-    if !artist_known || title_starts_with_artist {
-        sanitize_filename_part(title)
-    } else {
-        format!(
-            "{} - {}",
-            sanitize_filename_part(artist),
-            sanitize_filename_part(title)
-        )
-    }
+/// Batch-download filename base: just the sanitized track title — all
+/// download paths save "<Title>.m4a" consistently (artist lives in the
+/// embedded tags now, not the filename).
+pub fn playlist_track_base_name(_artist: &str, title: &str) -> String {
+    sanitize_filename_part(title)
 }
 
 /// Run the whole playlist download: `worker_count` concurrent worker threads
@@ -1243,7 +1298,14 @@ pub fn download_playlist_batch(
                         ))
                     }
                 }
-                PlaylistDownloadItem::Online { video_id, base_name } => {
+                PlaylistDownloadItem::Online {
+                    video_id,
+                    base_name,
+                    artist,
+                    title,
+                    album,
+                    date,
+                } => {
                     let template = folder.join(format!("{base_name}.%(ext)s"));
                     // %(ext)s resolves at runtime, so detect an
                     // already-downloaded file via the common audio outputs:
@@ -1261,10 +1323,34 @@ pub fn download_playlist_batch(
                     // Label tracking: the pill should show a track that is
                     // genuinely downloading RIGHT NOW, not merely queued.
                     let _ = tx.send((index, PlaylistDownloadOutcome::Picked));
+                    // Real tags when the caller knows them; otherwise
+                    // split "Artist - Title" out of base_name so the
+                    // artist is never dropped. Album/year aren't known in
+                    // playlist context — one resolve_metadata dump-json
+                    // call fills them whenever YouTube exposes them.
+                    let (tag_artist, tag_title) = match (&artist, &title) {
+                        (Some(a), Some(t)) => (a.as_str(), t.as_str()),
+                        _ => split_base_name_tags(&base_name),
+                    };
+                    let resolved = if album.is_none() || date.is_none() {
+                        let r = resolve_metadata(&cmd, video_id);
+                        log_resolve_diag(video_id, &r);
+                        r.ok()
+                    } else {
+                        None
+                    };
+                    let tag_album =
+                        album.as_deref().or_else(|| resolved.as_ref().and_then(|r| r.2.as_deref()));
+                    let tag_date =
+                        date.as_deref().or_else(|| resolved.as_ref().and_then(|r| r.3.as_deref()));
                     match download_audio_with_template(
                         &cmd,
                         video_id,
                         &template.display().to_string(),
+                        tag_title,
+                        tag_artist,
+                        tag_album,
+                        tag_date,
                     ) {
                         DownloadOutcome::Saved => PlaylistDownloadOutcome::Done,
                         DownloadOutcome::Failed => PlaylistDownloadOutcome::Failed(String::from("yt-dlp download failed")),
@@ -1419,23 +1505,13 @@ pub fn download_audio(
     folder: &std::path::Path,
     artist: &str,
     title: &str,
+    album: Option<&str>,
+    date: Option<&str>,
 ) -> DownloadOutcome {
     warn_if_no_ffmpeg();
-    // "Artist - Title" output name; fall back to the bare title when the
-    // artist is unknown. If the title already starts with the artist
-    // (case-insensitive), don't prepend it a second time.
-    let artist_known = !artist.trim().is_empty() && artist != "Unknown artist";
-    let title_starts_with_artist =
-        artist_known && title.to_lowercase().starts_with(&artist.to_lowercase());
-    let base = if !artist_known || title_starts_with_artist {
-        sanitize_filename_part(title)
-    } else {
-        format!(
-            "{} - {}",
-            sanitize_filename_part(artist),
-            sanitize_filename_part(title)
-        )
-    };
+    // "<Title>" output name — artist is embedded as a tag, not prefixed
+    // into the filename (all download paths save consistently).
+    let base = sanitize_filename_part(title);
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let output_template = folder.join(format!("{base}.%(ext)s"));
 
@@ -1526,7 +1602,13 @@ pub fn download_audio(
             eprintln!("yt-dlp download attempt failed: {first_line}");
             continue; // gated or failed: try the next attempt
         }
-        remux_m4a_faststart(&output_template.display().to_string());
+        remux_m4a_faststart(
+            &output_template.display().to_string(),
+            title,
+            artist,
+            album,
+            date,
+        );
         return DownloadOutcome::Saved;
     }
     DownloadOutcome::Failed
@@ -1540,15 +1622,25 @@ pub fn download_audio_to_path(
     cmd: &CommandTemplate,
     video_id: &str,
     path: &std::path::Path,
-    _artist: &str,
-    _title: &str,
+    artist: &str,
+    title: &str,
+    album: Option<&str>,
+    date: Option<&str>,
 ) -> DownloadOutcome {
     warn_if_no_ffmpeg();
     let stem = path
         .with_extension("")
         .display()
         .to_string();
-    download_audio_with_template(cmd, video_id, &format!("{stem}.%(ext)s"))
+    download_audio_with_template(
+        cmd,
+        video_id,
+        &format!("{stem}.%(ext)s"),
+        title,
+        artist,
+        album,
+        date,
+    )
 }
 
 /// Run yt-dlp with an explicit output template through the standard
@@ -1557,6 +1649,10 @@ fn download_audio_with_template(
     cmd: &CommandTemplate,
     video_id: &str,
     output_template: &str,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    date: Option<&str>,
 ) -> DownloadOutcome {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let mut attempts: Vec<Vec<String>> = Vec::new();
@@ -1640,42 +1736,103 @@ fn download_audio_with_template(
             eprintln!("yt-dlp download attempt failed: {first_line}");
             continue; // gated or failed: try the next attempt
         }
-        remux_m4a_faststart(output_template);
+        remux_m4a_faststart(output_template, title, artist, album, date);
         return DownloadOutcome::Saved;
     }
     DownloadOutcome::Failed
+}
+
+/// Split a "Artist - Title" base name into (artist, title) for tag
+/// embedding. A bare title (no separator) yields an empty artist.
+fn split_base_name_tags(base_name: &str) -> (&str, &str) {
+    match base_name.find(" - ") {
+        Some(p) if p > 0 => (&base_name[..p], &base_name[p + 3..]),
+        _ => ("", base_name),
+    }
+}
+
+/// Return true when a metadata string is non-empty and not a placeholder
+/// like "Unknown Artist" or "Local Files".
+fn is_usable_tag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "unknown" | "unknown artist" | "unknown album" | "local files"
+    )
 }
 
 /// Belt-and-braces WMP compatibility step: after yt-dlp reports success,
 /// remux the produced file with `ffmpeg -c copy -movflags +faststart`
 /// so `moov` sits at the front even when yt-dlp's own FixupM4a pass was
 /// skipped (missing binary, unexpected ext, or a postprocessor failure).
-/// Stream copy only — no re-encode, so it completes in milliseconds.
+/// Also embeds clean text-only MP4 tags (`title`, `artist`, and optional
+/// `album`/`date`) in the same stream-copy pass — no cover art, no
+/// re-encode, and no placeholder values.
 /// No-ops when the output isn't an .m4a or ffmpeg isn't available.
-fn remux_m4a_faststart(output_template: &str) {
-    // yt-dlp substituted %(ext)s; the produced file is the template with
-    // the final extension. Only .m4a outputs need the MP4 layout fix.
-    let dot = match output_template.rfind('.') {
-        Some(d) if !output_template[d..].contains('%') => d,
-        // Template still contains %(ext)s (weird failure) — can't locate
-        // the produced file reliably; skip silently.
-        _ => {
-            return;
+fn remux_m4a_faststart(
+    output_template: &str,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    date: Option<&str>,
+) {
+    // yt-dlp substituted %(ext)s with the final extension, so the produced
+    // file is the template with "%(ext)s" replaced — the callers hand us
+    // the raw template, not the resolved path. Only .m4a outputs need the
+    // MP4 layout fix.
+    const EXT_PLACEHOLDER: &str = "%(ext)s";
+    let stem = match output_template.rfind(EXT_PLACEHOLDER) {
+        Some(p) => &output_template[..p],
+        None => {
+            // Already-resolved path (no template marker): use as-is.
+            output_template
         }
     };
-    if output_template[dot..].to_ascii_lowercase() != ".m4a" {
+    // Templates are "<base>.%(ext)s": drop the separator dot so the
+    // resolved path is "<base>.m4a", not "<base>..m4a".
+    let stem = stem.strip_suffix('.').unwrap_or(stem);
+    if stem.rfind('%').is_some() {
+        // Unexpected extra template fields — can't locate the produced
+        // file reliably.
+        log_remux_diag(&format!(
+            "skip: template has unexpected fields: {output_template}"
+        ));
         return;
     }
-    let path = output_template;
+    let path = format!("{stem}.m4a");
+    if !std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
+        // The produced file isn't an .m4a (e.g. a fallback format won) or
+        // is missing.
+        log_remux_diag(&format!("skip: produced file not found: {path}"));
+        return;
+    }
     let Some(ffmpeg) = locate_ffmpeg() else {
-        // Already warned by warn_if_no_ffmpeg; nothing more to do — the
-        // yt-dlp-side FixupM4a pass was the only remux chance.
+        // Already warned by warn_if_no_ffmpeg.
+        log_remux_diag("skip: ffmpeg not found");
         return;
     };
-    let tmp = format!("{}.sonora-faststart.m4a", &path[..dot]);
+    let tmp = format!("{stem}.sonora-faststart.m4a");
     let mut command = Command::new(&ffmpeg);
-    command
-        .args(["-y", "-i", path, "-c", "copy", "-movflags", "+faststart", &tmp]);
+    command.args(["-y", "-i", path.as_str(), "-c", "copy", "-movflags", "+faststart"]);
+    if is_usable_tag(title) {
+        command.args(["-metadata", &format!("title={}", title.trim())]);
+    }
+    if is_usable_tag(artist) {
+        command.args(["-metadata", &format!("artist={}", artist.trim())]);
+        // Windows Explorer's "Album artist" — same value as artist for
+        // these text-only tags (Sonora has no separate album-artist field).
+        command.args(["-metadata", &format!("album_artist={}", artist.trim())]);
+    }
+    if let Some(alb) = album.filter(|v| is_usable_tag(v)) {
+        command.args(["-metadata", &format!("album={}", alb.trim())]);
+    }
+    if let Some(yr) = date.filter(|v| is_usable_tag(v)) {
+        command.args(["-metadata", &format!("date={}", yr.trim())]);
+    }
+    command.arg(&tmp);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1684,12 +1841,22 @@ fn remux_m4a_faststart(output_template: &str) {
     match command.output() {
         Ok(o) if o.status.success() && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) => {
             // Replace the original atomically-enough: rename over it.
-            if std::fs::rename(&tmp, path).is_err() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                log_remux_diag(&format!("rename failed (file locked?): {path}"));
                 let _ = std::fs::remove_file(&tmp);
             }
         }
-        _ => {
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let last = stderr.lines().last().unwrap_or("no stderr");
+            log_remux_diag(&format!(
+                "ffmpeg exit {:?}: {last}",
+                o.status.code()
+            ));
             let _ = std::fs::remove_file(&tmp);
+        }
+        Err(e) => {
+            log_remux_diag(&format!("ffmpeg spawn failed: {e}"));
         }
     }
 }
@@ -1725,6 +1892,28 @@ fn warn_if_no_ffmpeg() {
                     let _ = f.write_all(entry.as_bytes());
                 }
             }
+        }
+    }
+}
+
+/// Append a one-line diagnostic to %APPDATA%\Sonora\crash.log so the
+/// faststart/metadata remux can never fail invisibly again (every skip
+/// path and ffmpeg failure is recorded with its reason).
+fn log_remux_diag(reason: &str) {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(appdata).join("Sonora");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = format!("[{ts}] remux_m4a_faststart: {reason}\n");
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("crash.log"))
+        {
+            let _ = f.write_all(entry.as_bytes());
         }
     }
 }

@@ -5303,6 +5303,10 @@ impl PlayerApp {
                         &artist,
                         &online.title,
                     ),
+                    artist: Some(artist.clone()),
+                    title: Some(online.title.clone()),
+                    album: None,
+                    date: None,
                 });
                 labels.push(online.title.clone());
             }
@@ -5473,6 +5477,12 @@ impl PlayerApp {
             jobs.push(crate::youtube::PlaylistDownloadItem::Online {
                 video_id: t.id.clone(),
                 base_name: crate::youtube::playlist_track_base_name(&artist, &t.title),
+                // The album batch knows the real artist, album title and
+                // release year from the album page — stamp them all.
+                artist: Some(artist.clone()),
+                title: Some(t.title.clone()),
+                album: Some(release.title.clone()),
+                date: release.year.clone(),
             });
             labels.push(t.title.clone());
         }
@@ -5598,19 +5608,32 @@ impl PlayerApp {
         let cmd = cmd.clone();
         let tx = self.yt_download_tx.clone();
         std::thread::spawn(move || {
-            // Resolve the real artist/title when the search metadata had
-            // none, so the file lands as "Artist - Title.ext" and local
-            // scanning picks up both immediately.
-            let (final_artist, final_title) = if artist == "Unknown artist" || artist.is_empty() {
+            // Always resolve metadata (one dump-json round-trip, no extra
+            // requests): fills artist/title when the search row lacked
+            // them, and album + release year even when the artist is
+            // already known.
+            let (final_artist, final_title, album, date) =
                 match crate::youtube::resolve_metadata(&cmd, &video_id) {
-                    Ok(pair) => pair,
-                    Err(_) => (artist, title.clone()),
-                }
-            } else {
-                (artist, title.clone())
-            };
-            let outcome =
-                crate::youtube::download_audio(&cmd, &video_id, &folder, &final_artist, &final_title);
+                    Ok((a, t, album, date)) => {
+                        let a = if artist == "Unknown artist" || artist.is_empty() {
+                            a
+                        } else {
+                            artist
+                        };
+                        (a, t, album, date)
+                    }
+                    Err(_) => (artist, title.clone(), None, None),
+                };
+            crate::youtube::log_resolve_result(&video_id, &album, &date);
+            let outcome = crate::youtube::download_audio(
+                &cmd,
+                &video_id,
+                &folder,
+                &final_artist,
+                &final_title,
+                album.as_deref(),
+                date.as_deref(),
+            );
             let _ = tx.send((video_id, format!("{final_artist} - {final_title}"), folder, outcome));
         });
     }
@@ -7565,16 +7588,30 @@ impl PlayerApp {
         let cmd = cmd.clone();
         let tx = self.yt_download_tx.clone();
         std::thread::spawn(move || {
-            let (final_artist, final_title) = if artist == "Unknown artist" || artist.is_empty() {
+            // Always resolve metadata (one dump-json round-trip): fills
+            // artist/title when missing, album + release year even when
+            // the artist is already known.
+            let (final_artist, final_title, album, date) =
                 match crate::youtube::resolve_metadata(&cmd, &video_id) {
-                    Ok(pair) => pair,
-                    Err(_) => (artist, title.clone()),
-                }
-            } else {
-                (artist, title.clone())
-            };
+                    Ok((a, t, album, date)) => {
+                        let a = if artist == "Unknown artist" || artist.is_empty() {
+                            a
+                        } else {
+                            artist
+                        };
+                        (a, t, album, date)
+                    }
+                    Err(_) => (artist, title.clone(), None, None),
+                };
+            crate::youtube::log_resolve_result(&video_id, &album, &date);
             let outcome = crate::youtube::download_audio_to_path(
-                &cmd, &video_id, &path, &final_artist, &final_title,
+                &cmd,
+                &video_id,
+                &path,
+                &final_artist,
+                &final_title,
+                album.as_deref(),
+                date.as_deref(),
             );
             let _ = tx.send((
                 video_id,
