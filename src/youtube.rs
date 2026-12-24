@@ -1120,10 +1120,34 @@ pub enum DownloadOutcome {
 /// Resolve a video's real artist/title via `--dump-json --no-download`
 /// (one quick metadata query) — used before saving when the search result
 /// lacked artist info so the file lands as "<Artist> - <Title>.<ext>".
+/// Metadata resolved from one `yt-dlp --dump-json` call. `track_number`,
+/// `disc_number` and `genre` are usually None — YouTube only exposes them
+/// on some music videos — and are stamped into tags only when present.
+pub struct ResolvedMeta {
+    pub artist: String,
+    pub title: String,
+    pub album: Option<String>,
+    pub date: Option<String>,
+    pub track_number: Option<String>,
+    pub disc_number: Option<String>,
+    pub genre: Option<String>,
+}
+
+/// Read a JSON field as a number-first, string-fallback tag value (the
+/// same shape `release_year` taught us: yt-dlp emits integers as JSON
+/// numbers, and `.as_str()` silently misses them).
+fn json_num_or_str(value: &serde_json::Value, key: &str) -> Option<String> {
+    match value.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_i64().map(|v| v.to_string()),
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
 pub fn resolve_metadata(
     cmd: &CommandTemplate,
     video_id: &str,
-) -> Result<(String, String, Option<String>, Option<String>), String> {
+) -> Result<ResolvedMeta, String> {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let output = cmd
         .command()
@@ -1149,41 +1173,75 @@ pub fn resolve_metadata(
         .to_owned();
     // Same dump-json payload (no extra network round-trip): album and
     // release year when the source exposes them ("Artist - Topic" auto
-    // generated art tracks carry them; plain videos don't). `release_year`
-    // is a JSON INTEGER (e.g. 2010), so read it as i64 — .as_str() always
-    // missed it. No upload_date fallback: non-album uploads shouldn't
-    // carry a misleading year.
+    // generated art tracks carry them; plain videos don't). No
+    // upload_date fallback: non-album uploads shouldn't carry a
+    // misleading year.
     let album = value
         .get("album")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .filter(|a| !a.trim().is_empty());
-    let year = match value.get("release_year") {
-        Some(serde_json::Value::Number(n)) => n.as_i64().map(|y| y.to_string()),
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-        _ => None,
-    }
-    .or_else(|| {
+    let date = json_num_or_str(&value, "release_year").or_else(|| {
         value
             .get("release_date")
             .and_then(|v| v.as_str())
             .filter(|d| d.len() >= 4 && d[..4].chars().all(|c| c.is_ascii_digit()))
             .map(|d| d[..4].to_owned())
     });
-    Ok((artist, title, album.clone(), year.clone()))
+    // Track/disc numbers: integer-first parsing (same shape as
+    // release_year); usually absent on YouTube sources.
+    let track_number = json_num_or_str(&value, "track_number")
+        .or_else(|| json_num_or_str(&value, "track"));
+    // yt-dlp's `track` is a TITLE string, not a number — only accept it
+    // when it's fully numeric ("7"), never for "Never Say Never".
+    let track_number = track_number.filter(|t| t.chars().all(|c| c.is_ascii_digit()));
+    let disc_number = json_num_or_str(&value, "disc_number");
+    // Genre: a plain string, or the first usable entry of `genres`.
+    let genre = value
+        .get("genre")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("genres")
+                .and_then(|v| v.as_array())
+                .and_then(|list| {
+                    list.iter().filter_map(|g| g.as_str()).find(|g| {
+                        let t = g.trim();
+                        !t.is_empty()
+                            && !matches!(
+                                t.to_ascii_lowercase().as_str(),
+                                "music" | "unknown" | "unknown genre"
+                            )
+                    })
+                })
+                .map(|g| g.trim().to_owned())
+        });
+    Ok(ResolvedMeta {
+        artist,
+        title,
+        album,
+        date,
+        track_number,
+        disc_number,
+        genre,
+    })
 }
 
 /// Log what resolve_metadata produced (or why it failed) so blank album/
 /// year tags are always explainable from %APPDATA%\Sonora\crash.log.
-fn log_resolve_diag(
-    video_id: &str,
-    result: &Result<(String, String, Option<String>, Option<String>), String>,
-) {
+fn log_resolve_diag(video_id: &str, result: &Result<ResolvedMeta, String>) {
     let line = match result {
-        Ok((artist, _title, album, date)) => format!(
-            "resolve_metadata ok: id={video_id} artist=\"{artist}\" album={:?} date={:?}",
-            album.as_deref().unwrap_or(""),
-            date.as_deref().unwrap_or("")
+        Ok(m) => format!(
+            "resolve_metadata ok: id={video_id} artist=\"{}\" album={:?} date={:?} track={:?} disc={:?} genre={:?}",
+            m.artist,
+            m.album.as_deref().unwrap_or(""),
+            m.date.as_deref().unwrap_or(""),
+            m.track_number.as_deref().unwrap_or(""),
+            m.disc_number.as_deref().unwrap_or(""),
+            m.genre.as_deref().unwrap_or("")
         ),
         Err(e) => format!("resolve_metadata FAILED: id={video_id}: {e}"),
     };
@@ -1217,6 +1275,8 @@ pub enum PlaylistDownloadItem {
     /// "<Title>" filename stem; `artist`/`title`/`album`/`date` are the
     /// text tags stamped during the faststart remux (artist/title fall
     /// back to splitting `base_name` when the caller has no real values).
+    /// `track`/`disc`/`genre` are optional extras (album batches know the
+    /// track position); `comment` overrides the default source-URL stamp.
     Online {
         video_id: String,
         base_name: String,
@@ -1224,6 +1284,10 @@ pub enum PlaylistDownloadItem {
         title: Option<String>,
         album: Option<String>,
         date: Option<String>,
+        track: Option<String>,
+        disc: Option<String>,
+        genre: Option<String>,
+        comment: Option<String>,
     },
 }
 
@@ -1305,6 +1369,10 @@ pub fn download_playlist_batch(
                     title,
                     album,
                     date,
+                    track,
+                    disc,
+                    genre,
+                    comment,
                 } => {
                     let template = folder.join(format!("{base_name}.%(ext)s"));
                     // %(ext)s resolves at runtime, so detect an
@@ -1325,24 +1393,42 @@ pub fn download_playlist_batch(
                     let _ = tx.send((index, PlaylistDownloadOutcome::Picked));
                     // Real tags when the caller knows them; otherwise
                     // split "Artist - Title" out of base_name so the
-                    // artist is never dropped. Album/year aren't known in
-                    // playlist context — one resolve_metadata dump-json
-                    // call fills them whenever YouTube exposes them.
+                    // artist is never dropped. Album/year/genre aren't
+                    // known in playlist context — one resolve_metadata
+                    // dump-json call fills them whenever YouTube exposes
+                    // them (also track/disc when the source has them).
                     let (tag_artist, tag_title) = match (&artist, &title) {
                         (Some(a), Some(t)) => (a.as_str(), t.as_str()),
                         _ => split_base_name_tags(&base_name),
                     };
-                    let resolved = if album.is_none() || date.is_none() {
+                    let resolved = if album.is_none()
+                        || date.is_none()
+                        || genre.is_none()
+                    {
                         let r = resolve_metadata(&cmd, video_id);
                         log_resolve_diag(video_id, &r);
                         r.ok()
                     } else {
                         None
                     };
-                    let tag_album =
-                        album.as_deref().or_else(|| resolved.as_ref().and_then(|r| r.2.as_deref()));
-                    let tag_date =
-                        date.as_deref().or_else(|| resolved.as_ref().and_then(|r| r.3.as_deref()));
+                    let tag_album = album.as_deref().or_else(|| {
+                        resolved.as_ref().and_then(|r| r.album.as_deref())
+                    });
+                    let tag_date = date.as_deref().or_else(|| {
+                        resolved.as_ref().and_then(|r| r.date.as_deref())
+                    });
+                    let extra = ExtraTags {
+                        track: track.clone().or_else(|| {
+                            resolved.as_ref().and_then(|r| r.track_number.clone())
+                        }),
+                        disc: disc.clone().or_else(|| {
+                            resolved.as_ref().and_then(|r| r.disc_number.clone())
+                        }),
+                        genre: genre.clone().or_else(|| {
+                            resolved.as_ref().and_then(|r| r.genre.clone())
+                        }),
+                        comment: comment.clone(),
+                    };
                     match download_audio_with_template(
                         &cmd,
                         video_id,
@@ -1351,6 +1437,7 @@ pub fn download_playlist_batch(
                         tag_artist,
                         tag_album,
                         tag_date,
+                        &extra,
                     ) {
                         DownloadOutcome::Saved => PlaylistDownloadOutcome::Done,
                         DownloadOutcome::Failed => PlaylistDownloadOutcome::Failed(String::from("yt-dlp download failed")),
@@ -1507,6 +1594,7 @@ pub fn download_audio(
     title: &str,
     album: Option<&str>,
     date: Option<&str>,
+    extra: &ExtraTags,
 ) -> DownloadOutcome {
     warn_if_no_ffmpeg();
     // "<Title>" output name — artist is embedded as a tag, not prefixed
@@ -1608,6 +1696,7 @@ pub fn download_audio(
             artist,
             album,
             date,
+            &extra.with_comment(video_id),
         );
         return DownloadOutcome::Saved;
     }
@@ -1626,6 +1715,7 @@ pub fn download_audio_to_path(
     title: &str,
     album: Option<&str>,
     date: Option<&str>,
+    extra: &ExtraTags,
 ) -> DownloadOutcome {
     warn_if_no_ffmpeg();
     let stem = path
@@ -1640,6 +1730,7 @@ pub fn download_audio_to_path(
         artist,
         album,
         date,
+        extra,
     )
 }
 
@@ -1653,6 +1744,7 @@ fn download_audio_with_template(
     artist: &str,
     album: Option<&str>,
     date: Option<&str>,
+    extra: &ExtraTags,
 ) -> DownloadOutcome {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let mut attempts: Vec<Vec<String>> = Vec::new();
@@ -1736,7 +1828,7 @@ fn download_audio_with_template(
             eprintln!("yt-dlp download attempt failed: {first_line}");
             continue; // gated or failed: try the next attempt
         }
-        remux_m4a_faststart(output_template, title, artist, album, date);
+        remux_m4a_faststart(output_template, title, artist, album, date, &extra.with_comment(video_id));
         return DownloadOutcome::Saved;
     }
     DownloadOutcome::Failed
@@ -1764,6 +1856,34 @@ fn is_usable_tag(raw: &str) -> bool {
     )
 }
 
+/// Optional extra text tags threaded from the callers into the remux.
+/// Every field is only written when non-empty; nothing here adds cover
+/// art or re-encoding.
+#[derive(Default, Clone)]
+pub struct ExtraTags {
+    pub track: Option<String>,
+    pub disc: Option<String>,
+    pub genre: Option<String>,
+    /// Source URL (https://www.youtube.com/watch?v=<id>) — stamped as the
+    /// comment tag whenever the video id is known.
+    pub comment: Option<String>,
+}
+
+impl ExtraTags {
+    fn is_usable(v: &Option<String>) -> bool {
+        v.as_deref().map(str::trim).unwrap_or("").len() > 0
+    }
+    /// Fill the comment with the source watch URL when the caller didn't
+    /// already supply one.
+    fn with_comment(&self, video_id: &str) -> ExtraTags {
+        let mut out = self.clone();
+        if !Self::is_usable(&out.comment) {
+            out.comment = Some(format!("https://www.youtube.com/watch?v={video_id}"));
+        }
+        out
+    }
+}
+
 /// Belt-and-braces WMP compatibility step: after yt-dlp reports success,
 /// remux the produced file with `ffmpeg -c copy -movflags +faststart`
 /// so `moov` sits at the front even when yt-dlp's own FixupM4a pass was
@@ -1778,6 +1898,7 @@ fn remux_m4a_faststart(
     artist: &str,
     album: Option<&str>,
     date: Option<&str>,
+    extra: &ExtraTags,
 ) {
     // yt-dlp substituted %(ext)s with the final extension, so the produced
     // file is the template with "%(ext)s" replaced — the callers hand us
@@ -1831,6 +1952,18 @@ fn remux_m4a_faststart(
     }
     if let Some(yr) = date.filter(|v| is_usable_tag(v)) {
         command.args(["-metadata", &format!("date={}", yr.trim())]);
+    }
+    if let Some(tr) = extra.track.as_deref().filter(|v| !v.trim().is_empty()) {
+        command.args(["-metadata", &format!("track={}", tr.trim())]);
+    }
+    if let Some(disc) = extra.disc.as_deref().filter(|v| !v.trim().is_empty()) {
+        command.args(["-metadata", &format!("disc={}", disc.trim())]);
+    }
+    if let Some(genre) = extra.genre.as_deref().filter(|v| !v.trim().is_empty()) {
+        command.args(["-metadata", &format!("genre={}", genre.trim())]);
+    }
+    if let Some(comment) = extra.comment.as_deref().filter(|v| !v.trim().is_empty()) {
+        command.args(["-metadata", &format!("comment={}", comment.trim())]);
     }
     command.arg(&tmp);
     #[cfg(windows)]

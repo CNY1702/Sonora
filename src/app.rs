@@ -5307,6 +5307,10 @@ impl PlayerApp {
                     title: Some(online.title.clone()),
                     album: None,
                     date: None,
+                    track: None,
+                    disc: None,
+                    genre: None,
+                    comment: None,
                 });
                 labels.push(online.title.clone());
             }
@@ -5458,9 +5462,10 @@ impl PlayerApp {
         }
         // Register tracks in the online registry, then build the same
         // Online jobs the playlist downloader builds from "yt:<id>" keys.
+        let total_tracks = tracks.len();
         let mut jobs: Vec<crate::youtube::PlaylistDownloadItem> = Vec::new();
         let mut labels: Vec<String> = Vec::new();
-        for t in &tracks {
+        for (pos, t) in tracks.iter().enumerate() {
             self.online_tracks
                 .entry(format!("yt:{}", t.id))
                 .or_insert_with(|| t.clone());
@@ -5474,6 +5479,9 @@ impl PlayerApp {
             } else {
                 t.channel.clone()
             };
+            // 1-based position within the album, "index/total" when the
+            // full tracklist is known — Windows Explorer's `#` field.
+            let track_no = format!("{}/{total_tracks}", pos + 1);
             jobs.push(crate::youtube::PlaylistDownloadItem::Online {
                 video_id: t.id.clone(),
                 base_name: crate::youtube::playlist_track_base_name(&artist, &t.title),
@@ -5483,6 +5491,10 @@ impl PlayerApp {
                 title: Some(t.title.clone()),
                 album: Some(release.title.clone()),
                 date: release.year.clone(),
+                track: Some(track_no),
+                disc: None,
+                genre: None,
+                comment: None,
             });
             labels.push(t.title.clone());
         }
@@ -5612,17 +5624,29 @@ impl PlayerApp {
             // requests): fills artist/title when the search row lacked
             // them, and album + release year even when the artist is
             // already known.
-            let (final_artist, final_title, album, date) =
+            let (final_artist, final_title, album, date, extra) =
                 match crate::youtube::resolve_metadata(&cmd, &video_id) {
-                    Ok((a, t, album, date)) => {
+                    Ok(m) => {
                         let a = if artist == "Unknown artist" || artist.is_empty() {
-                            a
+                            m.artist
                         } else {
                             artist
                         };
-                        (a, t, album, date)
+                        let extra = crate::youtube::ExtraTags {
+                            track: m.track_number,
+                            disc: m.disc_number,
+                            genre: m.genre,
+                            comment: None,
+                        };
+                        (a, m.title, m.album, m.date, extra)
                     }
-                    Err(_) => (artist, title.clone(), None, None),
+                    Err(_) => (
+                        artist,
+                        title.clone(),
+                        None,
+                        None,
+                        crate::youtube::ExtraTags::default(),
+                    ),
                 };
             crate::youtube::log_resolve_result(&video_id, &album, &date);
             let outcome = crate::youtube::download_audio(
@@ -5633,6 +5657,7 @@ impl PlayerApp {
                 &final_title,
                 album.as_deref(),
                 date.as_deref(),
+                &extra,
             );
             let _ = tx.send((video_id, format!("{final_artist} - {final_title}"), folder, outcome));
         });
@@ -7591,17 +7616,29 @@ impl PlayerApp {
             // Always resolve metadata (one dump-json round-trip): fills
             // artist/title when missing, album + release year even when
             // the artist is already known.
-            let (final_artist, final_title, album, date) =
+            let (final_artist, final_title, album, date, extra) =
                 match crate::youtube::resolve_metadata(&cmd, &video_id) {
-                    Ok((a, t, album, date)) => {
+                    Ok(m) => {
                         let a = if artist == "Unknown artist" || artist.is_empty() {
-                            a
+                            m.artist
                         } else {
                             artist
                         };
-                        (a, t, album, date)
+                        let extra = crate::youtube::ExtraTags {
+                            track: m.track_number,
+                            disc: m.disc_number,
+                            genre: m.genre,
+                            comment: None,
+                        };
+                        (a, m.title, m.album, m.date, extra)
                     }
-                    Err(_) => (artist, title.clone(), None, None),
+                    Err(_) => (
+                        artist,
+                        title.clone(),
+                        None,
+                        None,
+                        crate::youtube::ExtraTags::default(),
+                    ),
                 };
             crate::youtube::log_resolve_result(&video_id, &album, &date);
             let outcome = crate::youtube::download_audio_to_path(
@@ -7612,6 +7649,7 @@ impl PlayerApp {
                 &final_title,
                 album.as_deref(),
                 date.as_deref(),
+                &extra,
             );
             let _ = tx.send((
                 video_id,
