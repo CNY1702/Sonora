@@ -314,6 +314,12 @@ pub struct PlayerApp {
     pl_dl_done: usize,
     /// Label of the track currently being downloaded (latest claim).
     pl_dl_current_label: String,
+    /// Per-job labels, INDEX-ALIGNED with the batch's job list (`None`
+    /// marks a job already finished/skipped/failed). When a job's outcome
+    /// drains, the pill removes THAT job's label by index — never a blind
+    /// front-pop — so the displayed title always belongs to a genuinely
+    /// unfinished track (workers complete out of order).
+    pl_dl_pending_labels: Vec<Option<String>>,
     /// Most recent batch-download failure reason (shown in the finished
     /// toast when any entry failed).
     pl_dl_last_error: Option<String>,
@@ -634,6 +640,20 @@ pub struct PlayerApp {
     yt_search_in_flight: bool,
     /// True while the Windows keep-awake (sleep/display) lock is held.
     keep_awake_active: bool,
+    /// Last time the disk-sync check ran (throttled to one cheap pass per
+    /// interval — never a full rescan on the render loop).
+    last_disk_sync_check: Option<std::time::Instant>,
+    /// True while the background existence-check thread has a pass in
+    /// flight (dedupes concurrent passes; result lands via a channel).
+    disk_sync_in_flight: bool,
+    /// Channel receiving the ids of library tracks whose files vanished
+    /// from disk since the last check.
+    disk_sync_rx: std::sync::mpsc::Receiver<Vec<u32>>,
+    /// Sender half of the disk-sync channel (cloned into the check thread).
+    disk_sync_tx: std::sync::mpsc::Sender<Vec<u32>>,
+    /// True when the OS window regained focus (forces one immediate check
+    /// so deletes made in File Explorer are picked up on return).
+    disk_sync_on_focus: bool,
     /// The online track currently being buffered/played, for the bottom bar.
     online_now_playing: Option<crate::youtube::OnlineTrack>,
     /// Local taste model + recommendation cache (recommend.rs). Loaded from
@@ -979,6 +999,7 @@ impl Default for PlayerApp {
         let (yt_radio_tx, yt_radio_rx) = std::sync::mpsc::channel();
         let (thumbnail_tx, thumbnail_rx) = std::sync::mpsc::channel();
         let (scan_tx, scan_rx) = std::sync::mpsc::channel();
+        let (disk_sync_tx, disk_sync_rx) = std::sync::mpsc::channel::<Vec<u32>>();
         let (yt_meta_tx, yt_meta_rx) = std::sync::mpsc::channel();
         let (prewarm_tx, prewarm_rx) = std::sync::mpsc::channel();
         let (monitor_tx, monitor_rx) = std::sync::mpsc::channel::<()>();
@@ -1039,6 +1060,7 @@ impl Default for PlayerApp {
             pl_dl_total: 0,
             pl_dl_done: 0,
             pl_dl_current_label: String::new(),
+            pl_dl_pending_labels: Vec::new(),
             pl_dl_last_error: None,
             pl_dl_folder: None,
             pl_dl_failed: 0,
@@ -1152,6 +1174,11 @@ impl Default for PlayerApp {
             force_search_now: false,
             yt_search_in_flight: false,
             keep_awake_active: false,
+            last_disk_sync_check: None,
+            disk_sync_in_flight: false,
+            disk_sync_rx,
+            disk_sync_tx,
+            disk_sync_on_focus: false,
             active_track_key: None,
             lyrics_fetch_key: None,
             lyrics_fetched_key: None,
@@ -5143,6 +5170,12 @@ impl PlayerApp {
         {
             return;
         }
+        // Downloads saturating the connection: skip this prewarm entirely —
+        // the retry path in poll_audio_prewarm re-arms it later, and a
+        // Next-track cache fill must never compete with an active batch.
+        if crate::youtube::download_slots_busy() {
+            return;
+        }
         self.audio_prewarming.insert(video_id.clone());
         let tx = self.audio_prewarm_tx.clone();
         let prefetch = self.stream_prefetch.clone();
@@ -5188,8 +5221,9 @@ impl PlayerApp {
         }
     }
 
-    /// Launch the playlist batch download: native folder picker (default
-    /// Music/Downloads), then a cancellable 3-worker background coordinator
+    /// Launch the playlist batch download: native folder picker (defaults
+    /// to the user's Music folder), then a cancellable 3-worker background
+    /// coordinator
     /// that copies local tracks and yt-dlp-downloads online tracks into the
     /// chosen folder as `"Artist - Title.ext"`.
     fn start_playlist_download(&mut self, playlist_name: String) {
@@ -5206,13 +5240,11 @@ impl PlayerApp {
             self.online_error = Some("yt-dlp.exe not found".to_owned());
             return;
         };
-        // Default to the user's Music\Downloads folder.
+        // Default to the user's Music folder directly (no auto Downloads
+        // subfolder); the playlist still gets its own named subfolder under
+        // whatever root the user picks.
         let default_dir = std::env::var("USERPROFILE")
-            .map(|home| {
-                std::path::PathBuf::from(home)
-                    .join("Music")
-                    .join("Downloads")
-            })
+            .map(|home| std::path::PathBuf::from(home).join("Music"))
             .unwrap_or_else(|_| std::env::temp_dir());
         let _ = std::fs::create_dir_all(&default_dir);
         let chosen_dir = match rfd::FileDialog::new()
@@ -5289,6 +5321,7 @@ impl PlayerApp {
         self.pl_dl_done = 0;
         self.pl_dl_failed = 0;
         self.pl_dl_current_label = labels.first().cloned().unwrap_or_default();
+        self.pl_dl_pending_labels = labels.iter().cloned().map(Some).collect();
         self.pl_dl_cancel = Some(cancel.clone());
         self.pl_dl_rx = Some(rx);
         self.pl_dl_folder = Some(folder.clone());
@@ -5400,9 +5433,10 @@ impl PlayerApp {
             self.online_error = Some("yt-dlp.exe not found".to_owned());
             return;
         };
-        // Same default folder + native picker as start_playlist_download.
+        // Same default folder + native picker as start_playlist_download
+        // (user's Music folder directly — no auto Downloads subfolder).
         let default_dir = std::env::var("USERPROFILE")
-            .map(|home| std::path::PathBuf::from(home).join("Music").join("Downloads"))
+            .map(|home| std::path::PathBuf::from(home).join("Music"))
             .unwrap_or_else(|_| std::env::temp_dir());
         let _ = std::fs::create_dir_all(&default_dir);
         let chosen_dir = match rfd::FileDialog::new()
@@ -5455,6 +5489,7 @@ impl PlayerApp {
         self.pl_dl_done = 0;
         self.pl_dl_failed = 0;
         self.pl_dl_current_label = labels.first().cloned().unwrap_or_default();
+        self.pl_dl_pending_labels = labels.iter().cloned().map(Some).collect();
         self.pl_dl_cancel = Some(cancel.clone());
         self.pl_dl_rx = Some(rx);
         self.pl_dl_folder = Some(folder.clone());
@@ -5476,14 +5511,39 @@ impl PlayerApp {
         let mut finished = false;
         let mut toast_msg: Option<String> = None;
         if let Some(rx) = &self.pl_dl_rx {
-            while let Ok((_index, outcome)) = rx.try_recv() {
-                self.pl_dl_done += 1;
+            while let Ok((index, outcome)) = rx.try_recv() {
                 match outcome {
+                    // A worker actually started this job: the pill now shows
+                    // a track genuinely downloading right now (in-flight),
+                    // not just the oldest queued one. Does NOT advance the
+                    // done counter.
+                    crate::youtube::PlaylistDownloadOutcome::Picked => {
+                        if let Some(slot) = self.pl_dl_pending_labels.get_mut(index) {
+                            self.pl_dl_current_label =
+                                slot.clone().unwrap_or_default();
+                        }
+                    }
                     crate::youtube::PlaylistDownloadOutcome::Done
-                    | crate::youtube::PlaylistDownloadOutcome::Skipped => {}
-                    crate::youtube::PlaylistDownloadOutcome::Failed(reason) => {
-                        self.pl_dl_failed += 1;
-                        self.pl_dl_last_error = Some(reason);
+                    | crate::youtube::PlaylistDownloadOutcome::Skipped
+                    | crate::youtube::PlaylistDownloadOutcome::Failed(_) => {
+                        self.pl_dl_done += 1;
+                        // Remove THIS job's label by index (workers finish
+                        // out of order), then fall back to the oldest job
+                        // not yet finished — which is likely in-flight on
+                        // another worker (its Picked event will override
+                        // this the moment it drains).
+                        if let Some(slot) = self.pl_dl_pending_labels.get_mut(index) {
+                            *slot = None;
+                        }
+                        self.pl_dl_current_label = self
+                            .pl_dl_pending_labels
+                            .iter()
+                            .find_map(|l| l.clone())
+                            .unwrap_or_default();
+                        if let crate::youtube::PlaylistDownloadOutcome::Failed(reason) = outcome {
+                            self.pl_dl_failed += 1;
+                            self.pl_dl_last_error = Some(reason);
+                        }
                     }
                 }
                 if self.pl_dl_done >= self.pl_dl_total {
@@ -5516,6 +5576,7 @@ impl PlayerApp {
             self.pl_dl_rx = None;
             self.pl_dl_cancel = None;
             self.pl_dl_jobs.clear();
+            self.pl_dl_pending_labels.clear();
         }
     }
     fn download_online_track(
@@ -5957,6 +6018,144 @@ impl PlayerApp {
     /// deleted, so removals never renumber other sources' tracks).
     fn next_source_id(&self) -> usize {
         self.sources.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+
+    /// Disk-sync: keep the Tracks page (and every saved-state consumer)
+    /// honest when files are deleted EXTERNALLY (File Explorer, etc.).
+    ///
+    /// Cheap, throttled existence check — a background thread stats each
+    /// tracked file (`path.is_file()`) and reports vanished ids; the UI
+    /// thread reaps exactly like `delete_local_track` (library entry,
+    /// playlist memberships, favorites, yt_saved stamps via the shared
+    /// reaper) and then fires the standard background folder rescans so
+    /// newly ADDED files show up too. Never a recursive rescan on the
+    /// render loop.
+    fn maybe_disk_sync(&mut self) {
+        const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        if self.disk_sync_in_flight {
+            return;
+        }
+        // Throttle, with an immediate pass after window focus (returning
+        // from File Explorer after deleting files must sync right away).
+        let due = self
+            .last_disk_sync_check
+            .map(|t| t.elapsed() >= CHECK_INTERVAL)
+            .unwrap_or(true);
+        if !self.disk_sync_on_focus && !due {
+            return;
+        }
+        self.last_disk_sync_check = Some(std::time::Instant::now());
+        self.disk_sync_on_focus = false;
+        // Snapshot (id, path) pairs; a path of None = demo track (skip).
+        let entries: Vec<(u32, std::path::PathBuf)> = self
+            .library
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                t.path
+                    .as_ref()
+                    .filter(|p| p.is_file() || !p.exists())
+                    .map(|p| (t.id, p.clone()))
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        self.disk_sync_in_flight = true;
+        let tx = self.disk_sync_tx.clone();
+        std::thread::spawn(move || {
+            let vanished: Vec<u32> = entries
+                .iter()
+                .filter(|(_, p)| !p.is_file())
+                .map(|(id, _)| *id)
+                .collect();
+            let _ = tx.send(vanished);
+        });
+    }
+
+    /// Drain the disk-sync existence-check result: prune tracks whose
+    /// files vanished, reaping everything `delete_local_track` reaps so
+    /// "Saved" states stay accurate on every page. Stops playback if the
+    /// current track's file is gone. Fires the standard background folder
+    /// rescans afterward so added files appear as well.
+    fn poll_disk_sync(&mut self) {
+        let mut vanished_ids: Option<Vec<u32>> = None;
+        while let Ok(ids) = self.disk_sync_rx.try_recv() {
+            self.disk_sync_in_flight = false;
+            if !ids.is_empty() {
+                vanished_ids = Some(ids);
+            }
+        }
+        let Some(ids) = vanished_ids else {
+            return;
+        };
+        let mut folders_dirty = false;
+        for id in ids {
+            let Some(track) = self.library.track(id).cloned() else {
+                continue;
+            };
+            // Same semantics as delete_local_track: an externally deleted
+            // file means the user wants it gone from the library too (but
+            // playlist keys for library removals are kept — matching the
+            // Sources-page rescan behavior, so re-adding the folder
+            // restores membership).
+            self.favorites.remove(&id);
+            self.remove_track(id);
+            if let Some(path) = &track.path {
+                let file_stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.trim().to_lowercase());
+                let track_title = track.title.trim().to_lowercase();
+                let track_title_san = sanitize_file_name(&track.title).to_lowercase();
+                let track_title_clean = strip_title_decorations(&track_title);
+                self.yt_saved.retain(|vid| {
+                    let Some(o) = self.online_tracks.get(&format!("yt:{vid}")) else {
+                        let dead = file_stem.as_deref().is_some_and(|stem| {
+                            (!track_title_san.is_empty() && stem.ends_with(&track_title_san))
+                                || (!track_title_clean.is_empty()
+                                    && stem.ends_with(&track_title_clean))
+                        });
+                        return !dead;
+                    };
+                    let o_title = o.title.trim().to_lowercase();
+                    let o_title_san = sanitize_file_name(&o.title).to_lowercase();
+                    let matches_title = (!track_title.is_empty()
+                        && (o_title == track_title || o_title == track_title_clean))
+                        || (!track_title_san.is_empty() && o_title_san == track_title_san);
+                    let matches_stem = file_stem
+                        .as_deref()
+                        .map(|stem| {
+                            (!o_title_san.is_empty() && stem.ends_with(&o_title_san))
+                                || (!o_title.is_empty() && stem.contains(&o_title))
+                                || (!track_title_clean.is_empty()
+                                    && stem.ends_with(&track_title_clean))
+                        })
+                        .unwrap_or(false);
+                    !(matches_title || matches_stem)
+                });
+                // Also drop the registry entry itself if its metadata was
+                // only seeded by the download (bare title); a later heal or
+                // search re-registers fresh data on demand.
+                folders_dirty = true;
+            }
+        }
+        if folders_dirty {
+            self.save_state();
+            // Background rescans (deduped via scans_in_flight) pick up any
+            // files ADDED externally too, and refresh per-source counts.
+            let folders: Vec<std::path::PathBuf> = self
+                .sources
+                .iter()
+                .filter_map(|s| s.folder.clone())
+                .collect();
+            for folder in folders {
+                self.add_or_rescan_folder(folder);
+            }
+            if let Some(ctx) = &self.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
     }
 
     /// Rescan a source by id. Demo sources (no folder) are a no-op.
@@ -10208,6 +10407,18 @@ impl eframe::App for PlayerApp {
         self.poll_search_page();
         // Pick up completed background folder scans (non-blocking rescans).
         self.poll_folder_scans();
+        // Disk-sync: keep the Tracks page honest with the disk. A window
+        // focus regain forces one immediate (still backgrounded) pass so
+        // files deleted in File Explorer vanish from Tracks right away;
+        // otherwise a throttled 5s pass runs while any page is shown.
+        if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            // Lost focus: mark for an immediate check on the next regain.
+            self.disk_sync_on_focus = true;
+        }
+        if self.page == Page::Tracks || self.disk_sync_on_focus {
+            self.maybe_disk_sync();
+        }
+        self.poll_disk_sync();
         // Pick up loaded thumbnails.
         self.poll_thumbnails(ctx);
 
@@ -11926,9 +12137,14 @@ ui.add_space(8.0);
             if let Some(token) = &self.pl_dl_cancel {
                 token.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            // Kill the currently RUNNING download children immediately —
+            // the flag only stops unstarted jobs; in-flight yt-dlp.exe
+            // processes would otherwise keep downloading to completion.
+            crate::youtube::kill_all_live_pids();
             self.pl_dl_rx = None;
             self.pl_dl_cancel = None;
             self.pl_dl_jobs.clear();
+            self.pl_dl_pending_labels.clear();
             self.toast = Some((
                 "Playlist download cancelled".to_owned(),
                 std::time::Instant::now(),

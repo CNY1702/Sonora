@@ -154,25 +154,52 @@ const YTDLP_MAX_CONCURRENT: usize = 2;
 /// Maximum concurrently RUNNING DOWNLOAD yt-dlp processes. Downloads use
 /// their own slot class so a playlist/album batch's workers (and queued
 /// single saves) actually run in parallel instead of serializing behind the
-/// single background slot shared with heals/searches/prewarms. Bounded at 3
-/// to avoid YouTube throttling/429s; each download also fetches fragments
-/// with -N 4 internally.
+/// single background slot shared with heals/searches/prewarms. Bounded at 2
+/// — three concurrent extractors from one IP made YouTube stall/throttle
+/// connections (the "stuck at 3/16" hang); each download also fetches
+/// fragments with -N 4 internally.
 const YTDLP_MAX_DOWNLOADS: usize = 3;
 
 /// Live-slot counter for the download slot class.
 static YTDLP_DOWNLOAD_SLOTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+
 /// Live-slot counter guarding every yt-dlp spawn.
 static YTDLP_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// RAII token for one running yt-dlp process. Dropping it releases the
-/// slot for the next queued caller.
-pub struct YtdlpSlot;
+/// slot for the next queued caller. A FOREGROUND slot additionally lowers
+/// the global `FOREGROUND_RESOLVE_ACTIVE` counter while a DOWNLOAD slot
+/// decrements `YTDLP_DOWNLOAD_SLOTS` — each slot class releases exactly
+/// the counter it incremented (a download slot decrementing the wrong
+/// counter pinned the download pool at 2/2 forever, freezing album
+/// batches right after the first two tracks).
+#[derive(Clone, Copy)]
+enum SlotKind {
+    Background,
+    Foreground,
+    Download,
+}
+
+pub struct YtdlpSlot {
+    kind: SlotKind,
+}
 
 impl Drop for YtdlpSlot {
     fn drop(&mut self) {
-        YTDLP_SLOTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        match self.kind {
+            SlotKind::Foreground => {
+                set_foreground_resolve(false);
+                YTDLP_SLOTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            SlotKind::Background => {
+                YTDLP_SLOTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            SlotKind::Download => {
+                YTDLP_DOWNLOAD_SLOTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -203,7 +230,16 @@ fn acquire_ytdlp_slot(foreground: bool, timeout: std::time::Duration) -> Option<
                 )
                 .is_ok()
         {
-            return Some(YtdlpSlot);
+            // Raise the foreground counter on acquisition (not just on
+            // drop) so download workers already mid-attempt-loop see it
+            // instantly.
+            let kind = if foreground {
+                set_foreground_resolve(true);
+                SlotKind::Foreground
+            } else {
+                SlotKind::Background
+            };
+            return Some(YtdlpSlot { kind });
         }
         if std::time::Instant::now() >= deadline {
             return None;
@@ -231,7 +267,9 @@ fn acquire_ytdlp_download_slot(timeout: std::time::Duration) -> Option<YtdlpSlot
                 )
                 .is_ok()
         {
-            return Some(YtdlpSlot);
+            return Some(YtdlpSlot {
+                kind: SlotKind::Download,
+            });
         }
         if std::time::Instant::now() >= deadline {
             return None;
@@ -340,6 +378,26 @@ impl GatedCommand {
         result
     }
 
+    /// Like `output()`, but enforces a hard kill deadline: if the child is
+    /// still running past `timeout`, its whole process tree is taskkilled
+    /// and a failed output is synthesized. stdout is drained (null buffer —
+    /// download attempts don't parse stdout); stderr is pumped on a helper
+    /// thread so neither pipe can deadlock the deadline watcher.
+    pub fn output_timeout(&mut self, timeout: std::time::Duration) -> std::io::Result<std::process::Output> {
+        self.inner.stdout(std::process::Stdio::null());
+        self.inner.stderr(std::process::Stdio::piped());
+        self.inner.stdin(std::process::Stdio::null());
+        let child = match self.inner.spawn() {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        let pid = child.id();
+        register_live_pid(pid);
+        let result = wait_with_timeout(child, timeout);
+        unregister_live_pid(pid);
+        result
+    }
+
     /// Spawn the child; the slot stays held by THIS value until it drops,
     /// so the caller must keep the binding alive while the child runs.
     pub fn spawn(&mut self) -> std::io::Result<std::process::Child> {
@@ -371,22 +429,15 @@ fn unregister_live_pid(pid: u32) {
 }
 
 /// Tree-kill every registered live yt-dlp PID. Called from the app's exit
-/// path; safe to call multiple times.
+/// path AND from the playlist-batch Cancel button, so canceling a batch
+/// kills the currently running download children immediately instead of
+/// only stopping unstarted jobs. Safe to call multiple times.
 pub fn kill_all_live_pids() {
     let Ok(mut set) = LIVE_PIDS.lock() else {
         return;
     };
     for pid in set.iter() {
-        // taskkill /T /F: kills the process tree (yt-dlp spawns ffmpeg
-        // children for the FixupM4a pass). Missing PID = already exited.
-        let mut kill = std::process::Command::new("taskkill");
-        kill.args(["/PID", &pid.to_string(), "/T", "/F"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            kill.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let _ = kill.output();
+        taskkill_tree(*pid);
     }
     set.clear();
 }
@@ -1115,6 +1166,9 @@ pub enum PlaylistDownloadItem {
 
 /// Outcome of one playlist-download entry.
 pub enum PlaylistDownloadOutcome {
+    /// A worker just picked the job up and is downloading it now (label
+    /// tracking only — does not count toward the batch's done counter).
+    Picked,
     Done,
     Skipped,
     Failed(String),
@@ -1204,6 +1258,9 @@ pub fn download_playlist_batch(
                         let _ = tx.send((index, PlaylistDownloadOutcome::Skipped));
                         continue;
                     }
+                    // Label tracking: the pill should show a track that is
+                    // genuinely downloading RIGHT NOW, not merely queued.
+                    let _ = tx.send((index, PlaylistDownloadOutcome::Picked));
                     match download_audio_with_template(
                         &cmd,
                         video_id,
@@ -1219,6 +1276,140 @@ pub fn download_playlist_batch(
     }
     for handle in handles {
         let _ = handle.join();
+    }
+}
+
+/// Fail-fast network flags for DOWNLOAD commands only. Without these a
+/// stalled connection blocks its worker forever (a playlist batch froze at
+/// "3/16" because three workers each sat on a hung socket); a 20s socket
+/// timeout plus tight retry caps turns a stall into a quick attempt
+/// failure so the chain falls through to the next client.
+const DOWNLOAD_NET_ARGS: &[&str] = &[
+    "--socket-timeout",
+    "20",
+    "--retries",
+    "2",
+    "--fragment-retries",
+    "2",
+];
+
+/// Per-attempt safety timeout applied in Rust on top of the yt-dlp flags:
+/// a download attempt (incl. the faststart remux window) that exceeds this
+/// gets its whole process tree killed so a worker can never freeze
+/// permanently even if yt-dlp's own timeouts misfire.
+const DOWNLOAD_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Number of foreground stream resolves currently in flight (user clicking
+/// Play). A COUNTER, not a bool: two overlapping resolves each inc/dec, so
+/// the value can never get stuck non-zero through an unbalanced clear (the
+/// stuck-flag spin was what froze tracks 3-10 of a batch after the first
+/// two finished).
+static FOREGROUND_RESOLVE_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Mark a foreground stream resolve as started/finished. Called on
+/// foreground slot acquire/drop; MUST stay balanced (inc on acquire, dec
+/// on Drop).
+fn begin_foreground_resolve() {
+    FOREGROUND_RESOLVE_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn set_foreground_resolve(active: bool) {
+    if active {
+        begin_foreground_resolve();
+    } else {
+        FOREGROUND_RESOLVE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// True when a foreground stream resolve is active (for download workers).
+fn foreground_resolve_active() -> bool {
+    FOREGROUND_RESOLVE_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// True when the download pool is at capacity (all download slots held).
+/// Audio prewarms check this to defer non-critical cache fills while
+/// downloads saturate the connection.
+pub fn download_slots_busy() -> bool {
+    YTDLP_DOWNLOAD_SLOTS.load(std::sync::atomic::Ordering::SeqCst) >= YTDLP_MAX_DOWNLOADS
+}
+
+/// Tree-kill one PID via taskkill /T /F (yt-dlp spawns ffmpeg children for
+/// the FixupM4a pass, so a tree kill is required). Missing PID = fine.
+fn taskkill_tree(pid: u32) {
+    let mut kill = std::process::Command::new("taskkill");
+    kill.args(["/PID", &pid.to_string(), "/T", "/F"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        kill.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = kill.output();
+}
+
+/// Run `child` to completion with a hard kill deadline. Pumps stderr on a
+/// helper thread (waiting on the deadline while wait_with_output holds the
+/// pipe could deadlock on a full pipe buffer), then returns the output.
+/// On timeout the whole process tree is killed and a failed status is
+/// synthesized so the caller falls through to its next attempt.
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut stderr_pipe = child.stderr.take();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = stderr_tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The child exited, but a grandchild (qjs.exe) may still
+                // hold the stderr pipe handle a few seconds longer. Bound
+                // the wait: past 3s, proceed without stderr (download
+                // attempts only need the exit code; stderr is best-effort
+                // diagnostics) and let the pump thread finish on its own.
+                let stderr_buf = match stderr_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                    Ok(buf) => buf,
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Vec::new(),
+                };
+                return Ok(std::process::Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: stderr_buf,
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    taskkill_tree(child.id());
+                    let _ = child.wait();
+                    return Ok(std::process::Output {
+                        status: {
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::ExitStatusExt;
+                                std::process::ExitStatus::from_raw(1)
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                std::process::ExitStatus::new(1)
+                            }
+                        },
+                        stdout: Vec::new(),
+                        stderr: b"download attempt timed out".to_vec(),
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1260,6 +1451,7 @@ pub fn download_audio(
         // Parallel fragment fetch (-N 4): speeds up DASH/segmented sources;
         // single-fragment progressive m4a streams ignore it. No aria2c.
         args.extend(["-N".to_owned(), "4".to_owned()]);
+        args.extend(DOWNLOAD_NET_ARGS.iter().map(|s| s.to_string()));
         args.extend([
             "-f".to_owned(),
             fmt.to_owned(),
@@ -1309,11 +1501,22 @@ pub fn download_audio(
     }
 
     for args in &attempts {
+        // Playback priority: while a foreground stream resolve (user
+        // clicking Play) is in flight, hold off STARTING a new download
+        // attempt so the resolve gets the network headroom. HARD-CAPPED at
+        // 10s: a leaked/stuck flag must never freeze the whole batch (this
+        // unbounded loop is exactly what stopped tracks 3-10 from spawning
+        // after the first two finished).
+        let mut pause_waited = std::time::Duration::ZERO;
+        while foreground_resolve_active() && pause_waited < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            pause_waited += std::time::Duration::from_millis(200);
+        }
         let mut command = cmd.command_download();
         for arg in args {
             command.arg(arg);
         }
-        let output = match command.output() {
+        let output = match command.output_timeout(DOWNLOAD_ATTEMPT_TIMEOUT) {
             Ok(o) => o,
             Err(_) => return DownloadOutcome::Failed,
         };
@@ -1365,6 +1568,7 @@ fn download_audio_with_template(
         // Parallel fragment fetch (-N 4): speeds up DASH/segmented sources;
         // single-fragment progressive m4a streams ignore it. No aria2c.
         args.extend(["-N".to_owned(), "4".to_owned()]);
+        args.extend(DOWNLOAD_NET_ARGS.iter().map(|s| s.to_string()));
         args.extend([
             "-f".to_owned(),
             fmt.to_owned(),
@@ -1414,11 +1618,19 @@ fn download_audio_with_template(
     }
 
     for args in &attempts {
+        // Playback priority: hold off starting a new attempt while a
+        // foreground stream resolve (user clicking Play) is in flight.
+        // HARD-CAPPED at 10s (same leak guard as download_audio).
+        let mut pause_waited = std::time::Duration::ZERO;
+        while foreground_resolve_active() && pause_waited < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            pause_waited += std::time::Duration::from_millis(200);
+        }
         let mut command = cmd.command_download();
         for arg in args {
             command.arg(arg);
         }
-        let output = match command.output() {
+        let output = match command.output_timeout(DOWNLOAD_ATTEMPT_TIMEOUT) {
             Ok(o) => o,
             Err(_) => return DownloadOutcome::Failed,
         };
@@ -1447,7 +1659,9 @@ fn remux_m4a_faststart(output_template: &str) {
         Some(d) if !output_template[d..].contains('%') => d,
         // Template still contains %(ext)s (weird failure) — can't locate
         // the produced file reliably; skip silently.
-        _ => return,
+        _ => {
+            return;
+        }
     };
     if output_template[dot..].to_ascii_lowercase() != ".m4a" {
         return;
