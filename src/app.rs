@@ -301,6 +301,11 @@ pub struct PlayerApp {
     /// (prevents empty-space click from clearing the selection).
     track_row_clicked_this_frame: bool,
     // --- Playlist batch download state (non-blocking progress pill) ---
+    // --- Single-track download pill state (same visual, one active) ---
+    /// Title shown in the single-track pill; empty = no pill.
+    st_dl_label: String,
+    /// Cancel token shared with the single-track download thread.
+    st_dl_cancel: Option<crate::youtube::CancelToken>,
     /// Pending download entries (local copies + online yt-dlp jobs).
     pl_dl_jobs: Vec<crate::youtube::PlaylistDownloadItem>,
     /// Cancellation token shared with the 3 download workers.
@@ -1056,6 +1061,8 @@ impl Default for PlayerApp {
             // --- Playlist batch download (3-worker concurrent) ---
             pl_dl_jobs: Vec::new(),
             pl_dl_cancel: None,
+            st_dl_label: String::new(),
+            st_dl_cancel: None,
             pl_dl_rx: None,
             pl_dl_total: 0,
             pl_dl_done: 0,
@@ -5617,94 +5624,118 @@ impl PlayerApp {
         };
         self.yt_downloading.insert(video_id.clone());
         self.online_error = None;
+        // Show the single-track pill immediately (same visual as the
+        // playlist batch pill). A running batch pill keeps its own
+        // anchor — this one draws below it.
+        self.st_dl_label = title.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.st_dl_cancel = Some(cancel.clone());
         let cmd = cmd.clone();
         let tx = self.yt_download_tx.clone();
         std::thread::spawn(move || {
-            // Always resolve metadata (one dump-json round-trip, no extra
-            // requests): fills artist/title when the search row lacked
-            // them, and album + release year even when the artist is
-            // already known.
-            let (final_artist, final_title, album, date, extra) =
-                match crate::youtube::resolve_metadata(&cmd, &video_id) {
-                    Ok(m) => {
-                        let a = if artist == "Unknown artist" || artist.is_empty() {
-                            m.artist
-                        } else {
-                            artist
-                        };
-                        let extra = crate::youtube::ExtraTags {
-                            track: m.track_number,
-                            disc: m.disc_number,
-                            genre: m.genre,
-                            comment: None,
-                        };
-                        (a, m.title, m.album, m.date, extra)
-                    }
-                    Err(_) => (
-                        artist,
-                        title.clone(),
-                        None,
-                        None,
-                        crate::youtube::ExtraTags::default(),
-                    ),
-                };
+            // Single-pass metadata: the download pass writes this track's
+            // info json (unique per-video path in the temp dir) and the
+            // remux merges it — no separate --dump-json round-trip. When
+            // the artist is unknown a quick dump-json still runs first so
+            // the output FILENAME carries the right artist (the stem is
+            // fixed at download time).
+            let mut final_artist = artist.clone();
+            if final_artist == "Unknown artist" || final_artist.is_empty() {
+                if let Ok(m) = crate::youtube::resolve_metadata(&cmd, &video_id) {
+                    final_artist = m.artist;
+                }
+            }
+            let info_json = std::env::temp_dir().join(format!("sonora-{video_id}.info.json"));
+            let _ = std::fs::remove_file(&info_json);
+            let album: Option<String> = None;
+            let date: Option<String> = None;
             crate::youtube::log_resolve_result(&video_id, &album, &date);
             let outcome = crate::youtube::download_audio(
                 &cmd,
                 &video_id,
                 &folder,
                 &final_artist,
-                &final_title,
+                &title,
                 album.as_deref(),
                 date.as_deref(),
-                &extra,
+                &crate::youtube::ExtraTags::default(),
+                Some(&cancel),
+                Some(&info_json),
             );
-            let _ = tx.send((video_id, format!("{final_artist} - {final_title}"), folder, outcome));
+            let _ = tx.send((video_id, format!("{final_artist} - {title}"), folder, outcome));
         });
     }
 
     /// True when this video id was saved this session (and not deleted),
     /// OR a local track matching the title/sanitized filename exists in
     /// the library AND its file still exists on disk.
+    /// Saved-status for an online search result: EXACT video-ID match
+    /// first (session stamp / download registry / the file's `comment`
+    /// tag), then a strict normalized artist+title equality fallback for
+    /// legacy files without an ID. Never substring, never title-only —
+    /// "Light Switch" must not mark "Light Switch (Workout Remix 180
+    /// BPM)" or another artist's cover as saved.
     fn online_track_saved(&self, video_id: &str, title: &str) -> bool {
+        // 1. Exact ID: session stamp set when a download completes (and
+        // reaped when the file is deleted).
         if self.yt_saved.contains(video_id) {
             return true;
         }
+        let id_marker = format!("watch?v={}", video_id);
+        // 3. Legacy fallback candidates: strict artist+title equality
+        // against live library tracks (checked first so the tag probe in
+        // step 2 only runs when a real candidate exists). An unknown or
+        // blank artist on the file side never matches — a title-only hit
+        // can't distinguish covers/remixes.
         let title_norm = title.trim().to_lowercase();
         if title_norm.is_empty() {
             return false;
         }
-        let title_sanitized = sanitize_file_name(title).to_lowercase();
-        // yt-dlp names files "Artist - Bare Title" while search results
-        // carry decorated titles ("Sunflower (Spider-Man...)"), so also
-        // compare against the title with parenthesized decorations
-        // stripped — otherwise a downloaded file can never read as Saved.
         let title_clean = strip_title_decorations(&title_norm);
-        self.library.tracks.iter().any(|t| {
-            let exists = t.path.as_ref().map(|p| p.is_file()).unwrap_or(false);
-            if !exists {
-                return false;
+        let mut candidates: Vec<&crate::library::Track> = Vec::new();
+        for t in &self.library.tracks {
+            if !t.path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+                continue;
             }
             let t_title = t.title.trim().to_lowercase();
-            if (t_title == title_norm || t_title == title_clean)
-                && t.artist.trim().to_lowercase() != "unknown artist"
+            let title_match = t_title == title_norm || t_title == title_clean;
+            let artist = t.artist.trim().to_lowercase();
+            if title_match
+                && !artist.is_empty()
+                && artist != "unknown artist"
+                && self.online_artist_matches(video_id, &artist)
             {
-                return true;
+                candidates.push(t);
             }
-            if let Some(stem) = t
-                .path
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        // 2. Exact ID via the file's `comment` tag — a candidate that
+        // passes the strict artist+title check AND carries this video id
+        // is conclusively the same download (also covers same-name
+        // collisions: only the file actually downloaded from this id
+        // counts).
+        candidates.into_iter().any(|t| {
+            t.path
                 .as_ref()
-                .and_then(|p| p.file_stem())
-                .and_then(|s| s.to_str())
-                .map(|s| s.trim().to_lowercase())
-            {
-                let stem_clean = strip_title_decorations(&stem);
-                return (!title_sanitized.is_empty() && stem.ends_with(&title_sanitized))
-                    || (!title_clean.is_empty()
-                        && (stem.ends_with(&title_clean) || stem_clean.ends_with(&title_clean)));
-            }
-            false
+                .and_then(|p| track_comment_tag(p))
+                .map(|c| c.contains(&id_marker))
+                .unwrap_or(false)
+                || self.yt_saved.contains(video_id)
         })
+    }
+
+    /// Does the registry's artist for `video_id` match `artist_norm`?
+    /// Registry miss = no match (a title-only hit is never trusted).
+    fn online_artist_matches(&self, video_id: &str, artist_norm: &str) -> bool {
+        self.online_tracks
+            .get(&format!("yt:{video_id}"))
+            .map(|o| {
+                let o_artist = clean_profile_artist(&o.channel).trim().to_lowercase();
+                !o_artist.is_empty() && o_artist == artist_norm
+            })
+            .unwrap_or(false)
     }
 
     /// True when an online track is already a member of at least one
@@ -5966,6 +5997,16 @@ impl PlayerApp {
                 crate::youtube::DownloadOutcome::Failed => {
                     self.online_error = Some("Save failed (see log)".to_owned());
                 }
+                crate::youtube::DownloadOutcome::Cancelled => {
+                    // Pill dismissal happens below; no error banner, no
+                    // toast — the user chose to cancel.
+                }
+            }
+            // Single-track pill: dismiss when THIS track's download
+            // finished (saved, failed, or cancelled).
+            if self.yt_downloading.is_empty() {
+                self.st_dl_label.clear();
+                self.st_dl_cancel = None;
             }
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
@@ -7610,50 +7651,37 @@ impl PlayerApp {
         };
         self.yt_downloading.insert(video_id.clone());
         self.online_error = None;
+        // Single-track pill (same visual as the playlist batch pill).
+        self.st_dl_label = title.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.st_dl_cancel = Some(cancel.clone());
         let cmd = cmd.clone();
         let tx = self.yt_download_tx.clone();
         std::thread::spawn(move || {
-            // Always resolve metadata (one dump-json round-trip): fills
-            // artist/title when missing, album + release year even when
-            // the artist is already known.
-            let (final_artist, final_title, album, date, extra) =
-                match crate::youtube::resolve_metadata(&cmd, &video_id) {
-                    Ok(m) => {
-                        let a = if artist == "Unknown artist" || artist.is_empty() {
-                            m.artist
-                        } else {
-                            artist
-                        };
-                        let extra = crate::youtube::ExtraTags {
-                            track: m.track_number,
-                            disc: m.disc_number,
-                            genre: m.genre,
-                            comment: None,
-                        };
-                        (a, m.title, m.album, m.date, extra)
-                    }
-                    Err(_) => (
-                        artist,
-                        title.clone(),
-                        None,
-                        None,
-                        crate::youtube::ExtraTags::default(),
-                    ),
-                };
+            // Single-pass metadata (info json written by the download
+            // pass, merged in the remux). The Save-Offline dialog gives
+            // us the exact target path, so the user-chosen stem already
+            // fixes the filename — no pre-resolve needed at all here.
+            let info_json = std::env::temp_dir().join(format!("sonora-{video_id}.info.json"));
+            let _ = std::fs::remove_file(&info_json);
+            let album: Option<String> = None;
+            let date: Option<String> = None;
             crate::youtube::log_resolve_result(&video_id, &album, &date);
             let outcome = crate::youtube::download_audio_to_path(
                 &cmd,
                 &video_id,
                 &path,
-                &final_artist,
-                &final_title,
+                &artist,
+                &title,
                 album.as_deref(),
                 date.as_deref(),
-                &extra,
+                &crate::youtube::ExtraTags::default(),
+                Some(&cancel),
+                Some(&info_json),
             );
             let _ = tx.send((
                 video_id,
-                format!("{final_artist} - {final_title}"),
+                format!("{artist} - {title}"),
                 path,
                 outcome,
             ));
@@ -10935,6 +10963,7 @@ impl eframe::App for PlayerApp {
         self.draw_sidebar(ctx);
         self.draw_main(ctx);
         self.draw_playlist_download_pill(ctx);
+        self.draw_single_download_pill(ctx);
         self.draw_toast(ctx);
         self.draw_playlist_delete_modal(ctx);
         self.draw_track_delete_modal(ctx);
@@ -12222,6 +12251,78 @@ ui.add_space(8.0);
             self.pl_dl_pending_labels.clear();
             self.toast = Some((
                 "Playlist download cancelled".to_owned(),
+                std::time::Instant::now(),
+            ));
+        }
+    }
+
+    /// Single-track download progress pill — same liquid-glass visual as
+    /// the playlist batch pill ("Downloading: <Title>..." + Cancel), but
+    /// tracks ONE yt-dlp download. Stacks above the batch pill when both
+    /// are active so neither overwrites the other.
+    fn draw_single_download_pill(&mut self, ctx: &egui::Context) {
+        if self.st_dl_label.is_empty() {
+            return;
+        }
+        let label = self.st_dl_label.clone();
+        let mut cancel = false;
+        // Batch pill occupies the default anchor; move up one slot.
+        let y_offset = if self.pl_dl_rx.is_some() {
+            -(Self::BAR_HEIGHT + 12.0 + 54.0)
+        } else {
+            -(Self::BAR_HEIGHT + 12.0)
+        };
+        egui::Area::new(Id::new("single_download_pill"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(240.0, y_offset))
+            .show(ctx, |ui| {
+                let content_w = 320.0;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(content_w, 42.0), Sense::hover());
+                paint_liquid_glass_card(ui.painter(), rect, 21, Some(Color32::from_rgb(30, 215, 96)), true);
+                ui.painter().text(
+                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    truncate(&format!("Downloading: {label}..."), 38.0),
+                    FontId::proportional(12.5),
+                    TEXT,
+                );
+                let cancel_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 74.0, rect.center().y - 12.0),
+                    egui::vec2(60.0, 24.0),
+                );
+                let resp = ui
+                    .interact(cancel_rect, Id::new("st-dl-cancel"), Sense::click());
+                ui.painter().add(Shape::rect_filled(
+                    cancel_rect,
+                    egui::CornerRadius::same(12),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 30 } else { 16 }),
+                ));
+                ui.painter().text(
+                    cancel_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Cancel",
+                    FontId::proportional(11.5),
+                    TEXT_MUTED,
+                );
+                if resp.clicked() {
+                    cancel = true;
+                }
+            });
+        if cancel {
+            // Kill the in-flight yt-dlp child immediately, then flag the
+            // download thread so it returns Cancelled between attempts /
+            // skips the remux (no half-tagged file is promoted).
+            crate::youtube::kill_all_live_pids();
+            if let Some(token) = &self.st_dl_cancel {
+                token.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Kill makes the current attempt fail fast; the thread then
+            // observes the flag and reports Cancelled. Dismiss NOW so the
+            // pill never lingers if the thread is mid-remux.
+            self.st_dl_label.clear();
+            self.st_dl_cancel = None;
+            self.toast = Some((
+                "Download cancelled".to_owned(),
                 std::time::Instant::now(),
             ));
         }
@@ -14947,6 +15048,17 @@ fn sanitize_file_name(text: &str) -> String {
 /// "[Lyrics]") and anything after a " - " separator from a (usually
 /// lowercased) title, for tolerant Saved-state title matching between
 /// YouTube's decorated titles and yt-dlp's bare "Artist - Title" filenames.
+/// Read a track file's `comment` tag via lofty (None when the file has no
+/// readable comment). Used for exact YouTube video-ID saved matching —
+/// Sonora stamps `https://www.youtube.com/watch?v=<id>` as the comment.
+fn track_comment_tag(path: &std::path::Path) -> Option<String> {
+    use lofty::file::TaggedFileExt;
+    let tagged = lofty::probe::read_from_path(path).ok()?;
+    let tag = tagged.tags().first()?;
+    tag.get_string(lofty::tag::ItemKey::Comment)
+        .map(str::to_owned)
+}
+
 fn strip_title_decorations(title: &str) -> String {
     let no_parens: String = {
         let mut out = String::with_capacity(title.len());

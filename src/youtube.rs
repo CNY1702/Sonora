@@ -1115,17 +1115,20 @@ pub enum DownloadOutcome {
     Saved,
     /// Failed (the reason is logged to stderr at the failure site).
     Failed,
+    /// Cancelled by the user from the single-track progress pill; no
+    /// file was left behind.
+    Cancelled,
 }
 
 /// Resolve a video's real artist/title via `--dump-json --no-download`
 /// (one quick metadata query) — used before saving when the search result
 /// lacked artist info so the file lands as "<Artist> - <Title>.<ext>".
-/// Metadata resolved from one `yt-dlp --dump-json` call. `track_number`,
-/// `disc_number` and `genre` are usually None — YouTube only exposes them
-/// on some music videos — and are stamped into tags only when present.
+/// Metadata resolved from one `yt-dlp --dump-json` call (or a
+/// `--write-info-json` file). `track_number`, `disc_number` and `genre`
+/// are usually None — YouTube only exposes them on some music videos —
+/// and are stamped into tags only when present.
 pub struct ResolvedMeta {
     pub artist: String,
-    pub title: String,
     pub album: Option<String>,
     pub date: Option<String>,
     pub track_number: Option<String>,
@@ -1141,6 +1144,62 @@ fn json_num_or_str(value: &serde_json::Value, key: &str) -> Option<String> {
         Some(serde_json::Value::Number(n)) => n.as_i64().map(|v| v.to_string()),
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
+    }
+}
+
+/// Parse one yt-dlp metadata JSON payload (dump-json output or a
+/// `--write-info-json` file — same field shapes) into `ResolvedMeta`.
+/// `release_year` is a JSON INTEGER (e.g. 2010), so read it number-first
+/// — `.as_str()` silently misses it. No upload_date fallback:
+/// non-album uploads shouldn't carry a misleading year. `track` is a
+/// TITLE string, not a number, so `track_number` only accepts fully
+/// numeric values.
+pub fn parse_resolved_meta(value: &serde_json::Value) -> ResolvedMeta {
+    let artist = extract_artist(value).unwrap_or_else(|| "Unknown Artist".to_owned());
+    let album = value
+        .get("album")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .filter(|a| !a.trim().is_empty());
+    let date = json_num_or_str(value, "release_year").or_else(|| {
+        value
+            .get("release_date")
+            .and_then(|v| v.as_str())
+            .filter(|d| d.len() >= 4 && d[..4].chars().all(|c| c.is_ascii_digit()))
+            .map(|d| d[..4].to_owned())
+    });
+    let track_number = json_num_or_str(value, "track_number")
+        .filter(|t| t.chars().all(|c| c.is_ascii_digit()));
+    let disc_number = json_num_or_str(value, "disc_number");
+    let genre = value
+        .get("genre")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("genres")
+                .and_then(|v| v.as_array())
+                .and_then(|list| {
+                    list.iter().filter_map(|g| g.as_str()).find(|g| {
+                        let t = g.trim();
+                        !t.is_empty()
+                            && !matches!(
+                                t.to_ascii_lowercase().as_str(),
+                                "music" | "unknown" | "unknown genre"
+                            )
+                    })
+                })
+                .map(|g| g.trim().to_owned())
+        });
+    ResolvedMeta {
+        artist,
+        album,
+        date,
+        track_number,
+        disc_number,
+        genre,
     }
 }
 
@@ -1165,87 +1224,7 @@ pub fn resolve_metadata(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("metadata parse failed: {e}"))?;
-    let artist = extract_artist(&value).unwrap_or_else(|| "Unknown Artist".to_owned());
-    let title = value
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Unknown Title")
-        .to_owned();
-    // Same dump-json payload (no extra network round-trip): album and
-    // release year when the source exposes them ("Artist - Topic" auto
-    // generated art tracks carry them; plain videos don't). No
-    // upload_date fallback: non-album uploads shouldn't carry a
-    // misleading year.
-    let album = value
-        .get("album")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .filter(|a| !a.trim().is_empty());
-    let date = json_num_or_str(&value, "release_year").or_else(|| {
-        value
-            .get("release_date")
-            .and_then(|v| v.as_str())
-            .filter(|d| d.len() >= 4 && d[..4].chars().all(|c| c.is_ascii_digit()))
-            .map(|d| d[..4].to_owned())
-    });
-    // Track/disc numbers: integer-first parsing (same shape as
-    // release_year); usually absent on YouTube sources.
-    let track_number = json_num_or_str(&value, "track_number")
-        .or_else(|| json_num_or_str(&value, "track"));
-    // yt-dlp's `track` is a TITLE string, not a number — only accept it
-    // when it's fully numeric ("7"), never for "Never Say Never".
-    let track_number = track_number.filter(|t| t.chars().all(|c| c.is_ascii_digit()));
-    let disc_number = json_num_or_str(&value, "disc_number");
-    // Genre: a plain string, or the first usable entry of `genres`.
-    let genre = value
-        .get("genre")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            value
-                .get("genres")
-                .and_then(|v| v.as_array())
-                .and_then(|list| {
-                    list.iter().filter_map(|g| g.as_str()).find(|g| {
-                        let t = g.trim();
-                        !t.is_empty()
-                            && !matches!(
-                                t.to_ascii_lowercase().as_str(),
-                                "music" | "unknown" | "unknown genre"
-                            )
-                    })
-                })
-                .map(|g| g.trim().to_owned())
-        });
-    Ok(ResolvedMeta {
-        artist,
-        title,
-        album,
-        date,
-        track_number,
-        disc_number,
-        genre,
-    })
-}
-
-/// Log what resolve_metadata produced (or why it failed) so blank album/
-/// year tags are always explainable from %APPDATA%\Sonora\crash.log.
-fn log_resolve_diag(video_id: &str, result: &Result<ResolvedMeta, String>) {
-    let line = match result {
-        Ok(m) => format!(
-            "resolve_metadata ok: id={video_id} artist=\"{}\" album={:?} date={:?} track={:?} disc={:?} genre={:?}",
-            m.artist,
-            m.album.as_deref().unwrap_or(""),
-            m.date.as_deref().unwrap_or(""),
-            m.track_number.as_deref().unwrap_or(""),
-            m.disc_number.as_deref().unwrap_or(""),
-            m.genre.as_deref().unwrap_or("")
-        ),
-        Err(e) => format!("resolve_metadata FAILED: id={video_id}: {e}"),
-    };
-    log_remux_diag(&line);
+    Ok(parse_resolved_meta(&value))
 }
 
 /// Public variant for callers that resolve metadata themselves: records
@@ -1394,39 +1373,28 @@ pub fn download_playlist_batch(
                     // Real tags when the caller knows them; otherwise
                     // split "Artist - Title" out of base_name so the
                     // artist is never dropped. Album/year/genre aren't
-                    // known in playlist context — one resolve_metadata
-                    // dump-json call fills them whenever YouTube exposes
-                    // them (also track/disc when the source has them).
+                    // known in playlist context — the single download
+                    // pass writes this track's info json (unique stem)
+                    // and the remux merges whatever YouTube exposes.
                     let (tag_artist, tag_title) = match (&artist, &title) {
                         (Some(a), Some(t)) => (a.as_str(), t.as_str()),
                         _ => split_base_name_tags(&base_name),
                     };
-                    let resolved = if album.is_none()
-                        || date.is_none()
-                        || genre.is_none()
-                    {
-                        let r = resolve_metadata(&cmd, video_id);
-                        log_resolve_diag(video_id, &r);
-                        r.ok()
-                    } else {
-                        None
-                    };
-                    let tag_album = album.as_deref().or_else(|| {
-                        resolved.as_ref().and_then(|r| r.album.as_deref())
-                    });
-                    let tag_date = date.as_deref().or_else(|| {
-                        resolved.as_ref().and_then(|r| r.date.as_deref())
+                    let need_info = album.is_none() || date.is_none() || genre.is_none();
+                    let info_json = need_info.then(|| {
+                        // Unique per-track path next to the output:
+                        // yt-dlp replaces %(ext)s with "info.json" for
+                        // --write-info-json, and the job stem is already
+                        // collision-free within the folder — concurrent
+                        // workers never share one.
+                        std::path::PathBuf::from(
+                            template.display().to_string().replace("%(ext)s", "info.json"),
+                        )
                     });
                     let extra = ExtraTags {
-                        track: track.clone().or_else(|| {
-                            resolved.as_ref().and_then(|r| r.track_number.clone())
-                        }),
-                        disc: disc.clone().or_else(|| {
-                            resolved.as_ref().and_then(|r| r.disc_number.clone())
-                        }),
-                        genre: genre.clone().or_else(|| {
-                            resolved.as_ref().and_then(|r| r.genre.clone())
-                        }),
+                        track: track.clone(),
+                        disc: disc.clone(),
+                        genre: genre.clone(),
                         comment: comment.clone(),
                     };
                     match download_audio_with_template(
@@ -1435,12 +1403,20 @@ pub fn download_playlist_batch(
                         &template.display().to_string(),
                         tag_title,
                         tag_artist,
-                        tag_album,
-                        tag_date,
+                        album.as_deref(),
+                        date.as_deref(),
                         &extra,
+                        None,
+                        info_json.as_ref(),
                     ) {
                         DownloadOutcome::Saved => PlaylistDownloadOutcome::Done,
                         DownloadOutcome::Failed => PlaylistDownloadOutcome::Failed(String::from("yt-dlp download failed")),
+                        // Batch cancel never routes through this token
+                        // (None is passed), but the match must stay
+                        // exhaustive; treat it like a failure.
+                        DownloadOutcome::Cancelled => {
+                            PlaylistDownloadOutcome::Failed(String::from("cancelled"))
+                        }
                     }
                 }
             };
@@ -1595,6 +1571,8 @@ pub fn download_audio(
     album: Option<&str>,
     date: Option<&str>,
     extra: &ExtraTags,
+    cancel: Option<&CancelToken>,
+    info_json: Option<&std::path::PathBuf>,
 ) -> DownloadOutcome {
     warn_if_no_ffmpeg();
     // "<Title>" output name — artist is embedded as a tag, not prefixed
@@ -1665,6 +1643,11 @@ pub fn download_audio(
     }
 
     for args in &attempts {
+        if let Some(token) = cancel {
+            if token.load(std::sync::atomic::Ordering::Relaxed) {
+                return DownloadOutcome::Cancelled;
+            }
+        }
         // Playback priority: while a foreground stream resolve (user
         // clicking Play) is in flight, hold off STARTING a new download
         // attempt so the resolve gets the network headroom. HARD-CAPPED at
@@ -1697,11 +1680,22 @@ pub fn download_audio(
             album,
             date,
             &extra.with_comment(video_id),
+            cancel,
+            info_json,
         );
         return DownloadOutcome::Saved;
     }
+    if let Some(p) = info_json {
+        let _ = std::fs::remove_file(p);
+    }
     DownloadOutcome::Failed
 }
+
+/// Cancellation token shared between the single-track progress pill and
+/// the download thread. When set, the in-flight yt-dlp child is killed
+/// (Cancel button calls kill_all_live_pids) and the download chain stops
+/// between attempts, returning `Cancelled` instead of `Failed`.
+pub type CancelToken = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 /// Download one online track's audio to an EXACT user-chosen path (the
 /// "Save Offline (.m4a)" save dialog). Same yt-dlp attempt chain as
@@ -1716,6 +1710,8 @@ pub fn download_audio_to_path(
     album: Option<&str>,
     date: Option<&str>,
     extra: &ExtraTags,
+    cancel: Option<&CancelToken>,
+    info_json: Option<&std::path::PathBuf>,
 ) -> DownloadOutcome {
     warn_if_no_ffmpeg();
     let stem = path
@@ -1731,6 +1727,8 @@ pub fn download_audio_to_path(
         album,
         date,
         extra,
+        cancel,
+        info_json,
     )
 }
 
@@ -1745,6 +1743,13 @@ fn download_audio_with_template(
     album: Option<&str>,
     date: Option<&str>,
     extra: &ExtraTags,
+    cancel: Option<&CancelToken>,
+    // When Some, `--write-info-json` is added to the SAME yt-dlp pass
+    // (no separate `resolve_metadata` round-trip). The path is the unique
+    // per-track `<stem>.info.json`; it is parsed and deleted by the remux
+    // step. Concurrent downloads each get their own path, so canceling
+    // one never wipes another's file.
+    info_json: Option<&std::path::PathBuf>,
 ) -> DownloadOutcome {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let mut attempts: Vec<Vec<String>> = Vec::new();
@@ -1774,6 +1779,22 @@ fn download_audio_with_template(
             "-o".to_owned(),
             output_template.to_owned(),
         ]);
+        // Single-pass metadata: write this track's info JSON in the same
+        // download pass (no separate --dump-json round-trip). NOTE:
+        // --write-info-json is a BOOLEAN flag — the per-track destination
+        // comes from a second "-o infojson:<path>.%(ext)s" template, and
+        // the parsed file is that template with %(ext)s -> info.json.
+        // Concurrent downloads each get their own path, so canceling one
+        // never wipes another's file.
+        if let Some(p) = info_json {
+            args.push("--write-info-json".to_owned());
+            let info_template = p
+                .to_string_lossy()
+                .trim_end_matches(".info.json")
+                .to_owned();
+            args.push("-o".to_owned());
+            args.push(format!("infojson:{info_template}.%(ext)s"));
+        }
         // yt-dlp only remuxes when it can FIND ffmpeg; without this the
         // FixupM4a step is skipped silently and the file stays fragmented.
         // Pass the located binary explicitly (bundled next to Sonora.exe
@@ -1806,6 +1827,11 @@ fn download_audio_with_template(
     }
 
     for args in &attempts {
+        if let Some(token) = cancel {
+            if token.load(std::sync::atomic::Ordering::Relaxed) {
+                return DownloadOutcome::Cancelled;
+            }
+        }
         // Playback priority: hold off starting a new attempt while a
         // foreground stream resolve (user clicking Play) is in flight.
         // HARD-CAPPED at 10s (same leak guard as download_audio).
@@ -1826,10 +1852,32 @@ fn download_audio_with_template(
             let stderr = String::from_utf8_lossy(&output.stderr);
             let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
             eprintln!("yt-dlp download attempt failed: {first_line}");
+            // Attempt failed: drop THIS track's info json so a cancel or
+            // failure never leaves a stale file behind (only this exact
+            // path — concurrent workers each own their own).
+            if let Some(p) = info_json {
+                let _ = std::fs::remove_file(p);
+            }
             continue; // gated or failed: try the next attempt
         }
-        remux_m4a_faststart(output_template, title, artist, album, date, &extra.with_comment(video_id));
+        // The remux step merges the info json's tags with the caller's
+        // (caller values win) and always deletes the file.
+        remux_m4a_faststart(
+            output_template,
+            title,
+            artist,
+            album,
+            date,
+            &extra.with_comment(video_id),
+            cancel,
+            info_json,
+        );
         return DownloadOutcome::Saved;
+    }
+    // All attempts exhausted: make sure no info json survives a failed
+    // download either.
+    if let Some(p) = info_json {
+        let _ = std::fs::remove_file(p);
     }
     DownloadOutcome::Failed
 }
@@ -1870,14 +1918,13 @@ pub struct ExtraTags {
 }
 
 impl ExtraTags {
-    fn is_usable(v: &Option<String>) -> bool {
-        v.as_deref().map(str::trim).unwrap_or("").len() > 0
-    }
     /// Fill the comment with the source watch URL when the caller didn't
     /// already supply one.
     fn with_comment(&self, video_id: &str) -> ExtraTags {
+        let usable =
+            |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or("").len() > 0;
         let mut out = self.clone();
-        if !Self::is_usable(&out.comment) {
+        if !usable(&out.comment) {
             out.comment = Some(format!("https://www.youtube.com/watch?v={video_id}"));
         }
         out
@@ -1899,7 +1946,55 @@ fn remux_m4a_faststart(
     album: Option<&str>,
     date: Option<&str>,
     extra: &ExtraTags,
+    cancel: Option<&CancelToken>,
+    info_json: Option<&std::path::PathBuf>,
 ) {
+    // Merge caller-supplied tags with the single-pass info json (caller
+    // values win). The file is ALWAYS deleted here — success, parse
+    // failure, or cancel — and only this exact path, so concurrent
+    // workers' metadata files are never touched.
+    let mut album = album.map(str::to_owned);
+    let mut date = date.map(str::to_owned);
+    let mut extra = extra.clone();
+    if let Some(p) = info_json {
+        match std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        {
+            Some(v) => {
+                let m = parse_resolved_meta(&v);
+                log_remux_diag(&format!(
+                    "info.json merged: album={:?} date={:?} track={:?} disc={:?} genre={:?}",
+                    m.album.as_deref().unwrap_or(""),
+                    m.date.as_deref().unwrap_or(""),
+                    m.track_number.as_deref().unwrap_or(""),
+                    m.disc_number.as_deref().unwrap_or(""),
+                    m.genre.as_deref().unwrap_or("")
+                ));
+                if album.is_none() {
+                    album = m.album;
+                }
+                if date.is_none() {
+                    date = m.date;
+                }
+                if extra.track.is_none() {
+                    extra.track = m.track_number;
+                }
+                if extra.disc.is_none() {
+                    extra.disc = m.disc_number;
+                }
+                if extra.genre.is_none() {
+                    extra.genre = m.genre;
+                }
+            }
+            None => {
+                log_remux_diag("info.json missing/unparseable; caller tags only");
+            }
+        }
+        let _ = std::fs::remove_file(p);
+    }
+    let album = album.as_deref();
+    let date = date.as_deref();
     // yt-dlp substituted %(ext)s with the final extension, so the produced
     // file is the template with "%(ext)s" replaced — the callers hand us
     // the raw template, not the resolved path. Only .m4a outputs need the
@@ -1935,6 +2030,18 @@ fn remux_m4a_faststart(
         log_remux_diag("skip: ffmpeg not found");
         return;
     };
+    // Cancelled while downloading: leave the yt-dlp-produced file alone
+    // (the caller treats this download as cancelled, not saved) and drop
+    // this track's info json.
+    if let Some(token) = cancel {
+        if token.load(std::sync::atomic::Ordering::Relaxed) {
+            log_remux_diag("skip: cancelled before remux");
+            if let Some(p) = info_json {
+                let _ = std::fs::remove_file(p);
+            }
+            return;
+        }
+    }
     let tmp = format!("{stem}.sonora-faststart.m4a");
     let mut command = Command::new(&ffmpeg);
     command.args(["-y", "-i", path.as_str(), "-c", "copy", "-movflags", "+faststart"]);
@@ -1973,6 +2080,15 @@ fn remux_m4a_faststart(
     }
     match command.output() {
         Ok(o) if o.status.success() && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) => {
+            // Cancelled during the tag pass: drop the remuxed temp file
+            // instead of promoting a half-tagged result.
+            if let Some(token) = cancel {
+                if token.load(std::sync::atomic::Ordering::Relaxed) {
+                    log_remux_diag("cancelled during remux; temp discarded");
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+            }
             // Replace the original atomically-enough: rename over it.
             if std::fs::rename(&tmp, &path).is_err() {
                 log_remux_diag(&format!("rename failed (file locked?): {path}"));
