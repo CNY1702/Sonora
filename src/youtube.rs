@@ -1659,131 +1659,19 @@ pub fn download_audio(
     // "<Title>" output name — artist is embedded as a tag, not prefixed
     // into the filename (all download paths save consistently).
     let base = sanitize_filename_part(title);
-    let url = format!("https://www.youtube.com/watch?v={video_id}");
     let output_template = folder.join(format!("{base}.%(ext)s"));
-
-    // Attempt list (zero browser locking): mirrors stream URL resolution —
-    // default client with broad formats first, then android_vr,web with
-    // bestaudio/best, then cookies.txt if present.
-    let mut attempts: Vec<Vec<String>> = Vec::new();
-    let build_attempt = |fmt: &str,
-                         extractor: Option<&str>,
-                         cookies: Option<&std::path::PathBuf>|
-     -> Vec<String> {
-        let mut args = common_ytdlp_args();
-        // Parallel fragment fetch (-N 4): speeds up DASH/segmented sources;
-        // single-fragment progressive m4a streams ignore it. No aria2c.
-        args.extend(["-N".to_owned(), "4".to_owned()]);
-        args.extend(DOWNLOAD_NET_ARGS.iter().map(|s| s.to_string()));
-        args.extend([
-            "-f".to_owned(),
-            fmt.to_owned(),
-            "--no-playlist".to_owned(),
-            "--windows-filenames".to_owned(),
-            // FixupM4a (NOT the generic "ffmpeg:" bucket): with --fixup
-            // force it runs on every m4a download and remuxes the
-            // fragmented DASH container into a standard MP4 with `moov`
-            // at the front — without it Windows Media Player stalls at
-            // 0:00 (VLC tolerates the broken layout, WMP does not).
-            "--fixup".to_owned(),
-            "force".to_owned(),
-            "--postprocessor-args".to_owned(),
-            "FixupM4a:-movflags +faststart".to_owned(),
-            "-o".to_owned(),
-            output_template.display().to_string(),
-        ]);
-        // Single-pass metadata (same as download_audio_with_template):
-        // --write-info-json is a BOOLEAN flag; the per-track destination
-        // comes from the second "-o infojson:<path>.%(ext)s" template.
-        // Without this the single-track chain never writes an info json
-        // and the remux can only apply caller tags.
-        if let Some(p) = info_json {
-            args.push("--write-info-json".to_owned());
-            let info_template = p
-                .to_string_lossy()
-                .trim_end_matches(".info.json")
-                .to_owned();
-            args.push("-o".to_owned());
-            args.push(format!("infojson:{info_template}.%(ext)s"));
-        }
-        // yt-dlp only remuxes when it can FIND ffmpeg; without this the
-        // FixupM4a step is skipped silently and the file stays fragmented.
-        // Pass the located binary explicitly (bundled next to Sonora.exe
-        // is NOT on the system PATH). Omitted entirely when ffmpeg is
-        // missing (an empty value makes yt-dlp fail).
-        if let Some(p) = locate_ffmpeg() {
-            args.push("--ffmpeg-location".to_owned());
-            args.push(p.display().to_string());
-        }
-        if let Some(extractor) = extractor {
-            args.push("--extractor-args".to_owned());
-            args.push(extractor.to_owned());
-        }
-        if let Some(path) = cookies {
-            args.push("--cookies".to_owned());
-            args.push(path.display().to_string());
-        }
-        args.push(url.clone());
-        args
-    };
-    attempts.push(build_attempt(FORMAT_AAC_M4A, None, None));
-    attempts.push(build_attempt(FORMAT_BESTAUDIO, Some(CLIENT_ARGS_PRIMARY), None));
-    attempts.push(build_attempt(FORMAT_AAC_M4A, Some(CLIENT_ARGS_ANDROID), None));
-    if let Some(cookies_path) = find_cookies_file() {
-        attempts.push(build_attempt(
-            FORMAT_AAC_M4A,
-            Some(CLIENT_ARGS_ANDROID),
-            Some(&cookies_path),
-        ));
-    }
-
-    for args in &attempts {
-        if let Some(token) = cancel {
-            if token.load(std::sync::atomic::Ordering::Relaxed) {
-                return DownloadOutcome::Cancelled;
-            }
-        }
-        // Playback priority: while a foreground stream resolve (user
-        // clicking Play) is in flight, hold off STARTING a new download
-        // attempt so the resolve gets the network headroom. HARD-CAPPED at
-        // 10s: a leaked/stuck flag must never freeze the whole batch (this
-        // unbounded loop is exactly what stopped tracks 3-10 from spawning
-        // after the first two finished).
-        let mut pause_waited = std::time::Duration::ZERO;
-        while foreground_resolve_active() && pause_waited < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            pause_waited += std::time::Duration::from_millis(200);
-        }
-        let mut command = cmd.command_download();
-        for arg in args {
-            command.arg(arg);
-        }
-        let output = match command.output_timeout(DOWNLOAD_ATTEMPT_TIMEOUT) {
-            Ok(o) => o,
-            Err(_) => return DownloadOutcome::Failed,
-        };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let first_line = stderr.lines().next().unwrap_or("unknown yt-dlp error");
-            eprintln!("yt-dlp download attempt failed: {first_line}");
-            continue; // gated or failed: try the next attempt
-        }
-        remux_m4a_faststart(
-            &output_template.display().to_string(),
-            title,
-            artist,
-            album,
-            date,
-            &extra.with_comment(video_id),
-            cancel,
-            info_json,
-        );
-        return DownloadOutcome::Saved;
-    }
-    if let Some(p) = info_json {
-        let _ = std::fs::remove_file(p);
-    }
-    DownloadOutcome::Failed
+    download_audio_with_template(
+        cmd,
+        video_id,
+        &output_template.display().to_string(),
+        title,
+        artist,
+        album,
+        date,
+        extra,
+        cancel,
+        info_json,
+    )
 }
 
 /// Cancellation token shared between the single-track progress pill and
@@ -1829,6 +1717,9 @@ pub fn download_audio_to_path(
 
 /// Run yt-dlp with an explicit output template through the standard
 /// attempt chain (broad formats, android_vr/web, then cookies.txt).
+/// Shared by every audio download path: `download_audio` (library
+/// folder) and `download_audio_to_path` (Save Offline dialog) both
+/// delegate here.
 fn download_audio_with_template(
     cmd: &CommandTemplate,
     video_id: &str,

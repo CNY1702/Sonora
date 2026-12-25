@@ -6789,8 +6789,8 @@ impl PlayerApp {
     /// queued as `QueueItem::Online` and played through the yt-dlp stream
     /// resolver, exactly like search results; the first item's stream URL
     /// is prefetched. Local tracks keep the `Vec<u32>` local-queue path.
-    /// (Untagged: used by tests and non-playlist entry points.)
-    #[allow(dead_code)]
+    /// (Untagged; test-only convenience over `play_playlist_named`.)
+    #[cfg(test)]
     fn play_playlist_from(&mut self, tracks: &[(String, Track)], start: usize) {
         self.play_playlist_named(tracks, start, None);
     }

@@ -195,7 +195,6 @@ impl StreamBuffer {
     /// Bytes currently buffered (received so far), for stats display.
     /// `try_lock` so the UI never blocks on the pump thread; falls back to
     /// 0 while the pump holds the lock (next frame catches up).
-    #[allow(dead_code)]
     pub fn buffered_len(&self) -> usize {
         self.state.try_lock().map(|s| s.data.len()).unwrap_or(0)
     }
@@ -373,11 +372,6 @@ impl StreamAbortHandle {
     pub fn is_finished(&self) -> bool {
         self.buffer.is_finished()
     }
-
-    /// Bytes currently buffered, for stats display.
-    pub fn buffered_len(&self) -> usize {
-        self.buffer.buffered_len()
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -527,12 +521,6 @@ impl AudioPlayer {
             has_started_playback: false,
             is_live_stream: false,
         }
-    }
-
-    /// Whether real rodio output is active (vs. the simulation fallback).
-    #[allow(dead_code)]
-    pub fn is_live(&self) -> bool {
-        matches!(self.backend, Backend::Live { .. })
     }
 
     /// Names of every available audio output device on the system
@@ -1135,16 +1123,6 @@ impl AudioPlayer {
             .is_none_or(|a| a.is_finished())
     }
 
-    /// Bytes currently buffered in the active online stream (0 when not
-    /// streaming), for the stats overlay. Superseded by `ui_telemetry`.
-    #[allow(dead_code)]
-    pub fn stream_buffered_len(&self) -> usize {
-        self.stream_abort
-            .as_ref()
-            .map(|a| a.buffered_len())
-            .unwrap_or(0)
-    }
-
     /// Prepare the player for a newly selected online track while its
     /// stream is still buffering: stop the previous audio immediately,
     /// reset elapsed time / progress to 0:00 (so the old song's timestamp
@@ -1184,21 +1162,9 @@ impl AudioPlayer {
         self.has_started_playback = false;
     }
 
-    /// True while a restored-session stream is parked: duration/position
-    /// are preset but no decoder is loaded yet, so the first Play must
-    /// re-dispatch the stream (instead of the transport-guarded play()
-    /// silently doing nothing on a Stopped sink).
-    #[allow(dead_code)]
-    pub fn is_parked_stream(&self) -> bool {
-        self.source == PlaybackSource::OnlineBytes
-            && self.transport == Transport::Stopped
-            && !self.duration.is_zero()
-    }
-
     /// The parked restored stream's saved playback position (position()
     /// reports ZERO while the transport is Stopped, so callers re-dispatch
     /// the stream must use this instead).
-    #[allow(dead_code)]
     pub fn parked_position(&self) -> Duration {
         self.sim_position
     }
@@ -1278,7 +1244,6 @@ impl AudioPlayer {
     /// Reset transport to the start of the loaded track. Drops the online
     /// stream's buffer/abort handles so the multi-MB audio buffer is freed
     /// immediately instead of lingering until the next track loads.
-    #[allow(dead_code)]
     pub fn stop(&mut self) {
         if let Some(player) = self.live_player() {
             player.stop();
@@ -1762,14 +1727,6 @@ impl AudioPlayer {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn position_fraction(&self) -> f32 {
-        if self.duration.is_zero() {
-            0.0
-        } else {
-            self.position().as_secs_f32() / self.duration.as_secs_f32()
-        }
-    }
 }
 
 pub fn format_duration(d: Duration) -> String {
