@@ -628,6 +628,14 @@ pub struct PlayerApp {
     just_opened_bar_add_menu: bool,
     /// "Stats for Nerds" diagnostics overlay visible (bottom bar toggle).
     show_stats_overlay: bool,
+    /// Last resolved stream URL played by `play_audio_stream`, used by the
+    /// Stats for Nerds panel to show codec/itag/bitrate.
+    active_stream_url: Option<String>,
+    /// Cached total stream cache size in bytes (refreshed on open / every 5s).
+    stats_cache_bytes: Option<u64>,
+    stats_cache_refreshed_at: Option<std::time::Instant>,
+    /// Cached file size of the current local/cached track in bytes.
+    stats_track_file_bytes: Option<(String, u64)>,
     /// Auto-dismissing toast banner: (message, shown-at instant).
     toast: Option<(String, std::time::Instant)>,
     /// Track pending delete confirmation, if any.
@@ -1179,6 +1187,10 @@ impl Default for PlayerApp {
             bar_add_button_rect: None,
             just_opened_bar_add_menu: false,
             show_stats_overlay: false,
+            active_stream_url: None,
+            stats_cache_bytes: None,
+            stats_cache_refreshed_at: None,
+            stats_track_file_bytes: None,
             toast: None,
             confirm_delete_track: None,
             nav_history: vec![NavState::Page(Page::Home)],
@@ -4986,6 +4998,7 @@ impl PlayerApp {
                         .player
                         .play_audio_stream(stream.decoder, stream.abort, duration)
                     {
+                        self.active_stream_url = Some(stream.url.clone());
                         self.stream_buffering = false;
                         self.current_track_id = None;
                         self.queue.clear();
@@ -19268,17 +19281,69 @@ impl PlayerApp {
 
     /// "Stats for Nerds" diagnostics overlay for the active track:
     /// track/stream id + source, audio format, buffer/lookahead status,
-    /// and the selected output device. Semi-transparent dark window with
-    /// a × close button; zero cost while hidden.
+    /// file/cache size, local tags completeness, next prefetch status,
+    /// and the active output device. Semi-transparent dark window with
+    /// a × close button and Copy button; zero cost while hidden.
     fn draw_stats_overlay(&mut self, ctx: &egui::Context) {
         if !self.show_stats_overlay {
             return;
         }
-        // Track identity + playback source.
+        // Refresh disk-based cache/file sizes only on open or every 5s.
+        let now = std::time::Instant::now();
+        let should_refresh_cache = self
+            .stats_cache_refreshed_at
+            .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(5))
+            .unwrap_or(true);
+        if should_refresh_cache {
+            self.stats_cache_bytes = Some(crate::youtube::stream_cache_total_bytes());
+            self.stats_cache_refreshed_at = Some(now);
+            self.stats_track_file_bytes = None;
+        }
+
+        // Helper: parse `itag=<n>` or `/itag/<n>` from a googlevideo URL.
+        let parse_itag = |url: &str| -> Option<String> {
+            if let Some(rest) = url.split("itag=").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    return Some(digits);
+                }
+            }
+            if let Some(rest) = url.split("/itag/").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    return Some(digits);
+                }
+            }
+            None
+        };
+        // Helper: parse `clen=<n>` from a googlevideo URL.
+        let parse_clen = |url: &str| -> Option<u64> {
+            url.split("clen=")
+                .nth(1)
+                .and_then(|rest| {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    digits.parse::<u64>().ok()
+                })
+        };
+        // Helper: format byte counts cleanly.
+        let fmt_bytes = |bytes: u64| -> String {
+            if bytes >= 1024 * 1024 * 1024 {
+                format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            } else if bytes >= 1024 * 1024 {
+                format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{} KB", bytes / 1024)
+            }
+        };
+
+        // Track identity + playback source + optional local track reference.
+        let mut cached_info: Option<(u64, &'static str)> = None;
+        let mut local_track: Option<&Track> = None;
         let (track_line, source_label) = if let Some(online) = &self.online_now_playing {
+            cached_info = crate::youtube::cached_audio_info(&online.id);
             let source = if self.stream_buffering {
                 "Resolving / Buffering…"
-            } else if crate::youtube::has_cached_audio(&online.id) {
+            } else if cached_info.is_some() {
                 "Disk Cache"
             } else {
                 "Stream Buffer"
@@ -19286,38 +19351,169 @@ impl PlayerApp {
             (format!("yt:{}", online.id), source.to_owned())
         } else if let Some(id) = self.current_track_id {
             match self.library.track(id) {
-                Some(t) => (t.stable_key(), "Local File".to_owned()),
+                Some(t) => {
+                    let key = t.stable_key();
+                    local_track = Some(t);
+                    (key, "Local File".to_owned())
+                }
                 None => ("unknown track".to_owned(), "Local File".to_owned()),
             }
         } else {
             ("—".to_owned(), "Idle".to_owned())
         };
-        // Audio format from the player's reported decoder stats.
-        let format_line = self
-            .player
-            .active_format
-            .as_ref()
-            .map(|(rate, ch, label)| format!("{rate} Hz · {ch} ch · {label}"))
-            .unwrap_or_else(|| "—".to_owned());
+
+        // Track file size (local file or disk-cached YouTube audio).
+        let track_file_bytes: Option<u64> = if let Some((sz, _)) = cached_info {
+            Some(sz)
+        } else if let Some(t) = local_track {
+            if let Some(ref path) = t.path {
+                let key = path.to_string_lossy().into_owned();
+                if let Some((ref cached_key, sz)) = self.stats_track_file_bytes {
+                    if cached_key == &key {
+                        Some(sz)
+                    } else if let Ok(meta) = std::fs::metadata(path) {
+                        self.stats_track_file_bytes = Some((key, meta.len()));
+                        Some(meta.len())
+                    } else {
+                        None
+                    }
+                } else if let Ok(meta) = std::fs::metadata(path) {
+                    self.stats_track_file_bytes = Some((key, meta.len()));
+                    Some(meta.len())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Audio format metadata: codec/container, bitrate (kbps), sample rate, channels, itag.
+        let dur_secs = self.player.duration.as_secs_f64();
+        let stream_url = if self.online_now_playing.is_some() {
+            self.active_stream_url.as_deref()
+        } else {
+            None
+        };
+        let itag = stream_url.and_then(parse_itag);
+        let url_clen = stream_url.and_then(parse_clen);
+        let bitrate_kbps: Option<u32> = if dur_secs > 1.0 {
+            track_file_bytes
+                .or(url_clen)
+                .map(|bytes| ((bytes as f64 * 8.0) / 1000.0 / dur_secs).round() as u32)
+                .filter(|&b| b > 0)
+        } else {
+            None
+        };
+
+        let format_line = if let Some((rate, ch, label)) = self.player.active_format.as_ref() {
+            let mut parts: Vec<String> = Vec::new();
+            let codec = if self.online_now_playing.is_some() {
+                if let Some(itag_str) = itag.as_deref() {
+                    match itag_str {
+                        "139" | "140" | "141" | "256" | "258" | "327" => "AAC (mp4a)",
+                        "249" | "250" | "251" => "Opus (webm)",
+                        "18" => "MP4 (aac)",
+                        _ => match cached_info.map(|(_, ext)| ext) {
+                            Some("webm") => "Opus (webm)",
+                            Some("m4a") => "AAC (mp4a)",
+                            _ => {
+                                if stream_url
+                                    .map(|u| {
+                                        u.contains("mime=audio%2Fwebm")
+                                            || u.contains("mime=audio/webm")
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    "Opus (webm)"
+                                } else {
+                                    "AAC (mp4a)"
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    match cached_info.map(|(_, ext)| ext) {
+                        Some("webm") => "Opus (webm)",
+                        Some("m4a") => "AAC (mp4a)",
+                        _ => label.as_str(),
+                    }
+                }
+            } else {
+                label.as_str()
+            };
+            parts.push(codec.to_owned());
+            if let Some(kbps) = bitrate_kbps {
+                parts.push(format!("{kbps} kbps"));
+            }
+            parts.push(format!("{rate} Hz"));
+            parts.push(format!("{ch} ch"));
+            if let Some(ref itag_str) = itag {
+                parts.push(format!("itag {itag_str}"));
+            }
+            parts.join(" · ")
+        } else if let Some((_, ext)) = cached_info {
+            let mut parts: Vec<String> = Vec::new();
+            let codec = if ext == "webm" {
+                "Opus (webm)"
+            } else {
+                "AAC (mp4a)"
+            };
+            parts.push(codec.to_owned());
+            if let Some(kbps) = bitrate_kbps {
+                parts.push(format!("{kbps} kbps"));
+            }
+            if let Some(ref itag_str) = itag {
+                parts.push(format!("itag {itag_str}"));
+            }
+            parts.join(" · ")
+        } else {
+            "—".to_owned()
+        };
+
         // Buffer / lookahead for online streams (lock-free telemetry).
         let buffered = self.player.ui_telemetry().3 as usize;
         let buffer_line = if self.stream_buffering {
-            // Resolving/buffering an online track: the player isn't
-            // streaming yet, so "n/a (local playback)" here was confusing.
             "Loading...".to_owned()
         } else if self.player.streaming && buffered > 0 {
-            match self.player.active_format.as_ref() {
-                _ => format!("{} KB buffered", buffered / 1024),
+            if let Some(kbps) = bitrate_kbps {
+                let est_secs = ((buffered as f64 * 8.0) / (kbps as f64 * 1000.0)).round() as u64;
+                format!("{} KB (~{est_secs}s)", buffered / 1024)
+            } else {
+                format!("{} KB buffered", buffered / 1024)
             }
         } else if self.player.streaming {
             "starting…".to_owned()
         } else {
             "n/a (local playback)".to_owned()
         };
-        // Next-track prefetch status: fresh resolved URL in the shared
-        // prefetch registry, on-disk audio prewarm, or nothing. Suppressed
-        // during live radio: the queue is paused, not advancing, so the
-        // stale YouTube id from the last playlist session is noise.
+
+        // File / Cache size line.
+        let file_cache_line = match (track_file_bytes, self.stats_cache_bytes) {
+            (Some(file_b), Some(cache_b)) if self.online_now_playing.is_some() => {
+                format!("{} · Cache: {}", fmt_bytes(file_b), fmt_bytes(cache_b))
+            }
+            (Some(file_b), _) => fmt_bytes(file_b),
+            (None, Some(cache_b)) if self.online_now_playing.is_some() => {
+                format!("Cache: {}", fmt_bytes(cache_b))
+            }
+            _ => "—".to_owned(),
+        };
+
+        // Local file tags completeness check (hidden for remote streams).
+        let tags_line: Option<String> = local_track.map(|t| {
+            let mark = |present: bool| if present { "✓" } else { "✗" };
+            format!(
+                "Title {} · Artist {} · Album {} · Year —",
+                mark(!t.title.trim().is_empty()),
+                mark(!t.artist.trim().is_empty()),
+                mark(!t.album.trim().is_empty()),
+            )
+        });
+
+        // Next-track prefetch status.
         let next_line = if self.player.is_live_stream {
             "— (live radio)".to_owned()
         } else {
@@ -19335,33 +19531,45 @@ impl PlayerApp {
                 })
                 .unwrap_or_else(|| "no next track".to_owned())
         };
-        let device_line = self
-            .player
-            .selected_output_device()
-            .cloned()
-            .unwrap_or_else(|| "System Default".to_owned());
+
+        // Real active output device name (and sample rate when exposed).
+        let device_line = self.player.active_device_label();
+
+        // Plain-text snapshot for the Copy button.
+        let mut copy_text = format!(
+            "Track ID: {track_line}\nSource: {source_label}\nAudio: {format_line}\nBuffer: {buffer_line}\nFile / Cache: {file_cache_line}\n"
+        );
+        if let Some(ref tags) = tags_line {
+            copy_text.push_str(&format!("Tags: {tags}\n"));
+        }
+        copy_text.push_str(&format!("Next: {next_line}\nDevice: {device_line}"));
+
         let mono = FontId::monospace(12.5);
         let mut open = self.show_stats_overlay;
+        let content_w = 444.0;
         egui::Window::new(RichText::new("Stats for Nerds").strong().color(TEXT))
             .open(&mut open)
             .id(Id::new("stats-for-nerds"))
-            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0])
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 14.0])
+            .constrain(true)
+            .default_width(480.0)
             .resizable(false)
             .collapsible(false)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_black_alpha(216))
+                    .fill(Color32::from_black_alpha(196))
                     .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .inner_margin(egui::Margin::symmetric(18, 12))
                     .stroke(Stroke::new(1.0_f32, BAR_BORDER))
                     .shadow(egui::Shadow {
                         blur: 18,
                         offset: [0, 6],
-                        color: Color32::from_black_alpha(140),
+                        color: Color32::from_black_alpha(130),
                         ..Default::default()
                     }),
             )
             .show(ctx, |ui| {
+                ui.set_width(content_w);
                 let row = |ui: &mut egui::Ui, label: &str, value: &str| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -19376,8 +19584,30 @@ impl PlayerApp {
                 row(ui, "Source", &source_label);
                 row(ui, "Audio", &format_line);
                 row(ui, "Buffer", &buffer_line);
+                row(ui, "File / Cache", &file_cache_line);
+                if let Some(ref tags) = tags_line {
+                    row(ui, "Tags", tags);
+                }
                 row(ui, "Next", &next_line);
                 row(ui, "Device", &device_line);
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_w, 20.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .small_button(
+                                RichText::new("Copy")
+                                    .font(FontId::monospace(11.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .on_hover_text("Copy stats to clipboard")
+                            .clicked()
+                        {
+                            ctx.copy_text(copy_text.clone());
+                        }
+                    },
+                );
             });
         if !open {
             self.show_stats_overlay = false;

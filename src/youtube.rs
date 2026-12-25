@@ -3949,15 +3949,44 @@ fn is_googlevideo_url(url: &str) -> bool {
 /// True when this video's complete audio already sits in the on-disk stream
 /// cache, so a play can start with zero network AND zero yt-dlp work.
 pub fn has_cached_audio(video_id: &str) -> bool {
+    cached_audio_info(video_id).is_some()
+}
+
+/// Returns `(size_bytes, ext)` if this video's complete audio sits in the
+/// on-disk stream cache.
+pub fn cached_audio_info(video_id: &str) -> Option<(u64, &'static str)> {
     for ext in ["m4a", "webm"] {
         let path = stream_cache_dir().join(format!("{video_id}.{ext}"));
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() > 0 {
-                return true;
+                return Some((meta.len(), ext));
             }
         }
     }
-    false
+    None
+}
+
+/// Total size in bytes of `.m4a` and `.webm` files in the on-disk stream
+/// cache. Call sparingly (e.g. when opening the stats overlay), never every frame.
+pub fn stream_cache_total_bytes() -> u64 {
+    let Ok(entries) = std::fs::read_dir(stream_cache_dir()) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_audio = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("webm"))
+            .unwrap_or(false);
+        if is_audio {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 /// Pre-buffer the next track's full audio into the on-disk stream cache so

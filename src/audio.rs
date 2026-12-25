@@ -448,6 +448,9 @@ pub struct AudioPlayer {
     last_tick: Option<Instant>,
     /// Currently selected output device name; `None` = OS default.
     selected_output: Option<String>,
+    /// Resolved human-readable label of the active output device (name +
+    /// sample rate when exposed by cpal), used by the Stats for Nerds panel.
+    active_device_label: Option<String>,
     /// Set when a device switch interrupted an ONLINE stream: (position,
     /// was_playing). The app consumes this via `take_online_resume` to
     /// re-resolve and re-dispatch the stream at the exact position, so
@@ -499,6 +502,7 @@ impl AudioPlayer {
                 Backend::Simulated
             }
         };
+        let active_device_label = Self::query_default_device_label();
         Self {
             backend,
             transport: Transport::Stopped,
@@ -515,12 +519,39 @@ impl AudioPlayer {
             stream_premature_end: false,
             last_tick: None,
             selected_output: None,
+            active_device_label,
             pending_online_resume: None,
             silent_restore: false,
             last_seek_at: None,
             has_started_playback: false,
             is_live_stream: false,
         }
+    }
+
+    fn format_device_label(device: &cpal::Device) -> Option<String> {
+        let name = device.description().ok()?.name().to_owned();
+        if let Ok(cfg) = device.default_output_config() {
+            let rate = cfg.sample_rate();
+            Some(format!("{name} ({rate} Hz)"))
+        } else {
+            Some(name)
+        }
+    }
+
+    fn query_default_device_label() -> Option<String> {
+        cpal::default_host()
+            .default_output_device()
+            .as_ref()
+            .and_then(Self::format_device_label)
+    }
+
+    /// Actual active output device name (and sample rate when exposed by
+    /// cpal), falling back to `"System Default"`.
+    pub fn active_device_label(&self) -> String {
+        self.active_device_label
+            .clone()
+            .or_else(|| self.selected_output.clone())
+            .unwrap_or_else(|| "System Default".to_owned())
     }
 
     /// Names of every available audio output device on the system
@@ -606,6 +637,8 @@ impl AudioPlayer {
             eprintln!("audio: output device not found: {:?}", device_name);
             return true;
         };
+        // Capture the resolved device label before moving `device` into the sink builder.
+        let resolved_label = Self::format_device_label(&device);
         // Open the new sink first so the old one stays alive on failure.
         let new_sink = match rodio::DeviceSinkBuilder::from_device(device) {
             Ok(builder) => match builder.open_stream() {
@@ -656,6 +689,7 @@ impl AudioPlayer {
                 _sink: new_sink,
             };
             self.selected_output = device_name;
+            self.active_device_label = resolved_label;
             return fell_back_to_default;
         }
         self.backend = Backend::Live {
@@ -663,7 +697,7 @@ impl AudioPlayer {
             _sink: new_sink,
         };
         self.selected_output = device_name;
-        // Re-apply the saved volume + mute on the NEW sink immediately:
+        self.active_device_label = resolved_label;
         // a freshly constructed Player starts at rodio's default volume,
         // which would either blare or go silent until the source reloads.
         if let Some(player) = self.live_player() {
