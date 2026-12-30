@@ -119,7 +119,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "rustify-player",
         options,
         Box::new(|cc| {
@@ -151,7 +151,14 @@ fn main() -> eframe::Result {
             });
             Ok(Box::new(app::PlayerApp::new()))
         }),
-    )
+    );
+    // `on_exit` has already saved playback state, stopped audio, killed
+    // child processes, and released keep-awake. Exit immediately so
+    // lingering WASAPI/rodio or background threads cannot hang teardown.
+    if res.is_ok() {
+        std::process::exit(0);
+    }
+    res
 }
 
 /// Draw the Sonora logo into a painter at `rect`: a 28x28 emerald rounded

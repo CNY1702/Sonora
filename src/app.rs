@@ -11105,11 +11105,24 @@ impl eframe::App for PlayerApp {
     /// Final playback-state save on app close so the next launch resumes
     /// the exact queue, track, position, and play state.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let t0 = std::time::Instant::now();
         self.save_playback_state();
-        // Clean up any yt-dlp.exe children still running (downloads,
-        // heals, stream resolves) so closing Sonora never leaves stray
-        // processes behind.
+        let t_save = t0.elapsed();
+        self.player.stop();
+        let t_stop = t0.elapsed();
+        // Clean up any yt-dlp.exe / ffmpeg.exe children still running
+        // (downloads, heals, stream resolves, live radio) without blocking.
         crate::youtube::kill_all_live_pids();
+        if self.keep_awake_active {
+            set_keep_awake(false);
+            self.keep_awake_active = false;
+        }
+        eprintln!(
+            "[shutdown] save={}ms stop={}ms total={}ms",
+            t_save.as_millis(),
+            t_stop.saturating_sub(t_save).as_millis(),
+            t0.elapsed().as_millis()
+        );
     }
 }
 
@@ -19339,7 +19352,9 @@ impl PlayerApp {
         // Track identity + playback source + optional local track reference.
         let mut cached_info: Option<(u64, &'static str)> = None;
         let mut local_track: Option<&Track> = None;
-        let (track_line, source_label) = if let Some(online) = &self.online_now_playing {
+        let (track_line, source_label) = if let Some(station) = &self.radio_active_station {
+            (format!("radio:{}", station.id), "Live Radio".to_owned())
+        } else if let Some(online) = &self.online_now_playing {
             cached_info = crate::youtube::cached_audio_info(&online.id);
             let source = if self.stream_buffering {
                 "Resolving / Buffering…"

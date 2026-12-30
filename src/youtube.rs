@@ -1566,15 +1566,19 @@ pub fn download_slots_busy() -> bool {
 
 /// Tree-kill one PID via taskkill /T /F (yt-dlp spawns ffmpeg children for
 /// the FixupM4a pass, so a tree kill is required). Missing PID = fine.
+/// Non-blocking: uses `.spawn()` so shutdown never waits on taskkill.
 fn taskkill_tree(pid: u32) {
     let mut kill = std::process::Command::new("taskkill");
-    kill.args(["/PID", &pid.to_string(), "/T", "/F"]);
+    kill.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         kill.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let _ = kill.output();
+    let _ = kill.spawn();
 }
 
 /// Run `child` to completion with a hard kill deadline. Pumps stderr on a
@@ -2667,8 +2671,8 @@ struct FfmpegPcmSource {
 impl FfmpegPcmSource {
     fn kill(&mut self) {
         if let Some(child) = self.child.as_mut() {
+            unregister_live_pid(child.id());
             let _ = child.kill();
-            let _ = child.wait();
         }
         self.child = None;
     }
@@ -2727,12 +2731,21 @@ fn open_live_stream_ffmpeg(ffmpeg: &Path, url: &str) -> Result<OpenedStream, Str
         "-hide_banner",
         "-loglevel",
         "error",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "2",
+        "-rw_timeout",
+        "5000000",
+    ]);
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        cmd.args([
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+        ]);
+    }
+    cmd.args([
         "-i",
         url,
         "-vn",
@@ -2754,6 +2767,7 @@ fn open_live_stream_ffmpeg(ffmpeg: &Path, url: &str) -> Result<OpenedStream, Str
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
+    register_live_pid(child.id());
     let reader = child.stdout.take().ok_or("ffmpeg stdout unavailable")?;
 
     // Abort handle semantics: when the decode chain is torn down (station
