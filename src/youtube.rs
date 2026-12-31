@@ -2416,6 +2416,12 @@ pub struct OpenedStream {
 /// far more than the decoder ever needs, while RAM stays flat for hours.
 pub const LIVE_STREAM_BUFFER_CAP: usize = 32 * 1024 * 1024;
 
+/// Re-buffer hysteresis for live radio: ~3-4 s of a 128-160 kbps radio
+/// stream. When the decoder drains the buffer (underrun), it pauses until
+/// this many bytes have re-accumulated before resuming playback, so the
+/// sink runs in multi-second stretches instead of stuttering per packet.
+pub const RADIO_REFILL_BYTES: usize = 64 * 1024;
+
 /// Cached ffmpeg path: located at most once per session.
 static FFMPEG_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
@@ -2547,6 +2553,13 @@ fn radio_agent() -> &'static ureq::Agent {
             // TLS + edge redirect); 6s/15s were too tight.
             .timeout_connect(Some(std::time::Duration::from_secs(25)))
             .timeout_recv_response(Some(std::time::Duration::from_secs(25)))
+            // Per-READ timeout (restarts on every transport read): without
+            // it, a live body has NO socket read timeout at all (ureq's
+            // timeout_recv_body is a TOTAL budget, unsuitable for an
+            // infinite broadcast), so a stalled server/TCP path blocks the
+            // pump thread forever and playback buffers silently. 15s
+            // without ANY bytes means the connection is dead.
+            .timeout_per_read(Some(std::time::Duration::from_secs(15)))
             .max_redirects(5)
             .no_delay(true)
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
@@ -2555,11 +2568,9 @@ fn radio_agent() -> &'static ureq::Agent {
     })
 }
 
-fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
-    use std::io::Read as _;
-    let buffer = std::sync::Arc::new(crate::audio::StreamBuffer::new());
-    buffer.set_live_cap(LIVE_STREAM_BUFFER_CAP);
-
+/// Open one HTTP GET to a radio stream and validate the content type.
+/// Returns the content type and the open-ended body reader.
+fn connect_radio_stream(url: &str) -> Result<(String, ureq::BodyReader<'static>), String> {
     let response = radio_agent()
         .get(url)
         .header("Icy-MetaData", "0")
@@ -2579,7 +2590,21 @@ fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
     if content_type.contains("mpegurl") || content_type.contains("playlist") {
         return Err("endpoint returned an HLS playlist (.m3u8), not audio".to_owned());
     }
-    let mut reader = response.into_body().into_reader();
+    Ok((content_type, response.into_body().into_reader()))
+}
+
+fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
+    use std::io::Read as _;
+    let buffer = std::sync::Arc::new(crate::audio::StreamBuffer::new());
+    buffer.set_live_cap(LIVE_STREAM_BUFFER_CAP);
+    // Re-buffer hysteresis: once the decoder catches up with the pump
+    // (buffer drained), don't hand it a trickle — wait until this many
+    // bytes (~3-4 s of a 128-160 kbps radio stream) have re-accumulated
+    // before resuming, so playback runs in multi-second stretches instead
+    // of stuttering on every packet.
+    buffer.set_refill_target(RADIO_REFILL_BYTES);
+
+    let (content_type, mut reader) = connect_radio_stream(url)?;
     eprintln!(
         "[radio] connected ({}), probing with initial bytes...",
         content_type
@@ -2592,13 +2617,15 @@ fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
     let mut initial = Vec::with_capacity(PROBE_BYTES);
     let mut chunk = vec![0u8; 32 * 1024];
     while initial.len() < PROBE_BYTES {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| format!("radio stream read failed: {e}"))?;
-        if n == 0 {
-            break;
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => initial.extend_from_slice(&chunk[..n]),
+            Err(e) => {
+                let msg = format!("radio stream read failed: {e}");
+                eprintln!("[radio] {msg}");
+                return Err(msg);
+            }
         }
-        initial.extend_from_slice(&chunk[..n]);
     }
     eprintln!("[radio] probe bytes received: {}", initial.len());
     if initial.is_empty() {
@@ -2635,18 +2662,50 @@ fn open_live_stream_direct(url: &str) -> Result<OpenedStream, String> {
     };
     buffer.push(initial);
 
-    // Pump the broadcast forever (until abort): 64 KB reads into the
-    // capped buffer. Errors stall the decoder just like the YouTube path.
+    // Pump the broadcast forever (until abort). A dead/stalled connection
+    // (per-read timeout, transport error, EOF) is logged and reconnected
+    // with a capped exponential backoff — the decoder stalls only while
+    // reconnecting, then resumes from the live head of the stream. A
+    // silent-forever stall (the old behavior) is impossible now.
     let buffer_for_pump = buffer.clone();
+    let url_for_pump = url.to_owned();
     std::thread::spawn(move || {
+        let mut reconnect_delay = std::time::Duration::from_secs(1);
         loop {
             if buffer_for_pump.is_aborted() {
                 break;
             }
             match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => buffer_for_pump.push(chunk[..n].to_vec()),
-                Err(_) => break, // stall/transport error: decoder stalls too
+                Ok(0) => {
+                    eprintln!("[radio] stream EOF — reconnecting");
+                }
+                Ok(n) => {
+                    buffer_for_pump.push(chunk[..n].to_vec());
+                    reconnect_delay = std::time::Duration::from_secs(1);
+                    continue;
+                }
+                Err(e) => {
+                    // One line per dead connection (per-read timeout or
+                    // transport error), not per packet: no spam while healthy.
+                    eprintln!("[radio] read error ({e}) — reconnecting");
+                }
+            }
+            // Dead connection: reconnect with capped exponential backoff,
+            // bailing out if the playback moved on while we waited.
+            std::thread::sleep(reconnect_delay);
+            if buffer_for_pump.is_aborted() {
+                break;
+            }
+            reconnect_delay = (reconnect_delay * 2).min(std::time::Duration::from_secs(10));
+            match connect_radio_stream(&url_for_pump) {
+                Ok((ct, new_reader)) => {
+                    eprintln!("[radio] reconnected ({ct})");
+                    reader = new_reader;
+                }
+                Err(e) => {
+                    eprintln!("[radio] reconnect failed: {e}");
+                    // Loop back around and try again after the next backoff.
+                }
             }
         }
         buffer_for_pump.finish();

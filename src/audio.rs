@@ -64,6 +64,11 @@ pub struct StreamBuffer {
     /// so a non-streamable MP4 fails the open instead of hanging forever.
     initial_probe_mode: AtomicBool,
     probe_limit: std::sync::atomic::AtomicU64,
+    /// Live-stream re-buffer hysteresis (see `set_refill_target`): when the
+    /// decoder catches up with the pump mid-stream, hold reads back until
+    /// the buffer has re-filled to this many bytes so playback resumes in
+    /// multi-second stretches. `None` (normal downloads) disables it.
+    refill_target: Mutex<Option<usize>>,
 }
 
 impl StreamBuffer {
@@ -74,7 +79,15 @@ impl StreamBuffer {
             aborted: Mutex::new(false),
             initial_probe_mode: AtomicBool::new(true),
             probe_limit: std::sync::atomic::AtomicU64::new(STREAM_PROBE_LIMIT),
+            refill_target: Mutex::new(None),
         }
+    }
+
+    /// Enable underrun hysteresis for a live stream: once the reader
+    /// catches up with the pump, reads block until `bytes` have buffered
+    /// again (or the stream dies). Call before the first push.
+    pub fn set_refill_target(&self, bytes: usize) {
+        self.refill_target.lock().unwrap().replace(bytes);
     }
 
     pub fn set_probe_limit(&self, bytes: u64) {
@@ -241,6 +254,18 @@ impl StreamBuffer {
             // push() (or finish()/abort()) wakes us via the condvar.
             if self.stream_dead() {
                 return Vec::new();
+            }
+            // Underrun hysteresis (live radio): instead of playing every
+            // tiny chunk the moment it lands (per-packet stutter), wait
+            // until the pump has re-buffered the refill target (~3-4 s of
+            // audio) before resuming. This branch is only reached when the
+            // reader is AT the head (local >= available), i.e. a true
+            // underrun, and `finished` streams were exempted above.
+            if let Some(refill) = self.refill_target.lock().unwrap().as_ref() {
+                if available < *refill {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
