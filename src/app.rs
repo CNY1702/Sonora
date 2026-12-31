@@ -3307,16 +3307,14 @@ impl PlayerApp {
                 // until Play because the Playing-only gate correctly blocks
                 // live fetches at launch.
                 let stable_key = format!("yt:{}", track.id);
-                if let Some(cached) = self
-                    .online_lyrics
-                    .get_key(&stable_key)
-                    .filter(|l| {
-                        !matches!(l, crate::lyrics::Lyrics::None)
-                    })
-                {
+                if let Some(cached) = self.online_lyrics.get_key(&stable_key) {
                     self.current_lyrics = cached.clone();
                     // Cached: the fetch is consumed — the per-frame gate
-                    // must not re-arm it when playback starts.
+                    // must not re-arm it when playback starts. A cached
+                    // NotFound (Lyrics::None) is honored too: without the
+                    // old None-filter the paused restore showed a stuck
+                    // "Searching" spinner for a track already known to
+                    // have no lyrics.
                     self.lyrics_fetched_key = Some(Self::lyrics_dedup_key(
                         &track.title,
                         &track.channel,
@@ -3855,8 +3853,11 @@ impl PlayerApp {
         // Gate 0: NEVER dispatch lyrics (which can spawn a yt-dlp .vtt
         // subtitle fetch) while a restored session is still parked / the
         // transport isn't playing — lyrics fetch on a paused-at-launch
-        // track was part of the startup yt-dlp flood.
-        if self.player.transport != Transport::Playing {
+        // track was part of the startup yt-dlp flood. EXCEPTION: a track
+        // that is actively buffering (stream resolving) IS the user's play
+        // request — lyrics fetch in parallel with the yt-dlp resolve
+        // instead of waiting for audio output to start.
+        if self.player.transport != Transport::Playing && !self.stream_buffering {
             return;
         }
         // Gate 2: never query with raw video ids / empty metadata.
@@ -4211,11 +4212,18 @@ impl PlayerApp {
                 continue;
             }
             // The outcome arrived: consume the session attempt (success,
-            // NotFound, and error all count — a transient slot timeout
-            // inside the fetch already resolved to an Error outcome, so
-            // this never leaves the spinner hanging OR infinitely retrying).
+            // NotFound, and rate-limit all count; a transient non-429 error
+            // is skipped below so the track can retry). A dispatch that
+            // never ran doesn't consume it either.
             if let Some(attempt_id) = self.pending_lyrics_attempt_id.take() {
-                self.lyrics_attempted.insert(attempt_id);
+                let transient_error = matches!(
+                    &outcome,
+                    crate::lyrics::LyricsFetch::Error(err)
+                        if !crate::lyrics::is_rate_limit_error_pub(err)
+                );
+                if !transient_error {
+                    self.lyrics_attempted.insert(attempt_id);
+                }
             }
             // u32::MAX marks fetches for online (YouTube) tracks, which have
             // no library entry; apply them whenever an online track plays.
@@ -4270,6 +4278,13 @@ impl PlayerApp {
                         self.current_lyrics = crate::lyrics::Lyrics::None;
                     }
                     self.online_lyrics.insert(track_id, crate::lyrics::Lyrics::None);
+                    // Online (YouTube) fetch: persist the miss under the
+                    // SAME "yt:<id>" key play_online_track looks up, or a
+                    // revisited track re-entered Searching forever (the
+                    // dedup key was already stamped by the first play).
+                    if let Some(key) = self.lyrics_fetch_key.clone() {
+                        self.online_lyrics.insert_key(key, crate::lyrics::Lyrics::None);
+                    }
                 }
                 crate::lyrics::LyricsFetch::Error(err) => {
                     if is_current {
@@ -4289,7 +4304,10 @@ impl PlayerApp {
                         self.current_lyrics = crate::lyrics::Lyrics::Error(err.clone());
                     }
                     // Errors are not cached: the next play retries, in case
-                    // the network was temporarily down.
+                    // the network was temporarily down. A transient (non-429)
+                    // error also does NOT consume the session attempt —
+                    // consuming it permanently blocked every retry for the
+                    // track, including revisits after the network recovered.
                 }
             }
         }
@@ -4763,7 +4781,18 @@ impl PlayerApp {
         if is_new_track {
             self.lyrics_fetched_key = None;
             self.lyrics_request_id += 1; // invalidate any in-flight fetch
-            self.current_lyrics = crate::lyrics::Lyrics::Searching;
+            // A cached result (including a cached NotFound) must be shown
+            // immediately — blindly entering Searching left revisited
+            // tracks stuck on "Searching online lyrics..." because the
+            // dedup key was stamped by the first play and the per-frame
+            // gate never re-armed.
+            if let Some(cached) = self.online_lyrics.get_key(&track_key) {
+                self.current_lyrics = cached.clone();
+                self.lyrics_fetched_key =
+                    Some(Self::lyrics_dedup_key(&title, &channel));
+            } else {
+                self.current_lyrics = crate::lyrics::Lyrics::Searching;
+            }
         }
         self.active_track_key = Some(track_key.clone());
         // Optimistic now-playing entry so the bottom bar shows intent.
@@ -5047,14 +5076,19 @@ impl PlayerApp {
                             self.spawn_metadata_heal(&heal_cmd, &heal_id);
                         }
                     } else {
+                        eprintln!(
+                            "[stream] decode init failed for yt:{video_id}"
+                        );
                         self.online_error = Some(
                             "Could not decode the audio stream (unsupported format?)".to_owned(),
                         );
                         self.online_now_playing = None;
                         self.stream_buffering = false;
+                        self.spawn_next_stream_prefetch();
                     }
                 }
                 Err(err) => {
+                    eprintln!("[stream] resolve failed for yt:{video_id}: {err}");
                     // The resolve failed (or its URL 403'd): drop the cache
                     // entry so the next attempt spawns a fresh worker.
                     self.stream_prefetch.invalidate(&video_id);
@@ -5066,6 +5100,7 @@ impl PlayerApp {
                     {
                         self.stream_buffering = false;
                         self.online_error = Some(err);
+                        self.spawn_next_stream_prefetch();
                     }
                 }
             }
@@ -13199,6 +13234,11 @@ ui.add_space(8.0);
                                         {
                                             pl.push_key(track.stable_key());
                                         }
+                                        // Live-sync the active playback queue
+                                        // (and re-arm the next-track prefetch)
+                                        // so Stats for Nerds reports the new
+                                        // track as Next immediately.
+                                        self.sync_playlist_queue_if_active(&playlist_name);
                                         self.save_state();
                                     }
                                 }
@@ -13357,6 +13397,12 @@ ui.add_space(8.0);
                                             {
                                                 pl.push_key(key);
                                             }
+                                            // Live-sync the active playback
+                                            // queue (and re-arm the next-track
+                                            // prefetch) so Stats for Nerds
+                                            // reports the new track as Next
+                                            // immediately.
+                                            self.sync_playlist_queue_if_active(&playlist_name);
                                             self.save_state();
                                         }
                                     }
@@ -13566,10 +13612,14 @@ ui.add_space(8.0);
                     crate::lyrics::Lyrics::Searching => {
                         // "Searching" while the transport is NOT playing
                         // means the fetch is held by the Playing-only
-                        // gate (paused restore) — nothing is actually
-                        // running, so don't claim otherwise.
-                        let paused_pending = self.player.transport != Transport::Playing;
-                        if paused_pending {
+                        // gate (paused restore) — unless a track is
+                        // actively resolving/buffering right now.
+                        if self.stream_buffering {
+                            ui.label(
+                                RichText::new("Loading lyrics…")
+                                    .color(TEXT_MUTED),
+                            );
+                        } else if self.player.transport != Transport::Playing {
                             ui.label(
                                 RichText::new("Press Play to load lyrics")
                                     .color(TEXT_MUTED),
